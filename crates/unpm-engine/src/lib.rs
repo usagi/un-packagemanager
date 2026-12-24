@@ -1,0 +1,13 @@
+//! Platform-neutral, UI-free package engine primitives for UNPM.
+#![forbid(unsafe_code)]
+
+pub mod backend;
+pub mod error;
+pub mod feed;
+pub mod identity;
+pub mod paths;
+pub mod placement;
+pub mod sanitize;
+
+/// Engine crate version, intentionally independent from host application version.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/un-packagemanager", "crates/unpm-build", "crates/core"]
+members = ["crates/un-packagemanager", "crates/unpm-build", "crates/core", "crates/unpm-engine"]
 resolver = "3"
 
 [profile.release]

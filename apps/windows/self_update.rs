@@ -23,6 +23,14 @@ const ORIGIN: &str = "UNPM_LAUNCHER_V1";
 pub fn current() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
+pub fn current_identity() -> unpm_engine::identity::AppIdentity {
+    let target = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    unpm_engine::identity::AppIdentity::new(current(), target, ID)
+}
 fn stable(v: &Version) -> bool {
     v.pre.is_empty() && v.build.is_empty()
 }
@@ -45,21 +53,33 @@ fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 fn base() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
-        .join("UNPackageManager");
-    #[cfg(unix)]
-    let dir = env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local").join("share")))
-        .context("HOME")?
-        .join(ID);
-    ensure!(
-        dir.is_absolute(),
-        crate::language::msg(crate::language::Msg::SelfUpdateAbsoluteUserDataPathRequired)
-    );
-    Ok(dir.join("runtime-v1"))
+    let paths = unpm_engine::paths::UserPaths::from_env()?;
+    Ok(paths.data_dir.join("runtime-v1"))
+}
+#[cfg(unix)]
+pub fn record_launcher_if_unix(exe: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if cfg!(feature = "rehearsal") || elevated().unwrap_or(true) {
+        return Ok(());
+    }
+    let paths = unpm_engine::paths::UserPaths::from_env()?;
+    let real = exe.canonicalize()?;
+    let bytes = read(&real, LIMIT)?;
+    let digest = hash(&bytes);
+    fs::create_dir_all(&paths.data_dir)?;
+    let out = paths.data_dir.join("launcher.json");
+    let data = serde_json::to_vec(&serde_json::json!({
+        "schema": 1,
+        "path": real,
+        "sha256": digest,
+    }))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
+    tmp.write_all(&data)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(out)?;
+    Ok(())
 }
 fn sync(dir: &Path) -> Result<()> {
     #[cfg(unix)]

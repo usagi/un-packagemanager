@@ -67,33 +67,17 @@ fn typed(p: &Product, v: &str, run: impl FnOnce(LinuxPackage) -> Result<()>) -> 
         executables: &executables,
     })
 }
-fn compatible(p: &Product) -> Result<()> {
-    ensure!(
-        p.id != crate::self_update::ID,
-        crate::language::msg(crate::language::Msg::DiagnosticUseSelfUpdateForUnpm)
-    );
-    let pkg = p.platform.linux.as_ref().context(crate::language::msg(
-        crate::language::Msg::DiagnosticNoLinuxPackage,
-    ))?;
-    ensure!(
-        data::LaunchMode::for_product(&p.id) == data::LaunchMode::AgentLink
-            && FILES
-                .iter()
-                .filter(|n| **n != "ual-ops")
-                .all(|n| pkg.files.iter().any(|s| s == n))
-            && pkg.files.iter().all(|s| FILES.contains(&s.as_str()))
-            && pkg.executables.len() == 1 + usize::from(pkg.files.iter().any(|n| n == "ual-ops"))
-            && pkg.executables.iter().all(|s| mode(s) == 0o755),
-        crate::language::msg(crate::language::Msg::DiagnosticUnsupportedServiceProfile)
-    );
-    Ok(())
+fn compatible(p: &Product) -> Result<backend::LinuxSpec> {
+    backend::LinuxSpec::from_product(p)
 }
 fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result<()> {
-    compatible(p)?;
+    let spec = compatible(p)?;
     ensure!(
         root.is_absolute(),
         crate::language::msg(crate::language::Msg::DiagnosticAbsoluteRootRequired)
     );
+    fs::create_dir_all(root)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let lock = real_dir(root)?;
     lock.try_lock_shared()?;
     ensure!(
@@ -101,14 +85,10 @@ fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result
         crate::language::msg(crate::language::Msg::DiagnosticMaintenanceInProgress)
     );
     ensure!(
-        path.file_name() == Some(format!("{}-linux-x86_64.tar.gz", folder(v)?).as_ref()),
+        path.file_name() == Some(spec.archive_filename(v)?.as_ref()),
         crate::language::msg(crate::language::Msg::DiagnosticWrongFilename)
     );
-    stage(
-        root,
-        v,
-        path,
-        digest,
+    let compat = if spec.is_legacy_agent_link() {
         Some(
             p.platform
                 .linux
@@ -119,8 +99,11 @@ fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result
                 .files
                 .iter()
                 .any(|n| n == "ual-ops"),
-        ),
-    )
+        )
+    } else {
+        None
+    };
+    backend::stage_spec(&spec, root, v, path, digest, compat)
 }
 fn release(doc: &Value, v: &Version, name: &str) -> Result<(u64, String)> {
     ensure!(
@@ -170,8 +153,8 @@ fn fetch(root: &Path, repo: &str, id: &str, v: &str) -> Result<()> {
         .context(crate::language::msg(
             crate::language::Msg::DiagnosticProductOrRepositoryMissing,
         ))?;
-    compatible(&e.product)?;
-    let filename = format!("{}-linux-x86_64.tar.gz", folder(v)?);
+    let spec = compatible(&e.product)?;
+    let filename = spec.archive_filename(v)?;
     let doc = get(
         &format!("https://api.github.com/repos/{repo}/releases/tags/{v}"),
         8 << 20,

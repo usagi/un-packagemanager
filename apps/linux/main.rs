@@ -381,9 +381,12 @@ fn activate(root: &Path, new: &str) -> Result<()> {
     stop_at("committed");
     recover(root)
 }
+mod backend;
 mod catalog;
 #[path = "../windows/catalog_data.rs"]
 mod catalog_data;
+#[cfg(feature = "gui")]
+mod desktop_gui;
 #[cfg(feature = "gui")]
 mod gui;
 #[path = "../windows/language.rs"]
@@ -392,30 +395,311 @@ mod language;
 #[path = "../windows/self_update.rs"]
 mod self_update;
 mod service;
+mod store;
 mod terminal;
 mod remote_ssh;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn handle_notify(args: &[String]) -> Result<()> {
+    let paths = unpm_engine::paths::UserPaths::from_env()?;
+    let library = unpm_engine::placement::LibraryStore::new(&paths.data_dir);
+    let channels = unpm_engine::placement::ChannelStore::new(&paths.config_dir);
+    let notify = unpm_engine::placement::NotifyCooldownStore::new(&paths.state_dir);
+    let catalog = store::LinuxCatalogStore::open(&paths)?;
+    let source = store::LinuxSource::from_env()?;
+    let want_product = parse_flag_value(args, "--product");
+    let want_root = parse_flag_value(args, "--root").map(PathBuf::from);
+    let rows = library.load()?;
+    let target = rows.into_iter().find(|r| {
+        want_product.as_deref().is_none_or(|p| r.product == p)
+            && want_root.as_ref().is_none_or(|p| &r.root == p)
+    });
+    let Some(row) = target else {
+        if let (Some(pid), Some(root)) = (want_product, want_root)
+            && let Ok((repo, spec)) = catalog.spec_for(&pid)
+            && let Ok(offers) = source.offers_for(&repo, &spec)
+            && let Ok((_, installed)) = backend::inspect_any(&root, false)
+            && let Some(idx) = store::candidate_index(
+                &offers,
+                Some(&installed.version),
+                unpm_engine::placement::Channel::Stable,
+            )
+        {
+            let cand = &offers[idx];
+            let now = unix_now_secs();
+            let recs = notify.load().unwrap_or_default();
+            if unpm_engine::placement::NotifyCooldownStore::due_at(
+                &recs,
+                &pid,
+                &cand.version.to_string(),
+                now,
+            ) {
+                let _ = notify.record_at(&pid, &cand.version.to_string(), now);
+                #[cfg(feature = "gui")]
+                if terminal::display_requested() {
+                    let placement_id = library
+                        .register(
+                            &pid,
+                            &unpm_engine::placement::LogicalRoot(root),
+                            &installed.version,
+                            &installed.digest,
+                            Some("linux-local-1"),
+                        )
+                        .ok();
+                    return desktop_gui::run(desktop_gui::StartMode::NotifyPlan(placement_id));
+                }
+                println!("UPDATE {} {} -> {}", pid, installed.version, cand.version);
+            }
+        }
+        return Ok(());
+    };
+    let Ok((repo, spec)) = catalog.spec_for(&row.product) else {
+        return Ok(());
+    };
+    let Ok(offers) = source.offers_for(&repo, &spec) else {
+        return Ok(());
+    };
+    let ch = channels
+        .load(&row.product, &unpm_engine::placement::LogicalRoot(row.root.clone()))
+        .unwrap_or(unpm_engine::placement::Channel::Stable);
+    let Some(idx) = store::candidate_index(&offers, Some(&row.version), ch) else {
+        return Ok(());
+    };
+    let cand = &offers[idx];
+    let now = unix_now_secs();
+    let recs = notify.load().unwrap_or_default();
+    if !unpm_engine::placement::NotifyCooldownStore::due_at(
+        &recs,
+        &row.product,
+        &cand.version.to_string(),
+        now,
+    ) {
+        return Ok(());
+    }
+    let _ = notify.record_at(&row.product, &cand.version.to_string(), now);
+    #[cfg(feature = "gui")]
+    if terminal::display_requested() {
+        return desktop_gui::run(desktop_gui::StartMode::NotifyPlan(Some(
+            unpm_engine::placement::PlacementId(row.id),
+        )));
+    }
+    println!("UPDATE {} {} -> {}", row.product, row.version, cand.version);
+    Ok(())
+}
+
+fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
+    let paths = unpm_engine::paths::UserPaths::from_env()?;
+    let library = unpm_engine::placement::LibraryStore::new(&paths.data_dir);
+    let channels = unpm_engine::placement::ChannelStore::new(&paths.config_dir);
+    match a[0].as_str() {
+        "library" => {
+            for r in library.load()? {
+                let pin = if r.pinned { "*" } else { " " };
+                println!(
+                    "#{:<3} {pin} {:<20} {:<12} {}",
+                    r.id,
+                    r.product,
+                    r.version,
+                    r.root.display()
+                );
+            }
+            Ok(true)
+        }
+        "register" if a.len() == 2 => {
+            let root = Path::new(&a[1]);
+            ensure!(root.is_absolute(), "absolute root required");
+            let (_, state) = backend::inspect_any(root, true)?;
+            let id = library.register(
+                &state.product,
+                &unpm_engine::placement::LogicalRoot(root.to_path_buf()),
+                &state.version,
+                &state.digest,
+                Some("linux-local-1"),
+            )?;
+            println!("REGISTERED #{} {} {}", id.0, state.product, state.version);
+            Ok(true)
+        }
+        "forget" if a.len() == 2 => {
+            let id: u32 = a[1].parse()?;
+            if let Some(removed) = library.forget(unpm_engine::placement::PlacementId(id))? {
+                println!("FORGOT #{} {}", removed.id, removed.product);
+            }
+            Ok(true)
+        }
+        "install" if a.len() == 2 || a.len() == 3 => {
+            let catalog = store::LinuxCatalogStore::open(&paths)?;
+            let (repo, spec) = catalog.spec_for(&a[1])?;
+            let root = if let Some(custom) = a.get(2) {
+                PathBuf::from(custom)
+            } else {
+                paths.data_dir.join("apps").join(&spec.directory)
+            };
+            ensure!(root.is_absolute(), "absolute root required");
+            let src = store::LinuxSource::from_env()?;
+            let offers = src.offers_for(&repo, &spec)?;
+            let idx = store::candidate_index(
+                &offers,
+                None,
+                unpm_engine::placement::Channel::Stable,
+            )
+            .context("no stable Linux release available")?;
+            let offer = &offers[idx];
+            src.download_and_stage(&root, offer, None, |_, _| {})?;
+            backend::activate_spec(&spec, &root, &offer.version.to_string())?;
+            let (_, state) = backend::inspect_any(&root, false)?;
+            let pid = library.register(
+                &state.product,
+                &unpm_engine::placement::LogicalRoot(root.clone()),
+                &state.version,
+                &state.digest,
+                Some("linux-local-1"),
+            )?;
+            println!("INSTALLED #{} {} {} {}", pid.0, state.product, state.version, root.display());
+            Ok(true)
+        }
+        "check-updates" => {
+            let catalog = store::LinuxCatalogStore::open(&paths)?;
+            let src = store::LinuxSource::from_env()?;
+            let rows = library.load()?;
+            for r in rows {
+                let ch = channels
+                    .load(&r.product, &unpm_engine::placement::LogicalRoot(r.root.clone()))
+                    .unwrap_or(unpm_engine::placement::Channel::Stable);
+                match catalog.spec_for(&r.product).and_then(|(repo, spec)| src.offers_for(&repo, &spec)) {
+                    Ok(offers) => {
+                        if let Some(i) = store::candidate_index(&offers, Some(&r.version), ch) {
+                            println!("#{:<3} {} {} -> {}", r.id, r.product, r.version, offers[i].version);
+                        } else {
+                            println!("#{:<3} {} {} (up-to-date)", r.id, r.product, r.version);
+                        }
+                    }
+                    Err(e) => println!("#{:<3} {} {} (failed: {e:#})", r.id, r.product, r.version),
+                }
+            }
+            Ok(true)
+        }
+        "update" if a.len() == 2 || a.len() == 3 => {
+            let id: u32 = a[1].parse()?;
+            let row = library
+                .load()?
+                .into_iter()
+                .find(|r| r.id == id)
+                .context("placement not found")?;
+            let catalog = store::LinuxCatalogStore::open(&paths)?;
+            let (repo, spec) = catalog.spec_for(&row.product)?;
+            let src = store::LinuxSource::from_env()?;
+            let offers = src.offers_for(&repo, &spec)?;
+            let offer = if let Some(ver) = a.get(2) {
+                let parsed: semver::Version = ver.parse()?;
+                offers
+                    .iter()
+                    .find(|o| o.version == parsed)
+                    .context("requested version not found")?
+            } else {
+                let ch = channels
+                    .load(&row.product, &unpm_engine::placement::LogicalRoot(row.root.clone()))
+                    .unwrap_or(unpm_engine::placement::Channel::Stable);
+                let idx = store::candidate_index(&offers, Some(&row.version), ch)
+                    .context("no update available")?;
+                &offers[idx]
+            };
+            src.download_and_stage(&row.root, offer, None, |_, _| {})?;
+            backend::activate_spec(&spec, &row.root, &offer.version.to_string())?;
+            let (_, state) = backend::inspect_any(&row.root, false)?;
+            library.register(
+                &state.product,
+                &unpm_engine::placement::LogicalRoot(row.root.clone()),
+                &state.version,
+                &state.digest,
+                Some("linux-local-1"),
+            )?;
+            println!("UPDATED #{} {} -> {}", row.id, row.product, state.version);
+            Ok(true)
+        }
+        "launch" if a.len() == 2 => {
+            let id: u32 = a[1].parse()?;
+            let row = library
+                .load()?
+                .into_iter()
+                .find(|r| r.id == id)
+                .context("placement not found")?;
+            let (spec, state) = backend::inspect_any(&row.root, true)?;
+            use unpm_engine::backend::ProcessRunner;
+            backend::LinuxRunner
+                .spawn_app(&state.active_root, &spec.launch)
+                .map_err(anyhow::Error::from)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn main() -> Result<()> {
     language::init();
     let a: Vec<_> = env::args().skip(1).collect();
     if a.first().is_some_and(|s| s == "ssh") {
         return remote_ssh::run(&a[1..]);
     }
+    if a.first().is_some_and(|s| s == "--self-probe") {
+        if a.get(1).is_some_and(|v| v == env!("CARGO_PKG_VERSION")) {
+            std::process::exit(73);
+        }
+        std::process::exit(1);
+    }
     if self_update::bootstrap(&a)? {
         return Ok(());
+    }
+    if let Ok(exe) = env::current_exe() {
+        let _ = self_update::record_launcher_if_unix(&exe);
     }
     if a == ["--version"] {
         println!("un-packagemanager {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if a.first().is_some_and(|s| s == "--notify-if-available") {
+        return handle_notify(&a);
+    }
     let usage = format!(
-        "{}: un-packagemanager self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
+        "{}: un-packagemanager [--catalog | --library | --notify-if-available] | install ID [ROOT] | library | register ROOT | forget ID | check-updates | update ID [VERSION] | launch ID | self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
         crate::language::msg(crate::language::Msg::ManagerUsage)
     );
     if a == ["--help"] {
         println!("{usage}");
         return Ok(());
     }
-    ensure!(!a.is_empty(), "{usage}");
+    if a.is_empty() || matches!(a[0].as_str(), "--catalog" | "--library") {
+        #[cfg(feature = "gui")]
+        if terminal::display_requested() {
+            let mode = match a.first().map(String::as_str) {
+                Some("--catalog") => desktop_gui::StartMode::Catalog,
+                Some("--library") => desktop_gui::StartMode::Library,
+                _ => desktop_gui::StartMode::Auto,
+            };
+            return desktop_gui::run(mode);
+        }
+        let paths = unpm_engine::paths::UserPaths::from_env()?;
+        let rows = unpm_engine::placement::LibraryStore::new(&paths.data_dir).load()?;
+        if rows.is_empty() {
+            println!("{usage}");
+        } else {
+            for r in rows {
+                println!("#{:<3} {} {} {}", r.id, r.product, r.version, r.root.display());
+            }
+        }
+        return Ok(());
+    }
+    if dispatch_desktop_cli(&a)? {
+        return Ok(());
+    }
     if a[0].starts_with("catalog-") {
         return catalog::dispatch(&a);
     }

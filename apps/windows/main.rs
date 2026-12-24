@@ -37,14 +37,13 @@ include!("placement.rs");
 mod media;
 mod paint;
 use paint::*;
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FeedState {
-    Unverified,
-    Checking,
-    Failed,
-    Ready,
+use unpm_engine::feed::{FeedState, ProductFeed as EngineProductFeed, apply_product_feed};
+use unpm_engine::sanitize::https_url_ok;
+type ProductFeed = EngineProductFeed<Offer>;
+trait FeedStateExt {
+    fn tone(self, has_candidate: bool) -> Tone;
 }
-impl FeedState {
+impl FeedStateExt for FeedState {
     fn tone(self, has_candidate: bool) -> Tone {
         match self {
             Self::Unverified => Tone::Unverified,
@@ -54,56 +53,6 @@ impl FeedState {
             Self::Ready => Tone::Neutral,
         }
     }
-}
-#[derive(Clone, Debug)]
-struct ProductFeed {
-    seq: u64,
-    state: FeedState,
-    offers: Vec<Offer>,
-    error: Option<String>,
-}
-impl Default for ProductFeed {
-    fn default() -> Self {
-        Self {
-            seq: 0,
-            state: FeedState::Unverified,
-            offers: vec![],
-            error: None,
-        }
-    }
-}
-fn apply_product_feed(
-    feeds: &mut std::collections::HashMap<String, ProductFeed>,
-    product_id: &str,
-    seq: u64,
-    result: Result<Vec<Offer>, String>,
-) -> bool {
-    let entry = feeds.entry(product_id.to_owned()).or_default();
-    if entry.seq != seq {
-        return false;
-    }
-    match result {
-        Ok(offers) => {
-            entry.state = FeedState::Ready;
-            entry.offers = offers;
-            entry.error = None;
-        }
-        Err(err) => {
-            entry.state = FeedState::Failed;
-            entry.offers.clear();
-            entry.error = Some(err);
-        }
-    }
-    true
-}
-fn https_url_ok(url: &str) -> bool {
-    if url.trim() != url || url.chars().any(char::is_control) || url.contains('@') {
-        return false;
-    }
-    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
-        return false;
-    };
-    uri.scheme_str() == Some("https") && uri.host().is_some()
 }
 fn open_https_url(url: &str) -> Result<()> {
     ensure!(https_url_ok(url), "invalid HTTPS URL");

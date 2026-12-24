@@ -1,12 +1,14 @@
 //! Shared display preference. Do not localize wire data or command names.
 use std::{
-    env, fs, io,
+    fs, io,
     path::PathBuf,
     sync::{
         LazyLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
 };
+#[cfg(not(windows))]
+use std::env;
 #[cfg(windows)]
 fn system_ja() -> bool {
     #[link(name = "kernel32")]
@@ -35,17 +37,14 @@ fn locale_ja(mut values: impl Iterator<Item = impl AsRef<str>>) -> bool {
     })
 }
 fn file() -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    Ok(base
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("Missing user profile"))?
-        .join("UNPackageManager/language"))
+    let paths = unpm_engine::paths::UserPaths::from_env()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(paths.config_dir.join("language"))
+}
+fn legacy_file() -> Option<PathBuf> {
+    unpm_engine::paths::UserPaths::from_env()
+        .ok()
+        .and_then(|p| p.legacy_config_dir.map(|d| d.join("language")))
 }
 use unuit_ui::i18n::Catalog;
 include!("messages.rs");
@@ -91,7 +90,16 @@ fn load(dir: &std::path::Path) -> Dictionaries {
     Dictionaries { catalog, errors }
 }
 static DATA: LazyLock<Dictionaries> = LazyLock::new(|| match file() {
-    Ok(f) => load(&f.with_file_name("languages")),
+    Ok(f) => {
+        let primary = f.with_file_name("languages");
+        if primary.exists() {
+            load(&primary)
+        } else if let Some(old) = legacy_file().map(|p| p.with_file_name("languages")).filter(|p| p.exists()) {
+            load(&old)
+        } else {
+            load(&primary)
+        }
+    }
     Err(e) => Dictionaries {
         catalog: embedded(),
         errors: vec![(Msg::LanguageRead, e.to_string())],
@@ -143,7 +151,16 @@ static CHOICES: LazyLock<Vec<Choice>> = LazyLock::new(|| {
     choices
 });
 pub fn init() {
-    let value = file().and_then(fs::read_to_string).unwrap_or_default();
+    let value = file()
+        .ok()
+        .and_then(|f| {
+            let legacy = legacy_file();
+            unpm_engine::paths::read_with_legacy_fallback(&f, legacy.as_deref())
+                .ok()
+                .flatten()
+        })
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
     PREF.store(
         CHOICES
             .iter()

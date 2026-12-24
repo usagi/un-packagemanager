@@ -1692,8 +1692,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "unpm-engine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "unpm-plan",
+]
+
+[[package]]
 name = "unpm-linux"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1709,10 +1722,21 @@ dependencies = [
  "tempfile",
  "toml",
  "unpm-build",
+ "unpm-engine",
  "unuit",
  "unuit-ui",
  "ureq",
  "winit",
+]
+
+[[package]]
+name = "unpm-plan"
+version = "0.0.0"
+dependencies = [
+ "semver",
+ "serde",
+ "serde_json",
+ "unpm-build",
 ]
 
 [[package]]

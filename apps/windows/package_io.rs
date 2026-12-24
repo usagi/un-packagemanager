@@ -38,7 +38,6 @@ pub fn product_files(web: bool) -> &'static [&'static str] {
     }
 }
 const LIMIT: u64 = 128 * 1024 * 1024;
-const MAX_RELEASE_BODY: usize = 64 * 1024;
 const PENDING: &str = ".unpm-transaction";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,56 +59,7 @@ impl std::fmt::Display for DownloadCancelled {
 }
 impl std::error::Error for DownloadCancelled {}
 
-pub fn sanitize_release_body(raw: &str) -> Option<String> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut truncated = false;
-    for ch in trimmed.chars() {
-        let rep = if ch == '\n' || ch == '\t' {
-            None
-        } else if ch.is_control()
-            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        {
-            Some(format!("⟦U+{:04X}⟧", ch as u32))
-        } else {
-            None
-        };
-        let add_len = rep.as_ref().map_or(ch.len_utf8(), String::len);
-        if out.len() + add_len > MAX_RELEASE_BODY {
-            truncated = true;
-            break;
-        }
-        if let Some(r) = rep {
-            out.push_str(&r);
-        } else {
-            out.push(ch);
-        }
-    }
-    if truncated {
-        out.push_str("\n…");
-    }
-    Some(out)
-}
-
-fn trim_published_at(raw: Option<String>) -> Option<String> {
-    let s = raw?;
-    let t = s.trim();
-    if t.len() >= 10
-        && t.as_bytes()[4] == b'-'
-        && t.as_bytes()[7] == b'-'
-        && t[..4].bytes().all(|b| b.is_ascii_digit())
-        && t[5..7].bytes().all(|b| b.is_ascii_digit())
-        && t[8..10].bytes().all(|b| b.is_ascii_digit())
-    {
-        Some(t[..10].to_owned())
-    } else {
-        None
-    }
-}
+pub use unpm_engine::sanitize::{sanitize_release_body, trim_published_at};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -281,16 +231,7 @@ fn http_agent(body_timeout_secs: u64, global_timeout_secs: Option<u64>) -> ureq:
         .into()
 }
 fn check_status(status: u16, retry_after: Option<&str>) -> Result<()> {
-    if status == 200 {
-        return Ok(());
-    }
-    if matches!(status, 403 | 429) {
-        if let Some(ra) = retry_after.filter(|s| !s.trim().is_empty()) {
-            bail!("HTTP {status} (rate limited; retry after {ra})");
-        }
-        bail!("HTTP {status} (rate limited)");
-    }
-    bail!("HTTP {status}");
+    unpm_engine::feed::check_http_status(status, retry_after).map_err(anyhow::Error::from)
 }
 fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
     let agent = http_agent(30, Some(60));
@@ -771,10 +712,10 @@ fn sanitize_release_body_and_date() {
     assert_eq!(sanitize_release_body("   \r\n "), None);
     let b = sanitize_release_body("## Fix\r\n- item\t1\u{202e}evil\u{0007}").unwrap();
     assert!(b.contains("## Fix\n- item\t1⟦U+202E⟧evil⟦U+0007⟧"));
-    let huge = "a".repeat(MAX_RELEASE_BODY + 100);
+    let huge = "a".repeat(unpm_engine::sanitize::MAX_RELEASE_BODY + 100);
     let clipped = sanitize_release_body(&huge).unwrap();
     assert!(clipped.ends_with("\n…"));
-    assert!(clipped.len() <= MAX_RELEASE_BODY + 8);
+    assert!(clipped.len() <= unpm_engine::sanitize::MAX_RELEASE_BODY + 8);
     assert_eq!(
         trim_published_at(Some("2026-12-25T01:02:03Z".into())),
         Some("2026-12-25".into())
