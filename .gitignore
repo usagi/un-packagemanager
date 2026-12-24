@@ -63,11 +63,13 @@
 !/crates/unpm-engine/src/error.rs
 !/crates/unpm-engine/src/feed.rs
 !/crates/unpm-engine/src/identity.rs
+!/crates/unpm-engine/src/ipc.rs
 !/crates/unpm-engine/src/ledger.rs
 !/crates/unpm-engine/src/lib.rs
 !/crates/unpm-engine/src/paths.rs
 !/crates/unpm-engine/src/placement.rs
 !/crates/unpm-engine/src/sanitize.rs
+!/crates/unpm-engine/src/uninstall.rs
 
 !/apps/
 /apps/*
@@ -92,6 +94,7 @@
 !/apps/windows/center/origin_windows.rs
 !/apps/windows/channels.rs
 !/apps/windows/events.rs
+!/apps/windows/ipc.rs
 !/apps/windows/language.rs
 !/apps/windows/legacy.rs
 !/apps/windows/lib.rs
@@ -103,12 +106,14 @@
 !/apps/windows/placement.rs
 !/apps/windows/post_process.rs
 !/apps/windows/recovery.rs
+!/apps/windows/self_install.rs
 !/apps/windows/self_update.rs
 !/apps/windows/sheet.rs
 !/apps/windows/shim.rs
 !/apps/windows/store.rs
 !/apps/windows/supervisor.rs
 !/apps/windows/un-packagemanager.png
+!/apps/windows/uninstall.rs
 !/apps/windows/word.png
 
 /apps/linux/*
@@ -120,15 +125,18 @@
 !/apps/linux/desktop_gui.rs
 !/apps/linux/gui.rs
 !/apps/linux/gui_smoke.py
+!/apps/linux/ipc.rs
 !/apps/linux/main.rs
 !/apps/linux/post_process.rs
 !/apps/linux/remote_ssh.rs
+!/apps/linux/self_install.rs
 !/apps/linux/service.rs
 !/apps/linux/status.rs
 !/apps/linux/store.rs
 !/apps/linux/systemd_smoke.py
 !/apps/linux/terminal.rs
 !/apps/linux/un-packagemanager.desktop.in
+!/apps/linux/uninstall.rs
 
 !/docs/
 /docs/*

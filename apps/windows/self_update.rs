@@ -88,6 +88,9 @@ fn sync(dir: &Path) -> Result<()> {
     let _ = dir;
     Ok(())
 }
+pub fn is_elevated() -> Result<bool> {
+    elevated()
+}
 // A per-user runtime must never be used to elevate a cached executable.
 #[cfg(windows)]
 fn elevated() -> Result<bool> {
@@ -526,6 +529,9 @@ pub fn bootstrap(args: &[String]) -> Result<bool> {
             }
             #[cfg(windows)]
             restart(&[])?;
+        }
+        [cmd, ..] if matches!(cmd.as_str(), "self-install" | "self-install-status" | "self-uninstall") => {
+            return Ok(false);
         }
         [cmd, ..] if cmd.starts_with("self-") => bail!("invalid self-update command"),
         _ => return Ok(false),

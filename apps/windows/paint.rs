@@ -429,6 +429,21 @@ impl Sheet<'_> {
                 self.txt(rx, ry, rw, 13., 0, DIM, source_label);
                 let btn2_y = right_b.bottom() - 52.;
                 let btn1_y = btn2_y - 48.;
+                let si_y = btn1_y - 42.;
+                if app.bundled.is_none() {
+                    let installed = app.self_installed;
+                    self.button_gated(
+                        SelfInstall,
+                        area(rx, si_y, rw, 32.),
+                        if installed {
+                            crate::language::msg(crate::language::Msg::ViewSelfInstalled)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewSelfInstall)
+                        },
+                        0,
+                        &app.gate_state(SelfInstall),
+                    );
+                }
                 self.button_gated(
                     ManagerUpdate,
                     area(rx, btn1_y, rw, 40.),
@@ -1834,8 +1849,9 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         p.txt(cx + 88., 98., cw - 100., 26., 1, TEXT, title);
         p.txt(cx + 88., 138., cw - 100., 16., 1, GOLD, &format!("{}   /   {v}", app.shelf.title(id)));
         let is_new = matches!(task.intent, Intent::New(_));
+        let is_forget = matches!(task.intent, Intent::Forget(_));
         let has_post = is_new && task.post_spec.has_visible_actions();
-        let card_h = if has_post {
+        let card_h = if has_post || is_forget {
             (h - 420.).clamp(96., 138.)
         } else {
             (h - 290.).clamp(180., 260.)
@@ -1926,8 +1942,92 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
                     p.hit(TogglePostProcess(*bit), area(cx + 16., ry, cw - 32., row_h));
                 }
             }
+        } else if is_forget {
+            let py = 188. + card_h + 16.;
+            let se_label = if task.ledger_count > 0 {
+                crate::language::format(
+                    crate::language::Msg::ViewRemoveSideEffectsCount,
+                    &[("count", &task.ledger_count.to_string())],
+                )
+            } else {
+                crate::language::msg(crate::language::Msg::ViewRemoveSideEffects).into()
+            };
+            let locked_unreg = task.remove_opts.move_to_trash;
+            let items: [(u8, String, bool, bool); 3] = [
+                (
+                    0,
+                    crate::language::msg(crate::language::Msg::ViewRemoveUnregister).into(),
+                    task.remove_opts.unregister,
+                    locked_unreg,
+                ),
+                (1, se_label, task.remove_opts.remove_side_effects, false),
+                (
+                    2,
+                    crate::language::msg(crate::language::Msg::ViewRemoveMoveToTrash).into(),
+                    task.remove_opts.move_to_trash,
+                    false,
+                ),
+            ];
+            let row_h = 28.;
+            let panel_h = 66. + items.len() as f32 * row_h;
+            p.block(cx, py, cw, panel_h, 12., CARD);
+            p.txt(cx + 20., py + 12., cw - 40., 13., 1, LILAC, crate::language::msg(crate::language::Msg::ViewRemoveHeading));
+            for (idx, (bit, label, checked, locked)) in items.iter().enumerate() {
+                let ry = py + 36. + idx as f32 * row_h;
+                let chk_b = area(cx + 20., ry + 3., 17., 17.);
+                p.shape(
+                    chk_b,
+                    4.,
+                    if *checked { if *locked { MINT } else { GOLD } } else { LILAC },
+                    if *checked { 0. } else { 1.4 },
+                );
+                if *checked {
+                    p.center(chk_b, 12., BG, "✓");
+                }
+                p.txt(cx + 46., ry + 2., cw - 150., 13., 0, TEXT, label);
+                let badge = if *locked {
+                    crate::language::msg(crate::language::Msg::ViewRemoveRequired)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewRemoveOptional)
+                };
+                p.txt(cx + cw - 92., ry + 3., 76., 12., 1, if *locked { MINT } else { SOFT }, badge);
+                if !*locked {
+                    p.hit(ToggleRemoveOption(*bit), area(cx + 16., ry, cw - 32., row_h));
+                }
+            }
+            p.txt(
+                cx + 20.,
+                py + 40. + items.len() as f32 * row_h,
+                cw - 40.,
+                12.,
+                0,
+                DIM,
+                crate::language::msg(crate::language::Msg::ViewRemoveTrashWarning),
+            );
         } else {
             p.txt(cx + 4., 188. + card_h + 18., cw - 8., 15., 0, SOFT, help);
+        }
+        if let Some(uri) = &app.deferred_uri {
+            let banner_y = h - 116.;
+            p.block(cx, banner_y, cw, 36., 8., CARD);
+            p.txt(
+                cx + 14.,
+                banner_y + 9.,
+                cw - 240.,
+                13.,
+                0,
+                GOLD,
+                &crate::language::format(
+                    crate::language::Msg::ViewDeferredUriBanner,
+                    &[("id", uri.product_id())],
+                ),
+            );
+            p.button(
+                DismissDeferredUri,
+                area(cx + cw - 102., banner_y + 5., 90., 26.),
+                crate::language::msg(crate::language::Msg::ViewDismissDeferredUri),
+                0,
+            );
         }
         p.button(Cancel, area(cx, h - 68., 184., 46.), crate::language::msg(crate::language::Msg::ViewBackEsc), 0);
         let pages = lines.len().div_ceil(per_page);
@@ -1939,6 +2039,16 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         }
         if task.page + 1 < pages {
             p.button(PathPage(task.page + 1), area(cx + cw - 294., h - 68., 294., 46.), crate::language::msg(crate::language::Msg::ViewMoreOfPath), LILAC);
+        } else if is_forget && !task.remove_opts.any_selected() {
+            p.button_gated(
+                Confirm,
+                area(cx + cw - 294., h - 68., 294., 46.),
+                action,
+                0,
+                &GateState::Disabled(
+                    crate::language::msg(crate::language::Msg::ViewRemoveNothingSelected).into(),
+                ),
+            );
         } else {
             p.button(Confirm, area(cx + cw - 294., h - 68., 294., 46.), action, GOLD);
         }
@@ -2201,6 +2311,41 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
             Page::Catalog => p.catalog(app),
             Page::Library => p.library(app),
             Page::Update => p.plan(app),
+        }
+        if let Some(uri) = &app.deferred_uri {
+            let (ux, uy, uw) = if app.page == Page::Update {
+                let cw = (w - 80.).min(940.).max(660.);
+                let cx = ((w - cw) * 0.5).max(24.);
+                (cx, h - 102., cw)
+            } else {
+                (244., h - 100., (w - 244. - 24.).max(400.))
+            };
+            p.block(ux, uy, uw, 38., 8., CARD);
+            p.txt(
+                ux + 14.,
+                uy + 10.,
+                (uw - 240.).max(100.),
+                13.,
+                0,
+                GOLD,
+                &crate::language::format(
+                    crate::language::Msg::ViewDeferredUriBanner,
+                    &[("id", uri.product_id())],
+                ),
+            );
+            p.button_gated(
+                OpenDeferredUri,
+                area(ux + uw - 220., uy + 6., 126., 26.),
+                crate::language::msg(crate::language::Msg::ViewOpenDeferredUri),
+                GOLD,
+                &app.gate_state(OpenDeferredUri),
+            );
+            p.button(
+                DismissDeferredUri,
+                area(ux + uw - 88., uy + 6., 78., 26.),
+                crate::language::msg(crate::language::Msg::ViewDismissDeferredUri),
+                0,
+            );
         }
         let (bar_text, bar_is_warn) = if !app.notice.is_empty() {
             (app.notice.clone(), false)

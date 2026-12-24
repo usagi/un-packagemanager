@@ -114,12 +114,17 @@ enum Act {
     OpenUrlHomepage,
     CancelTransfer,
     TogglePostProcess(u8),
+    ToggleRemoveOption(u8),
+    OpenDeferredUri,
+    DismissDeferredUri,
+    SelfInstall,
     Install,
     Photo,
     ManagerUpdate,
 }
 enum Completion {
     Wake,
+    OpenUri(unpm_engine::ipc::UnpmUri),
     SelfUpdated(semver::Version),
     Manager(u64, Result<Option<manager::Asset>, String>),
     Switched(Result<(), String>),
@@ -209,6 +214,10 @@ struct App {
     mods: ModifiersState,
     proxy: winit::event_loop::EventLoopProxy<Completion>,
     skip_enter: bool,
+    deferred_uri: Option<unpm_engine::ipc::UnpmUri>,
+    pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
+    ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
+    self_installed: bool,
 }
 #[cfg(feature = "rehearsal")]
 fn trial_config(root: &Path) -> Result<()> {
@@ -262,6 +271,8 @@ impl App {
     fn new(
         proxy: winit::event_loop::EventLoopProxy<Completion>,
         prefetched: Option<(String, Vec<Offer>)>,
+        initial_uri: Option<unpm_engine::ipc::UnpmUri>,
+        ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let fonts = [
             font("segoeui.ttf", "meiryo.ttc")?,
@@ -380,14 +391,22 @@ impl App {
             mods: ModifiersState::empty(),
             proxy,
             skip_enter: false,
+            deferred_uri: None,
+            pending_open_uri: initial_uri,
+            ipc_blocked,
+            self_installed: false,
         };
+        h.self_installed = un_packagemanager::self_install::load_meta(&h.base)
+            .ok()
+            .flatten()
+            .is_some();
         h.reload()?;
         let arg1 = std::env::args_os().nth(1);
         if !bundled {
-            if arg1.as_deref() == Some(std::ffi::OsStr::new("--library")) {
-                h.page = Page::Library;
-            } else if arg1.as_deref() == Some(std::ffi::OsStr::new("--catalog")) {
+            if h.pending_open_uri.is_some() || arg1.as_deref() == Some(std::ffi::OsStr::new("--catalog")) {
                 h.page = Page::Catalog;
+            } else if arg1.as_deref() == Some(std::ffi::OsStr::new("--library")) {
+                h.page = Page::Library;
             } else {
                 h.page = if !h.rows.is_empty() {
                     Page::Library
@@ -423,6 +442,26 @@ impl App {
             });
         }
         Ok(h)
+    }
+    fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
+        let id = uri.product_id();
+        if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
+            self.page = Page::Catalog;
+            self.product = pos;
+            self.photo = false;
+            self.details = false;
+            self.release_notes = false;
+            self.version_picker = false;
+            self.load_art();
+            if self.feed_state_for(id) == FeedState::Unverified {
+                let _ = self.feed_for(id.to_owned());
+            }
+        } else {
+            self.record_notice(crate::language::format(
+                crate::language::Msg::ManagerUriProductNotFound,
+                &[("id", id)],
+            ));
+        }
     }
     fn offers_for_product(&self, id: &str) -> &[Offer] {
         self.feeds.get(id).map_or(&[], |f| f.offers.as_slice())
@@ -1261,12 +1300,31 @@ impl App {
                 let r = self.row().context(crate::language::msg(
                     crate::language::Msg::ManagerNoInstallation,
                 ))?;
+                let ledger_count = unpm_engine::ledger::LedgerStore::new(&self.base)
+                    .load(
+                        &r.product,
+                        &unpm_engine::placement::LogicalRoot(r.path.clone()),
+                    )
+                    .map(|recs| {
+                        recs.iter()
+                            .filter(|rec| {
+                                matches!(
+                                    rec.phase,
+                                    unpm_engine::ledger::EffectPhase::Applying
+                                        | unpm_engine::ledger::EffectPhase::Applied
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
                 self.pending = Some(Pending {
                     path: r.path.clone(),
                     page: 0,
                     intent: Intent::Forget(r.entry.clone()),
                     post_spec: Default::default(),
                     post_choice: Default::default(),
+                    remove_opts: unpm_engine::uninstall::UninstallOptions::default(),
+                    ledger_count,
                 })
             }
             PathInfo(id) if self.selected == Some(id) => {
@@ -1329,6 +1387,37 @@ impl App {
                     }
                     task.post_choice.clamp_to(&task.post_spec);
                 }
+            }
+            ToggleRemoveOption(bit) => {
+                if let Some(task) = &mut self.pending {
+                    match bit {
+                        0 => task.remove_opts.unregister = !task.remove_opts.unregister,
+                        1 => task.remove_opts.remove_side_effects = !task.remove_opts.remove_side_effects,
+                        2 => task.remove_opts.move_to_trash = !task.remove_opts.move_to_trash,
+                        _ => {}
+                    }
+                    task.remove_opts.enforce_invariants();
+                }
+            }
+            OpenDeferredUri => {
+                if let Some(uri) = self.deferred_uri.take() {
+                    self.focus_uri_product(&uri);
+                }
+            }
+            DismissDeferredUri => {
+                self.deferred_uri = None;
+            }
+            SelfInstall => {
+                let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;
+                self.self_installed = true;
+                let mut msg = crate::language::format(
+                    crate::language::Msg::ViewSelfInstallDone,
+                    &[("path", &display(&report.launcher_exe))],
+                );
+                if !report.legacy_references.is_empty() {
+                    msg = format!("{msg} ({} legacy shortcuts preserved)", report.legacy_references.len());
+                }
+                self.record_notice(msg);
             }
             Confirm => self.confirm()?,
             Cancel => self.pending = None,
@@ -1864,7 +1953,10 @@ fn check_notify_offers() -> Option<(String, Vec<Offer>)> {
     Some((manifest.id, offers))
 }
 
-fn run(prefetched: Option<(String, Vec<Offer>)>) -> Result<()> {
+fn run(
+    prefetched: Option<(String, Vec<Offer>)>,
+    initial_uri: Option<(String, unpm_engine::ipc::UnpmUri)>,
+) -> Result<()> {
     let dir = manager::launcher()?.parent().unwrap().to_owned();
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
         .join("UNPackageManager");
@@ -1877,12 +1969,35 @@ fn run(prefetched: Option<(String, Vec<Offer>)>) -> Result<()> {
     };
     let instance = match single_instance::SingleInstance::acquire(&scope)? {
         single_instance::AcquireResult::Primary(p) => p,
-        single_instance::AcquireResult::AlreadyRunning => return Ok(()),
+        single_instance::AcquireResult::AlreadyRunning => {
+            if let Some((raw, _)) = initial_uri {
+                let _ = un_packagemanager::ipc::send_uri(&base, &raw)?;
+            }
+            return Ok(());
+        }
     };
     let events = EventLoop::<Completion>::with_user_event().build()?;
-    instance.spawn_wake_listener(events.create_proxy())?;
-    let mut app = App::new(events.create_proxy(), prefetched)?;
+    let proxy = events.create_proxy();
+    instance.spawn_wake_listener(proxy.clone())?;
+    let ipc_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ipc_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if !bundled {
+        let blocked_flag = ipc_blocked.clone();
+        let ipc_proxy = proxy.clone();
+        let _ = un_packagemanager::ipc::spawn_server(base.clone(), ipc_stop.clone(), move |uri| {
+            let blocked = blocked_flag.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = ipc_proxy.send_event(Completion::OpenUri(uri));
+            !blocked
+        });
+    }
+    let mut app = App::new(
+        proxy,
+        prefetched,
+        initial_uri.map(|(_, u)| u),
+        ipc_blocked,
+    )?;
     events.run_app(&mut app)?;
+    ipc_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 #[path = "../linux/gui.rs"]
@@ -1892,9 +2007,39 @@ fn entry() -> Result<()> {
     if manager::bootstrap(&args)? {
         return Ok(());
     }
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+        .join("UNPackageManager");
+    if args.first().map(String::as_str) == Some("self-install") {
+        let reg_uri = args.iter().any(|a| a == "--register-uri");
+        let shortcut = args.iter().any(|a| a == "--shortcut");
+        let report = un_packagemanager::self_install::install_self(&base, reg_uri, shortcut)?;
+        println!("INSTALLED {}", report.launcher_exe.display());
+        for legacy in report.legacy_references {
+            println!("LEGACY_SHORTCUT {} -> {}", legacy.shortcut_path.display(), legacy.target_path.display());
+        }
+        return Ok(());
+    }
+    if args == ["self-install-status"] {
+        match un_packagemanager::self_install::load_meta(&base)? {
+            Some(m) => println!("INSTALLED {} {} uri={}", m.version, un_packagemanager::self_install::launcher_exe_path(&base).display(), m.uri_registered),
+            None => println!("NOT_INSTALLED"),
+        }
+        return Ok(());
+    }
+    if args == ["self-uninstall"] {
+        for n in un_packagemanager::self_install::uninstall_self(&base)? {
+            println!("{n}");
+        }
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--open-uri") {
+        let raw = args.get(1).context("missing URI after --open-uri")?.clone();
+        let parsed = unpm_engine::ipc::parse_unpm_uri(&raw)?;
+        return run(None, Some((raw, parsed)));
+    }
     if args.first().map(String::as_str) == Some("--notify-if-available") {
         if let Some(prefetched) = check_notify_offers() {
-            return run(Some(prefetched));
+            return run(Some(prefetched), None);
         }
         return Ok(());
     }
@@ -1905,7 +2050,7 @@ fn entry() -> Result<()> {
         un_packagemanager::supervisor::status::init(&args)?;
         return service_gui::run(args);
     }
-    run(None)
+    run(None, None)
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("ssh") {

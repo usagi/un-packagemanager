@@ -199,6 +199,10 @@ impl App {
         surface.resize(bw, bh).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut buf = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
         buf.fill(BG);
+        self.ipc_blocked.store(
+            self.busy || self.pending.is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         paint::draw(self, &mut buf, size.width as usize);
         buf.present().map_err(|e| anyhow::anyhow!("{e}"))?;
         self.surface = Some(surface);
@@ -254,6 +258,34 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
+            Completion::OpenUri(uri) => {
+                if self.busy || self.pending.is_some() {
+                    self.deferred_uri = Some(uri);
+                } else {
+                    if let Some(w) = self.win.clone() {
+                        w.set_minimized(false);
+                        w.focus_window();
+                        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                        if let Ok(h) = w.window_handle()
+                            && let RawWindowHandle::Win32(win32) = h.as_raw()
+                        {
+                            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+                            unsafe {
+                                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                    hwnd,
+                                    windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                                );
+                                windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                            }
+                        }
+                    }
+                    self.focus_uri_product(&uri);
+                }
+                if let Some(w) = &self.win {
+                    w.request_redraw();
+                }
+                return;
+            }
             Completion::SelfUpdated(v) => {
                 self.cached_runtime = Some(v.clone());
                 self.record_notice(language::format(
@@ -289,6 +321,9 @@ impl ApplicationHandler<Completion> for App {
                         }
                         self.shelf.art.clear();
                         self.load_art();
+                        if let Some(uri) = self.pending_open_uri.take() {
+                            self.focus_uri_product(&uri);
+                        }
                         if self.page == Page::Catalog {
                             self.pressed = None;
                             self.focus = None;

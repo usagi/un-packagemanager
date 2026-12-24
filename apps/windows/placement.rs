@@ -45,6 +45,8 @@ struct Pending {
     page: usize,
     post_spec: un_packagemanager::catalog::PostProcess,
     post_choice: un_packagemanager::post_process::PostProcessChoice,
+    remove_opts: unpm_engine::uninstall::UninstallOptions,
+    ledger_count: usize,
 }
 fn display(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -308,6 +310,8 @@ impl App {
             page: 0,
             post_spec,
             post_choice,
+            remove_opts: unpm_engine::uninstall::UninstallOptions::default(),
+            ledger_count: 0,
         });
         Ok(())
     }
@@ -317,6 +321,7 @@ impl App {
             intent,
             post_spec,
             post_choice,
+            mut remove_opts,
             ..
         } = self.pending.take().context(crate::language::msg(
             crate::language::Msg::PlacementSelectAgain,
@@ -324,13 +329,63 @@ impl App {
         let base = self.base.clone();
         match intent {
             Intent::Forget(entry) => {
-                Index::edit(&base, &entry, true)?;
-                self.selected = None;
-                self.reload()?;
-                self.notice = crate::language::msg(
-                    crate::language::Msg::PlacementRemovedFromLibraryAppAndSettings,
-                )
-                .into();
+                remove_opts.enforce_invariants();
+                ensure!(
+                    remove_opts.any_selected(),
+                    crate::language::msg(crate::language::Msg::ViewRemoveNothingSelected)
+                );
+                let other_placements: Vec<PathBuf> = self
+                    .rows
+                    .iter()
+                    .filter(|r| r.id != entry.id)
+                    .map(|r| r.path.clone())
+                    .collect();
+                if remove_opts.move_to_trash || remove_opts.remove_side_effects {
+                    self.spawn(move || {
+                        if remove_opts.move_to_trash {
+                            un_packagemanager::uninstall::validate_target_only(
+                                &base,
+                                &entry.path,
+                                &other_placements,
+                            )?;
+                        }
+                        let mut parts = Vec::new();
+                        if remove_opts.remove_side_effects {
+                            let notes = un_packagemanager::post_process::cleanup_placement(
+                                &base,
+                                &entry.product,
+                                entry.id,
+                                &entry.path,
+                            )?;
+                            if !notes.is_empty() {
+                                parts.push(notes.join(", "));
+                            }
+                        }
+                        if remove_opts.move_to_trash {
+                            un_packagemanager::uninstall::move_dir_to_recycle_bin(&entry.path)?;
+                            parts.push("Recycle Bin".into());
+                        }
+                        if remove_opts.unregister {
+                            Index::edit(&base, &entry, true)?;
+                            parts.push(
+                                crate::language::msg(
+                                    crate::language::Msg::PlacementRemovedFromLibraryAppAndSettings,
+                                )
+                                .into(),
+                            );
+                        }
+                        Ok((parts.join(" / "), None))
+                    })?;
+                    self.notice = crate::language::msg(crate::language::Msg::ViewRemoveHeading).into();
+                } else {
+                    Index::edit(&base, &entry, true)?;
+                    self.selected = None;
+                    self.reload()?;
+                    self.notice = crate::language::msg(
+                        crate::language::Msg::PlacementRemovedFromLibraryAppAndSettings,
+                    )
+                    .into();
+                }
             }
             Intent::Register(m) => {
                 self.spawn(move || {

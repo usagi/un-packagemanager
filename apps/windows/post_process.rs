@@ -104,7 +104,7 @@ fn sanitize_shortcut_stem(name: &str) -> String {
     }
 }
 
-fn collision_safe_lnk_path(dir: &Path, product_name: &str, install_root: &Path) -> PathBuf {
+pub fn collision_safe_lnk_path(dir: &Path, product_name: &str, install_root: &Path) -> PathBuf {
     let stem = sanitize_shortcut_stem(product_name);
     let primary = dir.join(format!("{stem}.lnk"));
     if !primary.exists() {
@@ -191,7 +191,7 @@ pub fn start_menu_programs_dir() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn create_shortcut_lnk(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &str) -> Result<()> {
+pub fn create_shortcut_lnk(lnk_path: &Path, target_exe: &Path, work_dir: &Path, desc: &str) -> Result<()> {
     use windows::{
         Win32::{
             System::Com::{

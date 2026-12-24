@@ -389,15 +389,18 @@ mod catalog_data;
 mod desktop_gui;
 #[cfg(feature = "gui")]
 mod gui;
+mod ipc;
 #[path = "../windows/language.rs"]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod language;
 mod post_process;
+mod self_install;
 #[path = "../windows/self_update.rs"]
 mod self_update;
 mod service;
 mod store;
 mod terminal;
+mod uninstall;
 mod remote_ssh;
 
 fn unix_now_secs() -> u64 {
@@ -545,6 +548,69 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .context("placement not found")?;
             let notes = post_process::cleanup_placement(&paths, &row.product, &row.root, None)?;
             for n in notes {
+                println!("{n}");
+            }
+            Ok(true)
+        }
+        "uninstall" if a.len() >= 2 && a.len() <= 4 => {
+            let id: u32 = a[1].parse()?;
+            let do_cleanup = a.iter().any(|x| x == "--cleanup");
+            let do_trash = a.iter().any(|x| x == "--trash");
+            let rows = library.load()?;
+            let row = rows
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .context("placement not found")?;
+            let others: Vec<PathBuf> = rows
+                .iter()
+                .filter(|r| r.id != id)
+                .map(|r| r.root.clone())
+                .collect();
+            if do_trash {
+                uninstall::validate_target_only(&paths, &row.root, &others)?;
+            }
+            if do_cleanup {
+                for n in post_process::cleanup_placement(&paths, &row.product, &row.root, None)? {
+                    println!("CLEANUP {n}");
+                }
+            }
+            if do_trash {
+                let dest = uninstall::move_dir_to_trash(&paths, &row.root)?;
+                println!("TRASHED {}", dest.display());
+            }
+            if let Some(removed) = library.forget(unpm_engine::placement::PlacementId(id))? {
+                println!("FORGOT #{} {}", removed.id, removed.product);
+            }
+            Ok(true)
+        }
+        "self-install" => {
+            let reg_uri = a.iter().any(|x| x == "--register-uri");
+            let desktop = a.iter().any(|x| x == "--desktop-entry");
+            let report = self_install::install_self(&paths, reg_uri, desktop)?;
+            println!("INSTALLED {}", report.launcher_exe.display());
+            if let Some(dp) = report.desktop_entry {
+                println!("DESKTOP {}", dp.display());
+            }
+            for (u, cmd) in report.legacy_systemd_units {
+                println!("LEGACY_UNIT {} {}", u.display(), cmd);
+            }
+            Ok(true)
+        }
+        "self-install-status" => {
+            match self_install::load_meta(&paths)? {
+                Some(m) => println!(
+                    "INSTALLED {} {} uri={}",
+                    m.version,
+                    self_install::launcher_exe_path(&paths).display(),
+                    m.uri_registered
+                ),
+                None => println!("NOT_INSTALLED"),
+            }
+            Ok(true)
+        }
+        "self-uninstall" => {
+            for n in self_install::uninstall_self(&paths)? {
                 println!("{n}");
             }
             Ok(true)
@@ -704,8 +770,23 @@ fn main() -> Result<()> {
     if a.first().is_some_and(|s| s == "--notify-if-available") {
         return handle_notify(&a);
     }
+    if a.first().is_some_and(|s| s == "--open-uri") {
+        let raw = a.get(1).context("missing URI after --open-uri")?;
+        let uri = unpm_engine::ipc::parse_unpm_uri(raw)?;
+        let paths = unpm_engine::paths::UserPaths::from_env()?;
+        if let Ok(resp) = ipc::send_uri(&paths, raw) {
+            println!("IPC {}", resp.status);
+            return Ok(());
+        }
+        #[cfg(feature = "gui")]
+        if terminal::display_requested() {
+            return desktop_gui::run(desktop_gui::StartMode::OpenUri(uri));
+        }
+        println!("OPEN_URI {}", uri.product_id());
+        return Ok(());
+    }
     let usage = format!(
-        "{}: un-packagemanager [--catalog | --library | --notify-if-available] | install ID [ROOT] | library | register ROOT | forget ID | check-updates | update ID [VERSION] | launch ID | self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
+        "{}: un-packagemanager [--catalog | --library | --notify-if-available | --open-uri URI] | install ID [ROOT] | library | register ROOT | forget ID | uninstall ID [--cleanup] [--trash] | cleanup ID | check-updates | update ID [VERSION] | launch ID | self-install [--register-uri] [--desktop-entry] | self-install-status | self-uninstall | self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
         crate::language::msg(crate::language::Msg::ManagerUsage)
     );
     if a == ["--help"] {

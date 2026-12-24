@@ -37,12 +37,13 @@ use winit::{
     window::{Window, WindowId},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartMode {
     Auto,
     Catalog,
     Library,
     NotifyPlan(Option<PlacementId>),
+    OpenUri(unpm_engine::ipc::UnpmUri),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,11 @@ enum Act {
     Review(u32),
     Pin(u32),
     Forget(u32),
+    ToggleRemoveOpt(u8),
+    ConfirmRemove,
+    CancelRemove,
+    OpenDeferredUri,
+    DismissDeferredUri,
     CopyPath(u32),
     OpenFolder(u32),
     SetChannel(Channel),
@@ -102,6 +108,7 @@ enum Event {
     ProductFeed(String, u64, Result<Vec<LinuxOffer>, String>),
     Progress(TransferStage),
     ActionDone(Result<(String, Option<PlacementId>), String>),
+    OpenUri(unpm_engine::ipc::UnpmUri),
 }
 
 #[derive(Clone)]
@@ -150,10 +157,18 @@ struct DesktopApp {
     down: Option<Act>,
     start_mode: StartMode,
     initialized: bool,
+    remove_target: Option<(u32, unpm_engine::uninstall::UninstallOptions)>,
+    deferred_uri: Option<unpm_engine::ipc::UnpmUri>,
+    pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
+    ipc_blocked: Arc<AtomicBool>,
 }
 
 impl DesktopApp {
-    fn new(start_mode: StartMode, proxy: EventLoopProxy<Event>) -> Result<Self> {
+    fn new(
+        start_mode: StartMode,
+        proxy: EventLoopProxy<Event>,
+        ipc_blocked: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let paths = UserPaths::from_env()?;
         let catalog = LinuxCatalogStore::open(&paths)?;
         let library = LibraryStore::new(&paths.data_dir);
@@ -195,8 +210,16 @@ impl DesktopApp {
             mouse: (-1., -1.),
             focus: None,
             down: None,
-            start_mode,
+            start_mode: start_mode.clone(),
             initialized: false,
+            remove_target: None,
+            deferred_uri: None,
+            pending_open_uri: if let StartMode::OpenUri(u) = &start_mode {
+                Some(u.clone())
+            } else {
+                None
+            },
+            ipc_blocked,
         };
         app.reload_library();
         app.catalog_items = app.catalog.cached().unwrap_or_default();
@@ -204,7 +227,7 @@ impl DesktopApp {
             app.post_choice = crate::post_process::PostProcessChoice::defaults_for(&e.product.post_process);
         }
         app.page = match start_mode {
-            StartMode::Catalog => Page::Catalog,
+            StartMode::Catalog | StartMode::OpenUri(_) => Page::Catalog,
             StartMode::Library => Page::Library,
             StartMode::NotifyPlan(Some(id)) => {
                 app.selected_id = Some(id.0);
@@ -559,11 +582,72 @@ impl DesktopApp {
                 self.reload_library();
             }
             Act::Forget(id) => {
-                if let Err(e) = self.library.forget(PlacementId(id)) {
-                    self.notice = format!("{e}");
-                }
-                self.reload_library();
+                self.remove_target = Some((id, unpm_engine::uninstall::UninstallOptions::default()));
             }
+            Act::ToggleRemoveOpt(bit) => {
+                if let Some((_, opts)) = &mut self.remove_target {
+                    match bit {
+                        0 => opts.unregister = !opts.unregister,
+                        1 => opts.remove_side_effects = !opts.remove_side_effects,
+                        2 => opts.move_to_trash = !opts.move_to_trash,
+                        _ => {}
+                    }
+                    opts.enforce_invariants();
+                }
+            }
+            Act::CancelRemove => self.remove_target = None,
+            Act::ConfirmRemove => {
+                if let Some((id, mut opts)) = self.remove_target.take() {
+                    opts.enforce_invariants();
+                    if opts.any_selected()
+                        && let Some(row) = self.rows.iter().find(|r| r.entry.id == id).cloned()
+                    {
+                        let others: Vec<PathBuf> = self
+                            .rows
+                            .iter()
+                            .filter(|r| r.entry.id != id)
+                            .map(|r| r.entry.root.clone())
+                            .collect();
+                        let res = (|| -> Result<String> {
+                            if opts.move_to_trash {
+                                crate::uninstall::validate_target_only(&self.paths, &row.entry.root, &others)?;
+                            }
+                            let mut parts = Vec::new();
+                            if opts.remove_side_effects {
+                                let notes = crate::post_process::cleanup_placement(
+                                    &self.paths,
+                                    &row.entry.product,
+                                    &row.entry.root,
+                                    None,
+                                )?;
+                                if !notes.is_empty() {
+                                    parts.push(notes.join(", "));
+                                }
+                            }
+                            if opts.move_to_trash {
+                                crate::uninstall::move_dir_to_trash(&self.paths, &row.entry.root)?;
+                                parts.push("Trash".into());
+                            }
+                            if opts.unregister {
+                                self.library.forget(PlacementId(id))?;
+                                parts.push(language::msg(Msg::ViewRemoveFromLibrary).into());
+                            }
+                            Ok(parts.join(" / "))
+                        })();
+                        self.notice = match res {
+                            Ok(m) => m,
+                            Err(e) => format!("{e:#}"),
+                        };
+                        self.reload_library();
+                    }
+                }
+            }
+            Act::OpenDeferredUri => {
+                if let Some(uri) = self.deferred_uri.take() {
+                    self.focus_uri_product(&uri);
+                }
+            }
+            Act::DismissDeferredUri => self.deferred_uri = None,
             Act::CopyPath(id) => {
                 if let Some(r) = self.rows.iter().find(|r| r.entry.id == id) {
                     let text = r.entry.root.display().to_string();
@@ -669,7 +753,9 @@ impl DesktopApp {
                 down: self.down,
             };
 
-            if self.release_notes {
+            if self.remove_target.is_some() {
+                self.paint_remove_confirm(&mut s, w, h);
+            } else if self.release_notes {
                 self.paint_release_notes(&mut s, w, h);
             } else if self.version_picker {
                 self.paint_version_picker(&mut s, w, h);
@@ -680,6 +766,37 @@ impl DesktopApp {
                     Page::Update => self.paint_update(&mut s, w, h),
                 }
             }
+            if let Some(uri) = &self.deferred_uri {
+                let ux = 24.;
+                let uy = h - 102.;
+                let uw = (w - 48.).max(320.);
+                s.block(ux, uy, uw, 38., 8., CARD);
+                s.txt(
+                    ux + 12.,
+                    uy + 10.,
+                    (uw - 220.).max(100.),
+                    13.,
+                    0,
+                    GOLD,
+                    &language::format(Msg::ViewDeferredUriBanner, &[("id", uri.product_id())]),
+                );
+                s.button(
+                    Act::OpenDeferredUri,
+                    area(ux + uw - 210., uy + 6., 116., 26.),
+                    language::msg(Msg::ViewOpenDeferredUri),
+                    GOLD,
+                );
+                s.button(
+                    Act::DismissDeferredUri,
+                    area(ux + uw - 88., uy + 6., 78., 26.),
+                    language::msg(Msg::ViewDismissDeferredUri),
+                    0,
+                );
+            }
+            self.ipc_blocked.store(
+                self.busy || self.remove_target.is_some(),
+                Ordering::Relaxed,
+            );
             let buttons = s.buttons;
             self.buttons = buttons;
             self.fonts = fonts;
@@ -1315,6 +1432,80 @@ impl DesktopApp {
         s.button(Act::OpenGitHub, area(44., h - 64., 180., 40.), language::msg(Msg::ViewOpenGitHub), 0);
         s.button(Act::CloseReleaseNotes, area(w - 220., h - 64., 176., 40.), language::msg(Msg::ViewBackEsc), 0);
     }
+
+    fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
+        let id = uri.product_id();
+        if let Some(pos) = self.catalog_items.iter().position(|e| e.product.id == id) {
+            self.catalog_idx = pos;
+            self.page = Page::Catalog;
+            self.remove_target = None;
+            self.release_notes = false;
+            self.version_picker = false;
+            self.post_choice = crate::post_process::PostProcessChoice::defaults_for(
+                &self.catalog_items[pos].product.post_process,
+            );
+            self.refresh_feeds(vec![id.to_owned()], false);
+        } else {
+            self.notice = language::format(Msg::ManagerUriProductNotFound, &[("id", id)]);
+        }
+    }
+
+    fn paint_remove_confirm(&self, s: &mut Sheet<'_>, w: f32, h: f32) {
+        let Some((id, opts)) = &self.remove_target else {
+            return;
+        };
+        let cw = (w - 80.).min(820.).max(560.);
+        let cx = (w - cw) * 0.5;
+        s.txt(cx, 44., cw, 24., 1, TEXT, language::msg(Msg::ViewRemoveFromLibrary));
+        let path_txt = self
+            .rows
+            .iter()
+            .find(|r| r.entry.id == *id)
+            .map(|r| r.entry.root.display().to_string())
+            .unwrap_or_default();
+        s.block(cx, 96., cw, 82., 12., CARD);
+        s.txt(cx + 20., 112., cw - 40., 13., 1, LILAC, language::msg(Msg::ViewTargetFolder));
+        s.txt(cx + 20., 138., cw - 40., 13., 0, TEXT, &path_txt);
+
+        let py = 198.;
+        let items: [(u8, &str, bool, bool); 3] = [
+            (0, language::msg(Msg::ViewRemoveUnregister), opts.unregister, opts.move_to_trash),
+            (1, language::msg(Msg::ViewRemoveSideEffects), opts.remove_side_effects, false),
+            (2, language::msg(Msg::ViewRemoveMoveToTrash), opts.move_to_trash, false),
+        ];
+        s.block(cx, py, cw, 152., 12., CARD);
+        s.txt(cx + 20., py + 12., cw - 40., 13., 1, LILAC, language::msg(Msg::ViewRemoveHeading));
+        for (i, (bit, label, checked, locked)) in items.iter().enumerate() {
+            let ry = py + 38. + i as f32 * 30.;
+            let cb = area(cx + 20., ry + 3., 17., 17.);
+            s.shape(
+                cb,
+                4.,
+                if *checked { if *locked { MINT } else { GOLD } } else { LILAC },
+                if *checked { 0. } else { 1.4 },
+            );
+            if *checked {
+                s.center(cb, 12., BG, "✓");
+            }
+            s.txt(cx + 46., ry + 2., cw - 150., 13., 0, TEXT, label);
+            if !*locked {
+                s.hit(Act::ToggleRemoveOpt(*bit), area(cx + 16., ry, cw - 32., 28.));
+            }
+        }
+        s.txt(cx + 20., py + 128., cw - 40., 12., 0, DIM, language::msg(Msg::ViewRemoveTrashWarning));
+        s.button(Act::CancelRemove, area(cx, h - 68., 176., 42.), language::msg(Msg::ViewBackEsc), 0);
+        s.button_gated(
+            Act::ConfirmRemove,
+            area(cx + cw - 240., h - 68., 240., 42.),
+            language::msg(Msg::ViewRemove),
+            GOLD,
+            &if opts.any_selected() {
+                GateState::Ready
+            } else {
+                GateState::Disabled(language::msg(Msg::ViewRemoveNothingSelected).into())
+            },
+        );
+    }
 }
 
 impl ApplicationHandler<Event> for DesktopApp {
@@ -1379,9 +1570,18 @@ impl ApplicationHandler<Event> for DesktopApp {
                         &e.product.post_process,
                     );
                 }
-                if let Some(e) = self.selected_catalog() {
+                if let Some(uri) = self.pending_open_uri.take() {
+                    self.focus_uri_product(&uri);
+                } else if let Some(e) = self.selected_catalog() {
                     let id = e.product.id.clone();
                     self.refresh_feeds(vec![id], false);
+                }
+            }
+            Event::OpenUri(uri) => {
+                if self.busy || self.remove_target.is_some() {
+                    self.deferred_uri = Some(uri);
+                } else {
+                    self.focus_uri_product(&uri);
                 }
             }
             Event::Catalog(Err(e)) => self.notice = e,
@@ -1496,7 +1696,21 @@ impl ApplicationHandler<Event> for DesktopApp {
 
 pub fn run(start_mode: StartMode) -> Result<()> {
     let el = EventLoop::<Event>::with_user_event().build()?;
-    let mut app = DesktopApp::new(start_mode, el.create_proxy())?;
+    let proxy = el.create_proxy();
+    let ipc_stop = Arc::new(AtomicBool::new(false));
+    let ipc_blocked = Arc::new(AtomicBool::new(false));
+    if let Ok(paths) = UserPaths::from_env() {
+        let stop_c = ipc_stop.clone();
+        let blocked_c = ipc_blocked.clone();
+        let proxy_c = proxy.clone();
+        let _ = crate::ipc::spawn_server(paths, stop_c, move |uri| {
+            let blocked = blocked_c.load(Ordering::Relaxed);
+            let _ = proxy_c.send_event(Event::OpenUri(uri));
+            !blocked
+        });
+    }
+    let mut app = DesktopApp::new(start_mode, proxy, ipc_blocked)?;
     el.run_app(&mut app)?;
+    ipc_stop.store(true, Ordering::Relaxed);
     Ok(())
 }
