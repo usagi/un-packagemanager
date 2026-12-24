@@ -113,6 +113,7 @@ enum Act {
     OpenUrlReleases,
     OpenUrlHomepage,
     CancelTransfer,
+    TogglePostProcess(u8),
     Install,
     Photo,
     ManagerUpdate,
@@ -1264,6 +1265,8 @@ impl App {
                     path: r.path.clone(),
                     page: 0,
                     intent: Intent::Forget(r.entry.clone()),
+                    post_spec: Default::default(),
+                    post_choice: Default::default(),
                 })
             }
             PathInfo(id) if self.selected == Some(id) => {
@@ -1312,6 +1315,19 @@ impl App {
             PathPage(n) => {
                 if let Some(task) = &mut self.pending {
                     task.page = n
+                }
+            }
+            TogglePostProcess(bit) => {
+                if let Some(task) = &mut self.pending {
+                    match bit {
+                        0 => task.post_choice.shortcut_desktop = !task.post_choice.shortcut_desktop,
+                        1 => task.post_choice.shortcut_start_menu = !task.post_choice.shortcut_start_menu,
+                        2 => task.post_choice.add_to_path = !task.post_choice.add_to_path,
+                        3 => task.post_choice.open_manual = !task.post_choice.open_manual,
+                        4 => task.post_choice.launch = !task.post_choice.launch,
+                        _ => {}
+                    }
+                    task.post_choice.clamp_to(&task.post_spec);
                 }
             }
             Confirm => self.confirm()?,

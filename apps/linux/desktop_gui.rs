@@ -61,6 +61,7 @@ enum Act {
     RefreshCatalog,
     RefreshLibrary,
     ToggleCatalogChannel(Channel),
+    TogglePostProcess(u8),
     InstallProduct,
     OpenHomepage,
     OpenGitHub,
@@ -129,6 +130,7 @@ struct DesktopApp {
     catalog_items: Vec<Entry>,
     catalog_idx: usize,
     catalog_channel: Channel,
+    post_choice: crate::post_process::PostProcessChoice,
     rows: Vec<RowView>,
     selected_id: Option<u32>,
     feeds: HashMap<String, ProductFeed<LinuxOffer>>,
@@ -175,6 +177,7 @@ impl DesktopApp {
             catalog_items: Vec::new(),
             catalog_idx: 0,
             catalog_channel: Channel::Stable,
+            post_choice: Default::default(),
             rows: Vec::new(),
             selected_id: None,
             feeds: HashMap::new(),
@@ -197,6 +200,9 @@ impl DesktopApp {
         };
         app.reload_library();
         app.catalog_items = app.catalog.cached().unwrap_or_default();
+        if let Some(e) = app.catalog_items.first() {
+            app.post_choice = crate::post_process::PostProcessChoice::defaults_for(&e.product.post_process);
+        }
         app.page = match start_mode {
             StartMode::Catalog => Page::Catalog,
             StartMode::Library => Page::Library,
@@ -334,7 +340,13 @@ impl DesktopApp {
         }
     }
 
-    fn start_transfer(&mut self, target_root: PathBuf, offer: LinuxOffer, register_product: bool) {
+    fn start_transfer(
+        &mut self,
+        target_root: PathBuf,
+        offer: LinuxOffer,
+        register_product: bool,
+        post: Option<(String, crate::catalog_data::PostProcess, crate::post_process::PostProcessChoice)>,
+    ) {
         if self.busy {
             return;
         }
@@ -346,7 +358,7 @@ impl DesktopApp {
             total: offer.size,
         });
         let src = self.source.clone();
-        let data_dir = self.paths.data_dir.clone();
+        let paths = self.paths.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let res = (|| -> Result<(String, Option<PlacementId>)> {
@@ -360,7 +372,7 @@ impl DesktopApp {
                 backend::activate_spec(&offer.spec, &target_root, &offer.version.to_string())?;
                 let (_, st) = backend::inspect_any(&target_root, false)?;
                 let pid = if register_product {
-                    let lib = LibraryStore::new(&data_dir);
+                    let lib = LibraryStore::new(&paths.data_dir);
                     Some(lib.register(
                         &st.product,
                         &LogicalRoot(target_root.clone()),
@@ -371,6 +383,19 @@ impl DesktopApp {
                 } else {
                     None
                 };
+                if let (Some(p), Some((prod_name, post_spec, post_choice))) = (pid, post)
+                    && post_spec.has_visible_actions()
+                {
+                    let _ = crate::post_process::apply(
+                        &paths,
+                        &offer.spec,
+                        &prod_name,
+                        p.0,
+                        &target_root,
+                        &post_spec,
+                        post_choice,
+                    );
+                }
                 Ok((format!("{} {}", offer.spec.id, offer.version), pid))
             })()
             .map_err(|e| format!("{e:#}"));
@@ -410,6 +435,9 @@ impl DesktopApp {
                 if i < self.catalog_items.len() {
                     self.catalog_idx = i;
                     let id = self.catalog_items[i].product.id.clone();
+                    self.post_choice = crate::post_process::PostProcessChoice::defaults_for(
+                        &self.catalog_items[i].product.post_process,
+                    );
                     self.refresh_feeds(vec![id], false);
                 }
             }
@@ -431,6 +459,19 @@ impl DesktopApp {
                 self.refresh_feeds(ids, true);
             }
             Act::ToggleCatalogChannel(ch) => self.catalog_channel = ch,
+            Act::TogglePostProcess(bit) => {
+                if let Some(spec) = self.selected_catalog().map(|e| e.product.post_process.clone()) {
+                    match bit {
+                        0 => self.post_choice.shortcut_desktop = !self.post_choice.shortcut_desktop,
+                        1 => self.post_choice.shortcut_start_menu = !self.post_choice.shortcut_start_menu,
+                        2 => self.post_choice.add_to_path = !self.post_choice.add_to_path,
+                        3 => self.post_choice.open_manual = !self.post_choice.open_manual,
+                        4 => self.post_choice.launch = !self.post_choice.launch,
+                        _ => {}
+                    }
+                    self.post_choice.clamp_to(&spec);
+                }
+            }
             Act::InstallProduct => {
                 if let Some(e) = self.selected_catalog().cloned()
                     && let Ok((_, spec)) = self.catalog.spec_for(&e.product.id)
@@ -439,7 +480,12 @@ impl DesktopApp {
                     if let Some(i) = candidate_index(offers, None, self.catalog_channel) {
                         let offer = offers[i].clone();
                         let root = self.paths.data_dir.join("apps").join(&spec.directory);
-                        self.start_transfer(root, offer, true);
+                        let post = Some((
+                            e.product.name.clone(),
+                            e.product.post_process.clone(),
+                            self.post_choice,
+                        ));
+                        self.start_transfer(root, offer, true, post);
                     }
                 }
             }
@@ -569,7 +615,7 @@ impl DesktopApp {
                     && let Some(offer) = self.candidate_for_row(r).cloned()
                 {
                     let root = r.entry.root.clone();
-                    self.start_transfer(root, offer, true);
+                    self.start_transfer(root, offer, true, None);
                 }
             }
             Act::CancelTransfer => {
@@ -792,6 +838,44 @@ impl DesktopApp {
                 "GitHub",
                 0,
             );
+        }
+
+        if item.product.post_process.has_visible_actions() {
+            use crate::catalog_data::PostProcessMode;
+            let mut items = Vec::new();
+            let pp = &item.product.post_process;
+            if pp.shortcut_desktop.is_active() {
+                items.push((0u8, language::msg(Msg::ViewPostDesktopShortcut), pp.shortcut_desktop == PostProcessMode::On, self.post_choice.shortcut_desktop));
+            }
+            if pp.shortcut_start_menu.is_active() {
+                items.push((1u8, language::msg(Msg::ViewPostStartMenuShortcut), pp.shortcut_start_menu == PostProcessMode::On, self.post_choice.shortcut_start_menu));
+            }
+            if let Some(a) = &pp.add_to_path
+                && a.mode.is_active()
+            {
+                items.push((2u8, language::msg(Msg::ViewPostAddToPath), a.mode == PostProcessMode::On, self.post_choice.add_to_path));
+            }
+            if let Some(m) = &pp.open_manual
+                && m.mode.is_active()
+            {
+                items.push((3u8, language::msg(Msg::ViewPostOpenManual), m.mode == PostProcessMode::On, self.post_choice.open_manual));
+            }
+            if pp.launch.is_active() {
+                items.push((4u8, language::msg(Msg::ViewPostLaunchAfter), pp.launch == PostProcessMode::On, self.post_choice.launch));
+            }
+            s.txt(card.x + 16., card.y + 152., card.w - 32., 12., 1, LILAC, language::msg(Msg::ViewPostProcessHeading));
+            for (idx, (bit, lbl, is_on, checked)) in items.iter().enumerate() {
+                let ry = card.y + 174. + idx as f32 * 24.;
+                let chk = area(card.x + 16., ry + 2., 15., 15.);
+                s.shape(chk, 4., if *checked { if *is_on { MINT } else { GOLD } } else { LILAC }, if *checked { 0. } else { 1.2 });
+                if *checked {
+                    s.center(chk, 11., BG, "✓");
+                }
+                s.txt(card.x + 38., ry + 1., card.w - 92., 12., 0, TEXT, lbl);
+                if !is_on {
+                    s.hit(Act::TogglePostProcess(*bit), area(card.x + 12., ry, card.w - 24., 22.));
+                }
+            }
         }
 
         if self.busy {
@@ -1290,6 +1374,11 @@ impl ApplicationHandler<Event> for DesktopApp {
             Event::Catalog(Ok(items)) => {
                 self.catalog_items = items;
                 self.catalog_idx = 0;
+                if let Some(e) = self.catalog_items.first() {
+                    self.post_choice = crate::post_process::PostProcessChoice::defaults_for(
+                        &e.product.post_process,
+                    );
+                }
                 if let Some(e) = self.selected_catalog() {
                     let id = e.product.id.clone();
                     self.refresh_feeds(vec![id], false);

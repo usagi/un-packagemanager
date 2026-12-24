@@ -9,10 +9,88 @@ pub const FILE: &str = "unpm-catalog.toml";
 pub const MAX_DOC: u64 = 64 * 1024;
 pub const MAX_IMAGE: u64 = 8 << 20;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostProcessMode {
+    #[default]
+    Off,
+    Optional,
+    On,
+}
+impl PostProcessMode {
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenManualSpec {
+    pub mode: PostProcessMode,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddToPathSpec {
+    pub mode: PostProcessMode,
+    pub commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct PostProcess {
+    #[serde(default, skip_serializing_if = "PostProcessMode::is_off")]
+    pub shortcut_desktop: PostProcessMode,
+    #[serde(default, skip_serializing_if = "PostProcessMode::is_off")]
+    pub shortcut_start_menu: PostProcessMode,
+    #[serde(default, skip_serializing_if = "PostProcessMode::is_off")]
+    pub launch: PostProcessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_manual: Option<OpenManualSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_to_path: Option<AddToPathSpec>,
+}
+impl PostProcess {
+    pub fn is_empty(&self) -> bool {
+        self.shortcut_desktop.is_off()
+            && self.shortcut_start_menu.is_off()
+            && self.launch.is_off()
+            && self.open_manual.is_none()
+            && self.add_to_path.is_none()
+    }
+    pub fn has_visible_actions(&self) -> bool {
+        self.shortcut_desktop.is_active()
+            || self.shortcut_start_menu.is_active()
+            || self.launch.is_active()
+            || self.open_manual.as_ref().is_some_and(|m| m.mode.is_active())
+            || self.add_to_path.as_ref().is_some_and(|a| a.mode.is_active())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProductLegacy {
+    schema: u32,
+    id: String,
+    name: String,
+    homepage: Option<String>,
+    summary: Text,
+    description: Text,
+    #[serde(default)]
+    media: Vec<Media>,
+    platform: Platforms,
+    #[serde(default, rename = "extensions")]
+    _extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Product {
-    schema: u32,
+    pub schema: u32,
     pub id: String,
     pub name: String,
     pub homepage: Option<String>,
@@ -21,6 +99,8 @@ pub struct Product {
     #[serde(default)]
     pub media: Vec<Media>,
     pub platform: Platforms,
+    #[serde(default, skip_serializing_if = "PostProcess::is_empty", rename = "post-process")]
+    pub post_process: PostProcess,
     #[serde(default, skip_serializing, rename = "extensions")]
     _extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -164,20 +244,38 @@ impl Product {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let schema = version(bytes)?;
         ensure!(
-            matches!(schema, 1..=3),
+            matches!(schema, 1..=4),
             "unsupported catalog schema {schema}"
         );
         Self::decode(bytes)
     }
     fn decode(bytes: &[u8]) -> Result<Self> {
-        let p: Self = toml::from_str(std::str::from_utf8(bytes)?)?;
+        let schema = version(bytes)?;
+        let s = std::str::from_utf8(bytes)?;
+        let p = if schema <= 3 {
+            let legacy: ProductLegacy = toml::from_str(s)?;
+            Product {
+                schema: legacy.schema,
+                id: legacy.id,
+                name: legacy.name,
+                homepage: legacy.homepage,
+                summary: legacy.summary,
+                description: legacy.description,
+                media: legacy.media,
+                platform: legacy.platform,
+                post_process: PostProcess::default(),
+                _extensions: legacy._extensions,
+            }
+        } else {
+            toml::from_str(s)?
+        };
         p.validate()?;
         Ok(p)
     }
     pub fn validate(&self) -> Result<()> {
         let p = self;
         ensure!(
-            matches!(p.schema, 1..=3)
+            matches!(p.schema, 1..=4)
                 && p.id.len() <= 64
                 && p.id.starts_with(|c: char| c.is_ascii_lowercase())
                 && p.id
@@ -234,10 +332,13 @@ impl Product {
                         p.platform.windows.is_some(),
                         p.platform.linux.is_some()
                     ),
-                    (1, true, false) | (2, _, true)
+                    (1, true, false) | (2, _, true) | (4, true, _) | (4, false, true)
                 ),
                 "catalog/platform mismatch"
             );
+            if p.schema < 4 {
+                ensure!(p.post_process.is_empty(), "post-process requires schema 4");
+            }
             if let Some(pkg) = &p.platform.windows {
                 ensure!(
                     pkg.package_schema == 2
@@ -259,9 +360,14 @@ impl Product {
                 }
             }
             if let Some(pkg) = &p.platform.linux {
+                let launch_ok = if p.schema == 4 {
+                    pkg.launch == "managed" || pkg.executables.contains(&pkg.launch)
+                } else {
+                    pkg.launch == "managed"
+                };
                 ensure!(
                     pkg.package_schema == 1
-                        && pkg.launch == "managed"
+                        && launch_ok
                         && component(&pkg.directory)
                         && (1..=128).contains(&pkg.files.len())
                         && !pkg.executables.is_empty(),
@@ -284,6 +390,53 @@ impl Product {
                             crate::language::Msg::DiagnosticUnknownOrRepeatedExecutable
                         )
                     );
+                }
+            }
+            if p.schema == 4 {
+                if p.post_process.launch.is_active() {
+                    ensure!(
+                        LaunchMode::for_product(&p.id) != LaunchMode::AgentLink,
+                        "post-process.launch is not allowed for background services"
+                    );
+                }
+                if let Some(manual) = &p.post_process.open_manual {
+                    ensure!(
+                        unpm_engine::sanitize::https_url_ok(&manual.url),
+                        "post-process.open-manual requires a valid HTTPS URL"
+                    );
+                }
+                if let Some(path_spec) = &p.post_process.add_to_path {
+                    ensure!(
+                        (1..=8).contains(&path_spec.commands.len()),
+                        "post-process.add-to-path requires 1..=8 commands"
+                    );
+                    let mut seen = BTreeSet::new();
+                    for cmd in &path_spec.commands {
+                        let lower = cmd.to_ascii_lowercase();
+                        ensure!(
+                            component(cmd)
+                                && seen.insert(lower.clone())
+                                && !matches!(
+                                    lower.as_str(),
+                                    "un-packagemanager" | "un-packagemanager.exe"
+                                ),
+                            "invalid or reserved command {cmd}"
+                        );
+                        let win_match = p.platform.windows.as_ref().is_some_and(|w| {
+                            w.files
+                                .iter()
+                                .any(|f| f.eq_ignore_ascii_case(cmd) || f.eq_ignore_ascii_case(&format!("{cmd}.exe")))
+                        });
+                        let linux_match = p
+                            .platform
+                            .linux
+                            .as_ref()
+                            .is_some_and(|l| l.executables.iter().any(|e| e == cmd));
+                        ensure!(
+                            win_match || linux_match,
+                            "post-process.add-to-path command {cmd} does not match declared files"
+                        );
+                    }
                 }
             }
         }
@@ -414,7 +567,7 @@ pub fn discover(mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<Vec
         let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{FILE}");
         let bytes = get(&url, MAX_DOC).with_context(|| repo.clone())?;
         let schema = version(&bytes).with_context(|| repo.clone())?;
-        if schema > 3 {
+        if schema > 4 {
             eprintln!("{repo}: unsupported catalog schema {schema}");
             continue;
         }
@@ -585,7 +738,7 @@ executables=["daemon"]
                 "wrong origin"
             );
             Ok(if url.contains("demo1/") {
-                b"schema=4\nother=10".to_vec()
+                b"schema=5\nother=10".to_vec()
             } else if url.contains("demo2/") {
                 DOC.as_bytes().to_vec()
             } else {
@@ -629,5 +782,65 @@ executables=["daemon"]
             })
             .is_err()
         );
+    }
+    #[test]
+    fn schema4_post_process_validation() {
+        let valid = r#"
+schema = 4
+id = "demo-app"
+name = "Demo App"
+summary = { ja = "短文", en = "Short" }
+description = { ja = "説明", en = "Long" }
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "DemoApp"
+executable = "demo-app.exe"
+files = ["demo-app.exe", "LICENSE"]
+
+[platform.linux-x86_64]
+package-schema = 1
+directory = "DemoApp"
+launch = "demo-app"
+files = ["demo-app", "LICENSE"]
+executables = ["demo-app"]
+
+[post-process]
+shortcut-desktop = "on"
+shortcut-start-menu = "optional"
+launch = "optional"
+
+[post-process.open-manual]
+mode = "optional"
+url = "https://github.com/usagi/demo-app"
+
+[post-process.add-to-path]
+mode = "optional"
+commands = ["demo-app"]
+"#;
+        let p = Product::parse(valid.as_bytes()).unwrap();
+        assert_eq!(p.schema, 4);
+        assert!(p.post_process.has_visible_actions());
+        assert_eq!(p.post_process.shortcut_desktop, PostProcessMode::On);
+
+        // schema 1 rejects [post-process].
+        let legacy_bad = format!(
+            "{DOC}\n[post-process]\nshortcut-desktop = \"on\"\n"
+        );
+        assert!(Product::parse(legacy_bad.as_bytes()).is_err());
+
+        // Non-HTTPS manual URL rejected.
+        let bad_url = valid.replace("https://github.com/usagi/demo-app", "http://example.com/");
+        assert!(Product::parse(bad_url.as_bytes()).is_err());
+
+        // Reserved manager command or undeclared command rejected.
+        let bad_cmd = valid.replace("[\"demo-app\"]", "[\"un-packagemanager\"]");
+        assert!(Product::parse(bad_cmd.as_bytes()).is_err());
+        let undeclared_cmd = valid.replace("[\"demo-app\"]", "[\"other-tool\"]");
+        assert!(Product::parse(undeclared_cmd.as_bytes()).is_err());
+
+        // launch rejected on background service.
+        let svc = valid.replace("id = \"demo-app\"", "id = \"un-agent-link\"");
+        assert!(Product::parse(svc.as_bytes()).is_err());
     }
 }

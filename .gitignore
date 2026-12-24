@@ -59,9 +59,11 @@
 !/crates/unpm-engine/src/
 /crates/unpm-engine/src/*
 !/crates/unpm-engine/src/backend.rs
+!/crates/unpm-engine/src/binding.rs
 !/crates/unpm-engine/src/error.rs
 !/crates/unpm-engine/src/feed.rs
 !/crates/unpm-engine/src/identity.rs
+!/crates/unpm-engine/src/ledger.rs
 !/crates/unpm-engine/src/lib.rs
 !/crates/unpm-engine/src/paths.rs
 !/crates/unpm-engine/src/placement.rs
@@ -99,9 +101,11 @@
 !/apps/windows/package_io.rs
 !/apps/windows/paint.rs
 !/apps/windows/placement.rs
+!/apps/windows/post_process.rs
 !/apps/windows/recovery.rs
 !/apps/windows/self_update.rs
 !/apps/windows/sheet.rs
+!/apps/windows/shim.rs
 !/apps/windows/store.rs
 !/apps/windows/supervisor.rs
 !/apps/windows/un-packagemanager.png
@@ -117,6 +121,7 @@
 !/apps/linux/gui.rs
 !/apps/linux/gui_smoke.py
 !/apps/linux/main.rs
+!/apps/linux/post_process.rs
 !/apps/linux/remote_ssh.rs
 !/apps/linux/service.rs
 !/apps/linux/status.rs

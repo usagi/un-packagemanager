@@ -43,6 +43,8 @@ struct Pending {
     path: PathBuf,
     intent: Intent,
     page: usize,
+    post_spec: un_packagemanager::catalog::PostProcess,
+    post_choice: un_packagemanager::post_process::PostProcessChoice,
 }
 fn display(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -285,15 +287,38 @@ impl App {
                     .clone(),
             )
         };
+        let (post_spec, post_choice) = if matches!(intent, Intent::New(_)) {
+            let spec = self
+                .shelf
+                .entries
+                .get(self.product)
+                .map(|e| e.product.post_process.clone())
+                .unwrap_or_default();
+            let choice = un_packagemanager::post_process::PostProcessChoice::defaults_for(&spec);
+            (spec, choice)
+        } else {
+            (
+                un_packagemanager::catalog::PostProcess::default(),
+                un_packagemanager::post_process::PostProcessChoice::default(),
+            )
+        };
         self.pending = Some(Pending {
             path,
             intent,
             page: 0,
+            post_spec,
+            post_choice,
         });
         Ok(())
     }
     fn confirm(&mut self) -> Result<()> {
-        let Pending { path, intent, .. } = self.pending.take().context(crate::language::msg(
+        let Pending {
+            path,
+            intent,
+            post_spec,
+            post_choice,
+            ..
+        } = self.pending.take().context(crate::language::msg(
             crate::language::Msg::PlacementSelectAgain,
         ))?;
         let base = self.base.clone();
@@ -350,6 +375,7 @@ impl App {
             Intent::New(offer) => {
                 let src = self.source.clone();
                 let channel = self.install_channel;
+                let prod_name = self.shelf.title(&offer.policy.id).to_owned();
                 self.spawn_with_progress(move |cancel, on_progress| {
                     for dir in path
                         .parent()
@@ -383,13 +409,31 @@ impl App {
                     let id = Index::register(&base, &path, &m).context(crate::language::msg(
                         crate::language::Msg::PlacementInstalledRegisterAgainInTheLibrary,
                     ))?;
-                    Ok((
-                        crate::language::format(
-                            crate::language::Msg::InstallationComplete,
-                            &[("name", &label(&path).to_string())],
-                        ),
-                        Some(id),
-                    ))
+                    let mut summary = crate::language::format(
+                        crate::language::Msg::InstallationComplete,
+                        &[("name", &label(&path).to_string())],
+                    );
+                    if post_spec.has_visible_actions() {
+                        match un_packagemanager::post_process::apply(
+                            &base,
+                            &m.id,
+                            &prod_name,
+                            id,
+                            &path,
+                            &m.executable()?,
+                            &post_spec,
+                            post_choice,
+                        ) {
+                            Ok(notes) if !notes.is_empty() => {
+                                summary = format!("{summary} ({})", notes.join(", "));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                summary = format!("{summary} (post-process: {e:#})");
+                            }
+                        }
+                    }
+                    Ok((summary, Some(id)))
                 })?
             }
         }

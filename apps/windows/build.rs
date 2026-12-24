@@ -2,11 +2,40 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=box.ico");
+    println!("cargo:rerun-if-changed=shim.rs");
     println!("cargo:rerun-if-env-changed=RC");
     if env::var("TARGET").unwrap() != "x86_64-pc-windows-msvc" {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let shim_out = out.join("unpm-shim.exe");
+    let mut cmd = Command::new(rustc);
+    cmd.args([
+        "--edition=2024",
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "-C",
+        "opt-level=s",
+        "-C",
+        "panic=abort",
+        "-C",
+        "strip=symbols",
+        "-C",
+        "link-arg=/Brepro",
+        "--remap-path-prefix",
+    ])
+    .arg(format!("{}=/build/unpm", manifest_dir.display()));
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        cmd.arg("--remap-path-prefix")
+            .arg(format!("{}=/build", PathBuf::from(profile).display()));
+    }
+    cmd.arg("-o").arg(&shim_out).arg(manifest_dir.join("shim.rs"));
+    assert!(
+        cmd.status().expect("rustc required to build unpm-shim.exe").success(),
+        "failed to compile unpm-shim.exe"
+    );
     let script = out.join("icon.rc");
     let resource = out.join("icon.res");
     std::fs::write(&script, "1 ICON \"box.ico\"\r\n").unwrap();

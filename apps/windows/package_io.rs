@@ -112,15 +112,32 @@ impl Manifest {
             crate::language::msg(crate::language::Msg::PackageIoProductOrPlatformMismatch)
         );
         let policy = Policy::for_id(&m.id)?;
-        let files = policy.files(m.files.contains_key(WEB_DLL));
-        ensure!(
-            m.files.len() == files.len() + 1
-                && files
-                    .into_iter()
-                    .chain([MANAGER])
-                    .all(|n| m.files.contains_key(n)),
-            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
-        );
+        if m.id == PRODUCT {
+            let files = policy.files(m.files.contains_key(WEB_DLL));
+            ensure!(
+                m.files.len() == files.len() + 1
+                    && files
+                        .into_iter()
+                        .chain([MANAGER])
+                        .all(|n| m.files.contains_key(n)),
+                crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+            );
+        } else {
+            ensure!(
+                (2..=129).contains(&m.files.len())
+                    && m.files.contains_key(MANAGER)
+                    && m.files.contains_key(&policy.executable)
+                    && m.files.keys().all(|k| {
+                        !k.is_empty()
+                            && k.len() <= 128
+                            && !k.starts_with('.')
+                            && !k.ends_with('.')
+                            && k.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                    }),
+                crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+            );
+        }
         Ok(m)
     }
     pub fn executable(&self) -> Result<String> {

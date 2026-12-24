@@ -264,28 +264,50 @@ impl LinuxSource {
 
 pub struct LinuxCatalogStore {
     cache_dir: PathBuf,
-    bindings_dir: PathBuf,
+    legacy_cache_dir: PathBuf,
+    bindings: unpm_engine::binding::BindingStore,
 }
 
 impl LinuxCatalogStore {
     pub fn open(paths: &UserPaths) -> Result<Self> {
-        let cache_dir = paths.cache_dir.join("catalog-v1");
-        let bindings_dir = paths.data_dir.join("catalog-v1");
+        let cache_dir = paths.cache_dir.join("catalog-v2");
+        let legacy_cache_dir = paths.cache_dir.join("catalog-v1");
+        let bindings = unpm_engine::binding::BindingStore::new(&paths.data_dir);
         fs::create_dir_all(&cache_dir)?;
-        fs::create_dir_all(&bindings_dir)?;
+        fs::create_dir_all(bindings.v2_dir())?;
         Ok(Self {
             cache_dir,
-            bindings_dir,
+            legacy_cache_dir,
+            bindings,
         })
     }
 
     pub fn cached(&self) -> Result<Vec<Entry>> {
         let p = self.cache_dir.join("index.json");
-        if !exists(&p)? {
-            return Ok(Vec::new());
+        let path = if exists(&p)? {
+            p
+        } else {
+            let old = self.legacy_cache_dir.join("index.json");
+            if !exists(&old)? {
+                return Ok(Vec::new());
+            }
+            old
+        };
+        let entries: Vec<Entry> = serde_json::from_slice(&bounded(&path, 16 << 20)?)?;
+        let mut valid = Vec::with_capacity(entries.len());
+        for e in entries {
+            if let Ok(Some(pinned)) = self.bindings.load(&e.product.id)
+                && (pinned.repository_id != e.repository_id || pinned.repo != e.repo)
+            {
+                eprintln!(
+                    "catalog binding conflict isolated for {}: {} ({}) vs {} ({})",
+                    e.product.id, e.repo, e.repository_id, pinned.repo, pinned.repository_id
+                );
+                continue;
+            }
+            valid.push(e);
         }
-        let entries: Vec<Entry> = serde_json::from_slice(&bounded(&p, 16 << 20)?)?;
-        Ok(entries)
+        Ok(valid)
     }
 
     pub fn refresh(&self) -> Result<Vec<Entry>> {
@@ -303,23 +325,34 @@ impl LinuxCatalogStore {
             items.retain(|e| e.product.platform.linux.is_some());
             items
         };
-        let bytes = serde_json::to_vec(&entries)?;
-        for e in &entries {
-            let bpath = self
-                .bindings_dir
-                .join(format!("binding-{}.json", e.product.id));
-            if !exists(&bpath)? {
-                let mut f = tempfile::NamedTempFile::new_in(&self.bindings_dir)?;
-                f.write_all(&serde_json::to_vec(e)?)?;
-                f.as_file().sync_all()?;
-                f.persist(bpath)?;
+        let mut accepted = Vec::with_capacity(entries.len());
+        for e in entries {
+            let exec = e
+                .product
+                .platform
+                .linux
+                .as_ref()
+                .map(|l| l.launch.clone())
+                .filter(|s| s != "managed");
+            let cand = unpm_engine::binding::CatalogBinding::new(
+                &e.product.id,
+                e.repository_id,
+                &e.repo,
+                exec,
+            );
+            match self.bindings.verify_or_pin(&cand) {
+                Ok(_) => accepted.push(e),
+                Err(conflict) => {
+                    eprintln!("catalog binding conflict isolated: {conflict}");
+                }
             }
         }
+        let bytes = serde_json::to_vec(&accepted)?;
         let mut f = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
         f.write_all(&bytes)?;
         f.as_file().sync_all()?;
         f.persist(self.cache_dir.join("index.json"))?;
-        Ok(entries)
+        Ok(accepted)
     }
 
     pub fn spec_for(&self, id: &str) -> Result<(String, LinuxSpec)> {
@@ -331,24 +364,22 @@ impl LinuxCatalogStore {
                 .unwrap_or_else(|| "usagi/un-agent-link".to_owned());
             return Ok((repo, LinuxSpec::agent_link()));
         }
-        let bpath = self.bindings_dir.join(format!("binding-{id}.json"));
-        let e: Entry = if exists(&bpath)? {
-            serde_json::from_slice(&bounded(&bpath, 1 << 20)?)?
-        } else {
-            self.cached()?
-                .into_iter()
-                .find(|e| e.product.id == id)
-                .with_context(|| format!("unknown Linux catalog product: {id}"))?
-        };
+        let e = self
+            .cached()?
+            .into_iter()
+            .find(|e| e.product.id == id)
+            .with_context(|| format!("unknown Linux catalog product: {id}"))?;
+        if let Ok(Some(pinned)) = self.bindings.load(id) {
+            ensure!(
+                pinned.repository_id == e.repository_id && pinned.repo == e.repo,
+                "catalog binding conflict for {id}"
+            );
+        }
         let spec = LinuxSpec::from_product(&e.product)?;
         Ok((e.repo, spec))
     }
 
     pub fn entry_for(&self, id: &str) -> Result<Option<Entry>> {
-        let bpath = self.bindings_dir.join(format!("binding-{id}.json"));
-        if exists(&bpath)? {
-            return Ok(Some(serde_json::from_slice(&bounded(&bpath, 1 << 20)?)?));
-        }
         Ok(self.cached()?.into_iter().find(|e| e.product.id == id))
     }
 }

@@ -106,3 +106,52 @@ executables = ["un-agent-link"]
 - Windows の単独 ZIP は直下に EXE と UNPM-NOTICES.md の2件を収録する。
 - GNU/Linux は `un-packagemanager-VERSION-linux-x86_64/` 内に実行ファイルと4件の付属ファイルを収録する。
 - 通常製品の配置・起動コマンドは使わない。取得先と名前はクライアントが固定する。カタログから URL や引数を受け取らない。[更新規約](RELEASE.md)を参照。
+
+## v4　定型後処理（`[post-process]`）と `catalog-v2`
+
+`schema = 4` は Windows（`platform.windows-x86_64`）・GNU/Linux（`platform.linux-x86_64`）のいずれか一方または両方を定義でき、任意の定型後処理 `[post-process]` を宣言できる。任意スクリプトやコマンド引数の指定はできない。`schema = 1..=3` で `[post-process]` を記述した場合は拒否される。
+
+```toml
+schema = 4
+id = "sample"
+name = "Sample"
+summary = { ja = "短い紹介", en = "Short summary" }
+description = { ja = "製品の説明", en = "Product description" }
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "Sample"
+executable = "sample.exe"
+files = ["sample.exe", "LICENSE"]
+
+[platform.linux-x86_64]
+package-schema = 1
+directory = "Sample"
+launch = "sample"
+files = ["sample", "LICENSE"]
+executables = ["sample"]
+
+[post-process]
+shortcut-desktop = "on"
+shortcut-start-menu = "optional"
+launch = "optional"
+
+[post-process.open-manual]
+mode = "optional"
+url = "https://example.com/manual"
+
+[post-process.add-to-path]
+mode = "optional"
+commands = ["sample"]
+```
+
+- 各モードは `"off"`（既定・非表示）/ `"optional"`（導入前確認画面で同意切替）/ `"on"`（導入前確認画面に「標準」として明示）。
+- Linux の `schema = 4` では `launch` に `"managed"` または `executables` に含まれる実行ファイル名を指定できる。
+- `launch` は常駐サービス（`un-agent-link`）では指定不可。
+- `open-manual.url` は資格情報を含まない HTTPS URI のみ許可する。
+- `add-to-path.commands` は 1〜8 件。`un-packagemanager` / `un-packagemanager.exe` は予約名のため不可。宣言済みファイル／実行ファイルに対応している必要がある。Windows では `%LOCALAPPDATA%\UNPackageManager\bin` に中継シム EXE を配置し、GNU/Linux では `~/.local/bin` から `current/<cmd>` へのシンボリックリンクを作成する。
+- 副作用は二相所有権台帳（`side-effects-v1`）に SHA-256 と配置 ID 付きで記録し、既存物・利用者編集物・他配置と共有中の項目は自動削除しない。
+
+### `catalog-v2` の最小 binding
+
+`catalog-v2/binding-<id>.json` は `(id, repository_id, repo)`（および任意の `executable`）のみを固定し、ファイル集合や `schema` 番号を固定しない。これにより `schema = 1/2` から `schema = 4` への更新や管理対象ファイル数の増減で全製品のカタログ更新が止まらない。1 製品の `repository_id` / `repo` 不一致が発生した場合も、当該製品だけを隔離して他の製品更新は継続する。既存の `catalog-v1` は読み取り専用フォールバックとして保全し削除しない。

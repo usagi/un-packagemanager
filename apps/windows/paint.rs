@@ -1833,9 +1833,14 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         p.icon(cx + 12., 104., 56., app.shelf.icon(id));
         p.txt(cx + 88., 98., cw - 100., 26., 1, TEXT, title);
         p.txt(cx + 88., 138., cw - 100., 16., 1, GOLD, &format!("{}   /   {v}", app.shelf.title(id)));
-        let card_h = (h - 290.).clamp(180., 260.);
-        p.block(cx, 188., cw, card_h, 14., CARD);
         let is_new = matches!(task.intent, Intent::New(_));
+        let has_post = is_new && task.post_spec.has_visible_actions();
+        let card_h = if has_post {
+            (h - 420.).clamp(96., 138.)
+        } else {
+            (h - 290.).clamp(180., 260.)
+        };
+        p.block(cx, 188., cw, card_h, 14., CARD);
         p.txt(
             cx + 24.,
             206.,
@@ -1866,11 +1871,64 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
             app.fonts = Some(fonts);
             return;
         };
-        let per_page = ((card_h - 54.) / 23.).floor().max(3.) as usize;
+        let per_page = ((card_h - 54.) / 23.).floor().max(2.) as usize;
         for (i, line) in lines.iter().skip(task.page * per_page).take(per_page).enumerate() {
             p.txt(cx + 24., 236. + i as f32 * 23., cw - 48., 14., 0, TEXT, &path[line.clone()]);
         }
-        p.txt(cx + 4., 188. + card_h + 18., cw - 8., 15., 0, SOFT, help);
+        if has_post {
+            let py = 188. + card_h + 16.;
+            let mut items: Vec<(u8, &str, un_packagemanager::catalog::PostProcessMode, bool)> = Vec::new();
+            use un_packagemanager::catalog::PostProcessMode;
+            if task.post_spec.shortcut_desktop.is_active() {
+                items.push((0, crate::language::msg(crate::language::Msg::ViewPostDesktopShortcut), task.post_spec.shortcut_desktop, task.post_choice.shortcut_desktop));
+            }
+            if task.post_spec.shortcut_start_menu.is_active() {
+                items.push((1, crate::language::msg(crate::language::Msg::ViewPostStartMenuShortcut), task.post_spec.shortcut_start_menu, task.post_choice.shortcut_start_menu));
+            }
+            if let Some(a) = &task.post_spec.add_to_path
+                && a.mode.is_active()
+            {
+                items.push((2, crate::language::msg(crate::language::Msg::ViewPostAddToPath), a.mode, task.post_choice.add_to_path));
+            }
+            if let Some(m) = &task.post_spec.open_manual
+                && m.mode.is_active()
+            {
+                items.push((3, crate::language::msg(crate::language::Msg::ViewPostOpenManual), m.mode, task.post_choice.open_manual));
+            }
+            if task.post_spec.launch.is_active() {
+                items.push((4, crate::language::msg(crate::language::Msg::ViewPostLaunchAfter), task.post_spec.launch, task.post_choice.launch));
+            }
+            let row_h = 26.;
+            let post_h = 40. + items.len() as f32 * row_h;
+            p.block(cx, py, cw, post_h, 12., CARD);
+            p.txt(cx + 20., py + 12., cw - 40., 13., 1, LILAC, crate::language::msg(crate::language::Msg::ViewPostProcessHeading));
+            for (idx, (bit, label, mode, checked)) in items.iter().enumerate() {
+                let ry = py + 36. + idx as f32 * row_h;
+                let is_on = *mode == PostProcessMode::On;
+                let chk_b = area(cx + 20., ry + 2., 17., 17.);
+                p.shape(
+                    chk_b,
+                    4.,
+                    if *checked { if is_on { MINT } else { GOLD } } else { LILAC },
+                    if *checked { 0. } else { 1.4 },
+                );
+                if *checked {
+                    p.center(chk_b, 12., BG, "✓");
+                }
+                p.txt(cx + 46., ry + 1., cw - 150., 13., 0, TEXT, label);
+                let badge = if is_on {
+                    crate::language::msg(crate::language::Msg::ViewPostProcessAuto)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewPostProcessOptional)
+                };
+                p.txt(cx + cw - 92., ry + 2., 76., 12., 1, if is_on { MINT } else { SOFT }, badge);
+                if !is_on {
+                    p.hit(TogglePostProcess(*bit), area(cx + 16., ry, cw - 32., row_h));
+                }
+            }
+        } else {
+            p.txt(cx + 4., 188. + card_h + 18., cw - 8., 15., 0, SOFT, help);
+        }
         p.button(Cancel, area(cx, h - 68., 184., 46.), crate::language::msg(crate::language::Msg::ViewBackEsc), 0);
         let pages = lines.len().div_ceil(per_page);
         if pages > 1 {

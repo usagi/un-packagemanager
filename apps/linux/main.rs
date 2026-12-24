@@ -392,6 +392,7 @@ mod gui;
 #[path = "../windows/language.rs"]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod language;
+mod post_process;
 #[path = "../windows/self_update.rs"]
 mod self_update;
 mod service;
@@ -535,10 +536,26 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             }
             Ok(true)
         }
-        "install" if a.len() == 2 || a.len() == 3 => {
+        "cleanup" if a.len() == 2 => {
+            let id: u32 = a[1].parse()?;
+            let row = library
+                .load()?
+                .into_iter()
+                .find(|r| r.id == id)
+                .context("placement not found")?;
+            let notes = post_process::cleanup_placement(&paths, &row.product, &row.root, None)?;
+            for n in notes {
+                println!("{n}");
+            }
+            Ok(true)
+        }
+        "install" if a.len() >= 2 && a.len() <= 4 => {
+            let no_post = a.iter().any(|x| x == "--no-post-process");
+            let pos: Vec<&str> = a[1..].iter().map(String::as_str).filter(|x| *x != "--no-post-process").collect();
+            ensure!(pos.len() == 1 || pos.len() == 2, "install ID [ROOT] [--no-post-process]");
             let catalog = store::LinuxCatalogStore::open(&paths)?;
-            let (repo, spec) = catalog.spec_for(&a[1])?;
-            let root = if let Some(custom) = a.get(2) {
+            let (repo, spec) = catalog.spec_for(pos[0])?;
+            let root = if let Some(custom) = pos.get(1) {
                 PathBuf::from(custom)
             } else {
                 paths.data_dir.join("apps").join(&spec.directory)
@@ -564,6 +581,25 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 Some("linux-local-1"),
             )?;
             println!("INSTALLED #{} {} {} {}", pid.0, state.product, state.version, root.display());
+            if !no_post
+                && let Ok(Some(entry)) = catalog.entry_for(&state.product)
+                && entry.product.post_process.has_visible_actions()
+            {
+                let choice = post_process::PostProcessChoice::defaults_for(&entry.product.post_process);
+                if let Ok(notes) = post_process::apply(
+                    &paths,
+                    &spec,
+                    &entry.product.name,
+                    pid.0,
+                    &root,
+                    &entry.product.post_process,
+                    choice,
+                ) {
+                    for n in notes {
+                        println!("POST {n}");
+                    }
+                }
+            }
             Ok(true)
         }
         "check-updates" => {

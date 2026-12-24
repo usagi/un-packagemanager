@@ -7,6 +7,7 @@ pub mod portable;
 pub mod legacy;
 
 pub mod catalog;
+pub mod post_process;
 pub mod self_update;
 pub mod store;
 

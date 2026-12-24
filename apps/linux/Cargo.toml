@@ -2,7 +2,7 @@
 
 [package]
 name = "unpm-linux"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 license = "MIT"
 publish = false

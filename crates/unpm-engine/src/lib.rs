@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod binding;
 pub mod error;
 pub mod feed;
 pub mod identity;
+pub mod ledger;
 pub mod paths;
 pub mod placement;
 pub mod sanitize;

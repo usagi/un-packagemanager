@@ -44,18 +44,37 @@ impl Policy {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidProduct)
         );
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
-            .join("UNPackageManager/catalog-v1");
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+            .join("UNPackageManager");
         ensure!(
-            dir.is_absolute(),
+            base.is_absolute(),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidCatalogPath)
         );
-        let e: Entry =
-            serde_json::from_slice(&read(&dir.join(format!("binding-{id}.json")), 1 << 20)?)?;
+        let bindings = unpm_engine::binding::BindingStore::new(&base);
+        let v2_entry = base.join("catalog-v2").join("index.json");
+        let v1_dir = base.join("catalog-v1");
+        let e = if portable::regular(&v2_entry)? {
+            let entries: Vec<Entry> = serde_json::from_slice(&read(&v2_entry, 16 << 20)?)?;
+            entries
+                .into_iter()
+                .find(|x| x.product.id == id)
+                .with_context(|| format!("missing catalog-v2 entry for {id}"))?
+        } else {
+            serde_json::from_slice(&read(&v1_dir.join(format!("binding-{id}.json")), 1 << 20)?)?
+        };
         ensure!(
             e.product.id == id,
             crate::language::msg(crate::language::Msg::StoreProductRegistrationMismatch)
         );
+        if let Some(pinned) = bindings
+            .load(id)
+            .map_err(|err| anyhow::anyhow!("{err}"))?
+        {
+            ensure!(
+                pinned.repository_id == e.repository_id && pinned.repo == e.repo,
+                crate::language::msg(crate::language::Msg::StoreProductRegistrationChanged)
+            );
+        }
         policy(&e)
     }
     pub fn files(&self, web: bool) -> Vec<&str> {
@@ -117,12 +136,16 @@ fn save(path: &Path, data: &[u8]) -> Result<()> {
 }
 pub struct Store {
     dir: PathBuf,
+    legacy_dir: PathBuf,
+    bindings: unpm_engine::binding::BindingStore,
     #[cfg(not(feature = "rehearsal"))]
     agent: ureq::Agent,
 }
 impl Store {
     pub fn open(base: &Path) -> Result<Self> {
-        let dir = base.join("catalog-v1");
+        let dir = base.join("catalog-v2");
+        let legacy_dir = base.join("catalog-v1");
+        let bindings = unpm_engine::binding::BindingStore::new(base);
         fs::create_dir_all(&dir)?;
         ensure!(
             dir.is_absolute() && portable::directory(&dir)?,
@@ -130,6 +153,8 @@ impl Store {
         );
         Ok(Self {
             dir,
+            legacy_dir,
+            bindings,
             #[cfg(not(feature = "rehearsal"))]
             agent: ureq::Agent::config_builder()
                 .https_only(true)
@@ -170,25 +195,41 @@ impl Store {
         self.dir.join("index.json")
     }
     pub fn cached(&self) -> Result<Vec<Entry>> {
-        let entries: Vec<Entry> = serde_json::from_slice(&read(&self.index(), 16 << 20)?)?;
+        let idx = if portable::regular(&self.index())? {
+            self.index()
+        } else {
+            self.legacy_dir.join("index.json")
+        };
+        let entries: Vec<Entry> = serde_json::from_slice(&read(&idx, 16 << 20)?)?;
         let mut ids = std::collections::BTreeSet::new();
-        for e in &entries {
-            let binding: Entry = serde_json::from_slice(&read(
-                &self.dir.join(format!("binding-{}.json", policy(e)?.id)),
-                1 << 20,
-            )?)?;
-            ensure!(
-                ids.insert(&e.product.id)
-                    && e.repository_id == binding.repository_id
-                    && policy(e)? == policy(&binding)?,
-                crate::language::msg(crate::language::Msg::StoreProductRegistrationChanged)
-            );
+        let mut valid = Vec::with_capacity(entries.len());
+        for e in entries {
+            let Ok(p) = policy(&e) else {
+                continue;
+            };
+            if !ids.insert(e.product.id.clone()) {
+                continue;
+            }
+            if let Ok(Some(binding)) = self.bindings.load(&p.id)
+                && (e.repository_id != binding.repository_id || e.repo != binding.repo)
+            {
+                eprintln!(
+                    "catalog binding conflict isolated for {}: {} ({}) vs {} ({})",
+                    p.id, e.repo, e.repository_id, binding.repo, binding.repository_id
+                );
+                continue;
+            }
+            valid.push(e);
         }
-        Ok(entries)
+        Ok(valid)
     }
     pub fn fresh(&self) -> bool {
-        self.index()
-            .metadata()
+        let idx = if self.index().is_file() {
+            self.index()
+        } else {
+            self.legacy_dir.join("index.json")
+        };
+        idx.metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
@@ -205,36 +246,46 @@ impl Store {
         ))?;
         let mut entries = catalog::discover(|url, m| self.get(url, m))?;
         entries.retain(|e| e.product.platform.windows.is_some());
-        let bytes = serde_json::to_vec(&entries)?;
+        let mut accepted = Vec::with_capacity(entries.len());
+        for e in entries {
+            let p = match policy(&e) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("catalog policy rejected {}: {err:#}", e.product.id);
+                    continue;
+                }
+            };
+            let cand = unpm_engine::binding::CatalogBinding::new(
+                &p.id,
+                e.repository_id,
+                &e.repo,
+                Some(p.executable.clone()),
+            );
+            match self.bindings.verify_or_pin(&cand) {
+                Ok(_) => accepted.push(e),
+                Err(conflict) => {
+                    eprintln!("catalog binding conflict isolated: {conflict}");
+                }
+            }
+        }
+        let bytes = serde_json::to_vec(&accepted)?;
         ensure!(
             bytes.len() <= 16 << 20,
             crate::language::msg(crate::language::Msg::DiagnosticCatalogTooLarge)
         );
-        let mut additions = Vec::new();
-        for e in &entries {
-            let p = policy(e)?;
-            let path = self.dir.join(format!("binding-{}.json", p.id));
-            if portable::regular(&path)? {
-                let old: Entry = serde_json::from_slice(&read(&path, 1 << 20)?)?;
-                ensure!(
-                    old.repository_id == e.repository_id && policy(&old)? == p,
-                    crate::language::msg(
-                        crate::language::Msg::StoreReleaseRequirementsForTheRegisteredProduct
-                    )
-                );
-            } else {
-                additions.push((path, serde_json::to_vec(e)?));
-            }
-        }
-        for (path, data) in additions {
-            save(&path, &data)?;
-        }
         save(&self.index(), &bytes)?;
-        Ok(entries)
+        Ok(accepted)
     }
     pub fn image(&self, e: &Entry, m: &Media) -> Result<Vec<u8>> {
-        let path = self.dir.join(format!("{}.png", m.sha256));
+        let fname = format!("{}.png", m.sha256);
+        let path = self.dir.join(&fname);
         if let Ok(b) = read(&path, catalog::MAX_IMAGE)
+            && m.verify(&b).is_ok()
+        {
+            return Ok(b);
+        }
+        let legacy_path = self.legacy_dir.join(&fname);
+        if let Ok(b) = read(&legacy_path, catalog::MAX_IMAGE)
             && m.verify(&b).is_ok()
         {
             return Ok(b);
