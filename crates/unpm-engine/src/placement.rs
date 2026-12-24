@@ -82,6 +82,7 @@ fn canonical_logical(root: &Path) -> Result<PathBuf, EngineError> {
 
 pub struct LibraryStore {
     index_path: PathBuf,
+    counter_path: PathBuf,
     lock_path: PathBuf,
 }
 
@@ -89,7 +90,19 @@ impl LibraryStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             index_path: data_dir.join("library-v1.json"),
+            counter_path: data_dir.join("library-counter-v1"),
             lock_path: data_dir.join("library.lock"),
+        }
+    }
+
+    fn read_counter(&self) -> Result<u32, EngineError> {
+        match fs::read_to_string(&self.counter_path) {
+            Ok(s) => s
+                .trim()
+                .parse::<u32>()
+                .map_err(|e| EngineError::new(ErrorCode::CorruptConfig, format!("invalid library counter: {e}"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -146,7 +159,12 @@ impl LibraryStore {
                 }
                 return Ok(PlacementId(existing.id));
             }
-            let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            let stored = self.read_counter()?;
+            let max_existing = entries.iter().map(|e| e.id).max().unwrap_or(0);
+            let next_id = stored.max(max_existing).checked_add(1).ok_or_else(|| {
+                EngineError::new(ErrorCode::Other, "placement ID counter exhausted")
+            })?;
+            atomic_write(&self.counter_path, next_id.to_string().as_bytes())?;
             entries.push(PlacementEntry {
                 product: product.to_owned(),
                 id: next_id,
@@ -326,6 +344,12 @@ mod tests {
         let removed = lib.forget(id).unwrap().unwrap();
         assert_eq!(removed.id, 1);
         assert!(lib.load().unwrap().is_empty());
+
+        // Re-registering after forget must NOT reuse ID 1 (monotonic counter).
+        let id3 = lib
+            .register("demo", &logical, &Version::new(1, 2, 0), &"c".repeat(64), None)
+            .unwrap();
+        assert_eq!(id3.0, 2);
 
         let channels = ChannelStore::new(&cfg);
         assert_eq!(channels.load("demo", &logical).unwrap(), Channel::Stable);

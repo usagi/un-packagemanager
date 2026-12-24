@@ -48,6 +48,14 @@ fn ticket(bytes: &[u8]) -> Result<PathBuf> {
     Ok(home()?.join(format!("{}.json", digest(bytes))))
 }
 
+fn safe_member_name(n: &str) -> bool {
+    !n.is_empty()
+        && n != "."
+        && n != ".."
+        && !n.contains(['/', '\\', ':', '\0'])
+        && !n.chars().any(char::is_control)
+}
+
 fn read_plan(path: &Path) -> Result<(Vec<u8>, Plan)> {
     ensure!(
         regular(path)? && path.metadata()?.len() <= 65536,
@@ -55,24 +63,41 @@ fn read_plan(path: &Path) -> Result<(Vec<u8>, Plan)> {
     );
     let data = fs::read(path)?;
     let p: Plan = serde_json::from_slice(&data)?;
-    let policy = Policy::for_id(&p.product)?;
     ensure!(!p.legacy() || p.product == PRODUCT, "invalid migration");
-    for (files, legacy) in [(&p.before, p.legacy()), (&p.after, false)] {
-        let web = files.contains_key(WEB_DLL);
-        let names = policy.files(web);
-        ensure!(
-            files.len() == names.len() + if legacy { 0 } else { 2 }
-                && names.iter().all(|n| files.contains_key(*n))
-                && (if legacy {
-                    web
-                } else {
-                    files.contains_key(META) && files.contains_key(MANAGER)
-                })
-                && files
-                    .values()
-                    .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-            crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
-        );
+    if p.product == PRODUCT {
+        let policy = Policy::for_id(&p.product)?;
+        for (files, legacy) in [(&p.before, p.legacy()), (&p.after, false)] {
+            let web = files.contains_key(WEB_DLL);
+            let names = policy.files(web);
+            ensure!(
+                files.len() == names.len() + if legacy { 0 } else { 2 }
+                    && names.iter().all(|n| files.contains_key(*n))
+                    && (if legacy {
+                        web
+                    } else {
+                        files.contains_key(META) && files.contains_key(MANAGER)
+                    })
+                    && files
+                        .values()
+                        .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+                crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
+            );
+        }
+    } else {
+        // For non-UNVET products, validate directly from the durable plan so updates
+        // that add/remove files or follow a catalog change always remain recoverable.
+        for files in [&p.before, &p.after] {
+            ensure!(
+                !files.is_empty()
+                    && files.contains_key(META)
+                    && files.contains_key(MANAGER)
+                    && files.keys().all(|k| safe_member_name(k))
+                    && files
+                        .values()
+                        .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+                crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
+            );
+        }
     }
     ensure!(
         !p.keep_manager || (!p.legacy() && p.before[MANAGER] == p.after[MANAGER]),
@@ -168,8 +193,13 @@ impl Plan {
     fn rollback(&self, old: &Path, new: &Path) -> Result<()> {
         let mut undo = Vec::new();
         let mut restore = Vec::new();
-        let policy = Policy::for_id(&self.product)?;
-        for name in policy.files(true).into_iter().chain([MANAGER, META]) {
+        let all_names: std::collections::BTreeSet<&str> = self
+            .before
+            .keys()
+            .chain(self.after.keys())
+            .map(String::as_str)
+            .collect();
+        for name in all_names {
             let dst = self.root.join(name);
             let saved = old.join(name);
             let staged = new.join(name);
@@ -234,7 +264,6 @@ pub(crate) fn run(
     if before.contains_key(MANAGER) {
         metadata(&mut before, &root)?;
     }
-    let policy = Policy::for_id(&next.id)?;
     let plan = Plan {
         product: next.id.clone(),
         keep_manager: before.get(MANAGER) == after_files.get(MANAGER),
@@ -290,11 +319,10 @@ pub(crate) fn run(
         }
         inspect_dir(&old, &plan.before)?;
         after(0)?;
-        for (i, n) in policy
-            .files(plan.after.contains_key(WEB_DLL))
-            .iter()
-            .copied()
-            .chain([MANAGER, META])
+        for (i, n) in plan
+            .after
+            .keys()
+            .map(String::as_str)
             .filter(|n| !plan.skip(n))
             .enumerate()
         {

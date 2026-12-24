@@ -184,9 +184,19 @@ impl Index {
                 r.digest = expected.files[&expected.executable()?].clone();
                 return Ok(r.id);
             }
-            data.last = data.last.checked_add(1).context(crate::language::msg(
+            let counter_path = base.join("library-counter-v1");
+            let stored = match fs::read_to_string(&counter_path) {
+                Ok(s) => s.trim().parse::<u32>().unwrap_or(0),
+                Err(_) => 0,
+            };
+            let next = data.last.max(stored).checked_add(1).context(crate::language::msg(
                 crate::language::Msg::PlacementRegistrationLimitReached,
             ))?;
+            data.last = next;
+            let mut ctmp = tempfile::NamedTempFile::new_in(base)?;
+            ctmp.write_all(next.to_string().as_bytes())?;
+            ctmp.as_file().sync_all()?;
+            ctmp.persist(&counter_path)?;
             data.entries.push(Entry {
                 product: expected.id.clone(),
                 id: data.last,
@@ -342,6 +352,11 @@ impl App {
                     .collect();
                 if remove_opts.move_to_trash || remove_opts.remove_side_effects {
                     self.spawn(move || {
+                        let lock_guard = if entry.path.is_dir() {
+                            Some(portable::lock(&entry.path)?)
+                        } else {
+                            None
+                        };
                         if remove_opts.move_to_trash {
                             un_packagemanager::uninstall::validate_target_only(
                                 &base,
@@ -362,17 +377,30 @@ impl App {
                             }
                         }
                         if remove_opts.move_to_trash {
+                            // Release placement lock and remove lockfile right before Shell Recycle Bin move.
+                            drop(lock_guard);
+                            let _ = fs::remove_file(entry.path.join(".unpm.lock"));
                             un_packagemanager::uninstall::move_dir_to_recycle_bin(&entry.path)?;
-                            parts.push("Recycle Bin".into());
+                        } else {
+                            drop(lock_guard);
                         }
                         if remove_opts.unregister {
                             Index::edit(&base, &entry, true)?;
-                            parts.push(
-                                crate::language::msg(
-                                    crate::language::Msg::PlacementRemovedFromLibraryAppAndSettings,
-                                )
-                                .into(),
-                            );
+                        }
+                        let summary_msg = match (remove_opts.move_to_trash, remove_opts.unregister) {
+                            (true, true) => crate::language::msg(
+                                crate::language::Msg::PlacementTrashedAndRemoved,
+                            ),
+                            (true, false) => crate::language::msg(
+                                crate::language::Msg::PlacementTrashedOnly,
+                            ),
+                            (false, true) => crate::language::msg(
+                                crate::language::Msg::PlacementRemovedFromLibraryAppAndSettings,
+                            ),
+                            (false, false) => "",
+                        };
+                        if !summary_msg.is_empty() {
+                            parts.push(summary_msg.into());
                         }
                         Ok((parts.join(" / "), None))
                     })?;

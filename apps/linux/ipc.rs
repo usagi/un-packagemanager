@@ -29,9 +29,9 @@ pub fn ipc_dir(paths: &UserPaths) -> PathBuf {
     if let Some(rt) = &paths.runtime_dir
         && rt.is_dir()
     {
-        return rt.clone();
+        return rt.join("un-packagemanager");
     }
-    paths.state_dir.clone()
+    paths.state_dir.join("ipc")
 }
 
 pub fn socket_path(paths: &UserPaths) -> PathBuf {
@@ -43,7 +43,16 @@ pub fn token_path(paths: &UserPaths) -> PathBuf {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(dir)?;
+    let meta = dir.symlink_metadata()?;
+    ensure!(
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.uid() == rustix::process::geteuid().as_raw(),
+        "IPC directory is not a user-owned regular directory: {}",
+        dir.display()
+    );
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -105,19 +114,30 @@ pub fn spawn_server(
     stop: Arc<AtomicBool>,
     on_uri: impl Fn(UnpmUri) -> bool + Send + 'static,
 ) -> Result<std::thread::JoinHandle<()>> {
+    use std::os::unix::fs::MetadataExt;
     let dir = ipc_dir(&paths);
     ensure_private_dir(&dir)?;
+    let lock_file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("ipc.lock"))?;
+    lock_file
+        .try_lock()
+        .context("another UNPM IPC server is already active")?;
     let token = ensure_token(&paths)?;
     let sock = socket_path(&paths);
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    let bound_ino = sock.symlink_metadata().ok().map(|m| m.ino());
     listener.set_nonblocking(true)?;
     let my_uid = rustix::process::geteuid().as_raw();
 
     let handle = std::thread::Builder::new()
         .name("unpm-ipc".into())
         .spawn(move || {
+            let _lock_guard = lock_file;
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -165,7 +185,9 @@ pub fn spawn_server(
                     }
                 }
             }
-            let _ = fs::remove_file(&sock);
+            if sock.symlink_metadata().ok().map(|m| m.ino()) == bound_ino {
+                let _ = fs::remove_file(&sock);
+            }
         })
         .context("spawn IPC server")?;
     Ok(handle)

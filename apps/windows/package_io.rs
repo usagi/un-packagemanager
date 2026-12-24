@@ -565,7 +565,7 @@ pub(crate) fn move_new(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn lock(root: &Path) -> Result<File> {
+pub fn lock(root: &Path) -> Result<File> {
     let path = root.join(".unpm.lock");
     regular(&path)?;
     let guard = File::options()
@@ -695,9 +695,18 @@ pub fn apply_with_shutdown_progress(
     // A game may hold either NPClient DLL independently of the app.
     let clients = ["NPClient.dll", "NPClient64.dll"];
     let check_write = |name: &str| -> Result<()> {
+        let target = root.join(name);
+        if !regular(&target)? {
+            // Newly added file in incoming release: verify parent directory is writable.
+            ensure!(
+                directory(root)?,
+                crate::language::msg(crate::language::Msg::PackageIoInvalidUpdateFolder)
+            );
+            return Ok(());
+        }
         File::options()
             .write(true)
-            .open(root.join(name))
+            .open(&target)
             .with_context(|| {
                 if clients.contains(&name) {
                     crate::language::format(
@@ -718,7 +727,14 @@ pub fn apply_with_shutdown_progress(
     }
     on_progress(TransferProgress::Applying);
     shutdown()?;
-    for name in offer.policy.files(was_web).into_iter().chain([META]) {
+    let mut check_names: std::collections::BTreeSet<&str> = expected
+        .files
+        .keys()
+        .map(String::as_str)
+        .chain(offer.policy.files(was_web))
+        .collect();
+    check_names.insert(META);
+    for name in check_names {
         check_write(name)?;
     }
     recovery::run(root, expected.files.clone(), &next, staging, |_| Ok(()))

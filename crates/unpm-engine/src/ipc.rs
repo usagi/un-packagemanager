@@ -4,7 +4,10 @@
 use crate::error::{EngineError, ErrorCode};
 use serde::{Deserialize, Serialize};
 
+use std::collections::VecDeque;
+
 pub const MAX_IPC_FRAME_BYTES: usize = 1024;
+pub const MAX_DEFERRED_URIS: usize = 8;
 pub const IPC_SCHEMA: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,30 +116,52 @@ pub fn validate_request(bytes: &[u8], expected_token: &str) -> Result<UnpmUri, E
 pub enum UriDisposition {
     DispatchNow(UnpmUri),
     Deferred(UnpmUri),
+    Deduplicated(UnpmUri),
+    QueueFull,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DeferredUriQueue {
-    pending: Option<UnpmUri>,
+    queue: VecDeque<UnpmUri>,
 }
 
 impl DeferredUriQueue {
     pub fn enqueue_or_dispatch(&mut self, uri: UnpmUri, blocked: bool) -> UriDisposition {
-        if blocked {
-            self.pending = Some(uri.clone());
-            UriDisposition::Deferred(uri)
-        } else {
-            self.pending = None;
-            UriDisposition::DispatchNow(uri)
+        if !blocked {
+            return UriDisposition::DispatchNow(uri);
         }
+        if self
+            .queue
+            .iter()
+            .any(|existing| existing.product_id() == uri.product_id())
+        {
+            return UriDisposition::Deduplicated(uri);
+        }
+        if self.queue.len() >= MAX_DEFERRED_URIS {
+            return UriDisposition::QueueFull;
+        }
+        self.queue.push_back(uri.clone());
+        UriDisposition::Deferred(uri)
     }
 
-    pub fn pending(&self) -> Option<&UnpmUri> {
-        self.pending.as_ref()
+    pub fn len(&self) -> usize {
+        self.queue.len()
     }
 
-    pub fn take_pending(&mut self) -> Option<UnpmUri> {
-        self.pending.take()
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn peek(&self) -> Option<&UnpmUri> {
+        self.queue.front()
+    }
+
+    pub fn pop_front(&mut self) -> Option<UnpmUri> {
+        self.queue.pop_front()
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
     }
 }
 
@@ -217,13 +242,44 @@ mod tests {
         let u1 = UnpmUri::Install {
             product_id: "unvet".into(),
         };
+        let u2 = UnpmUri::Install {
+            product_id: "un-agent-link".into(),
+        };
         assert_eq!(
             q.enqueue_or_dispatch(u1.clone(), true),
             UriDisposition::Deferred(u1.clone())
         );
-        assert_eq!(q.pending(), Some(&u1));
-        assert_eq!(q.take_pending(), Some(u1.clone()));
-        assert_eq!(q.pending(), None);
+        // Duplicate product is deduplicated without dropping u1
+        assert_eq!(
+            q.enqueue_or_dispatch(u1.clone(), true),
+            UriDisposition::Deduplicated(u1.clone())
+        );
+        assert_eq!(
+            q.enqueue_or_dispatch(u2.clone(), true),
+            UriDisposition::Deferred(u2.clone())
+        );
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.peek(), Some(&u1));
+        assert_eq!(q.pop_front(), Some(u1.clone()));
+        assert_eq!(q.pop_front(), Some(u2));
+        assert!(q.is_empty());
+
+        for i in 0..MAX_DEFERRED_URIS {
+            let u = UnpmUri::Install {
+                product_id: format!("app-{i}"),
+            };
+            assert!(matches!(q.enqueue_or_dispatch(u, true), UriDisposition::Deferred(_)));
+        }
+        assert_eq!(
+            q.enqueue_or_dispatch(
+                UnpmUri::Install {
+                    product_id: "overflow-app".into()
+                },
+                true
+            ),
+            UriDisposition::QueueFull
+        );
+        q.clear();
         assert_eq!(
             q.enqueue_or_dispatch(u1.clone(), false),
             UriDisposition::DispatchNow(u1)

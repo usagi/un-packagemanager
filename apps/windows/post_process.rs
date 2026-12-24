@@ -10,8 +10,8 @@ use std::{
 };
 use unpm_engine::{
     ledger::{
-        EffectKind, EffectPhase, LedgerStore, RemovalDecision, SideEffectRecord,
-        verify_ownership_for_removal,
+        CurrentArtifactState, EffectKind, EffectPhase, LedgerStore, RemovalDecision,
+        SideEffectRecord, verify_artifact_removal,
     },
     placement::LogicalRoot,
     sanitize::https_url_ok,
@@ -47,33 +47,23 @@ impl PostProcessChoice {
         }
     }
 
-    /// Enforce `On => true` and `Off => false` regardless of caller toggles.
+    /// Enforce `Off => false`. `On` defaults to true in `defaults_for` but remains user-toggleable.
     pub fn clamp_to(&mut self, spec: &PostProcess) {
-        self.shortcut_desktop = match spec.shortcut_desktop {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.shortcut_desktop,
-        };
-        self.shortcut_start_menu = match spec.shortcut_start_menu {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.shortcut_start_menu,
-        };
-        self.add_to_path = match spec.add_to_path.as_ref().map(|a| a.mode).unwrap_or_default() {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.add_to_path,
-        };
-        self.open_manual = match spec.open_manual.as_ref().map(|m| m.mode).unwrap_or_default() {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.open_manual,
-        };
-        self.launch = match spec.launch {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.launch,
-        };
+        if spec.shortcut_desktop == PostProcessMode::Off {
+            self.shortcut_desktop = false;
+        }
+        if spec.shortcut_start_menu == PostProcessMode::Off {
+            self.shortcut_start_menu = false;
+        }
+        if spec.add_to_path.as_ref().map(|a| a.mode).unwrap_or_default() == PostProcessMode::Off {
+            self.add_to_path = false;
+        }
+        if spec.open_manual.as_ref().map(|m| m.mode).unwrap_or_default() == PostProcessMode::Off {
+            self.open_manual = false;
+        }
+        if spec.launch == PostProcessMode::Off {
+            self.launch = false;
+        }
     }
 }
 
@@ -127,35 +117,85 @@ pub fn collision_safe_lnk_path(dir: &Path, product_name: &str, install_root: &Pa
     alt
 }
 
+fn norm_u16_path(seg: &[u16]) -> Vec<u16> {
+    let mut start = 0;
+    let mut end = seg.len();
+    while start < end && (seg[start] == b' ' as u16 || seg[start] == b'\t' as u16) {
+        start += 1;
+    }
+    while end > start
+        && matches!(
+            seg[end - 1],
+            x if x == b' ' as u16 || x == b'\t' as u16 || x == b'\\' as u16 || x == b'/' as u16
+        )
+    {
+        end -= 1;
+    }
+    seg[start..end]
+        .iter()
+        .map(|&c| {
+            if (b'A' as u16..=b'Z' as u16).contains(&c) {
+                c + 32
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Lossless UTF-16 PATH append preserving existing order, empty segments, and unpaired surrogates.
+/// Returns `(next_utf16_no_nul, preexisting)`.
+pub fn append_path_u16(current: &[u16], bin_dir: &[u16]) -> (Vec<u16>, bool) {
+    let want = norm_u16_path(bin_dir);
+    let semi = b';' as u16;
+    if current
+        .split(|&c| c == semi)
+        .any(|seg| !seg.is_empty() && norm_u16_path(seg) == want)
+    {
+        return (current.to_vec(), true);
+    }
+    let mut out = current.to_vec();
+    if !out.is_empty() && *out.last().unwrap() != semi {
+        out.push(semi);
+    }
+    out.extend_from_slice(bin_dir);
+    (out, false)
+}
+
+/// Lossless UTF-16 PATH removal targeting ONLY matching `bin_dir` segments.
+pub fn remove_path_u16(current: &[u16], bin_dir: &[u16]) -> Vec<u16> {
+    let want = norm_u16_path(bin_dir);
+    let semi = b';' as u16;
+    let mut out = Vec::with_capacity(current.len());
+    let mut first = true;
+    for seg in current.split(|&c| c == semi) {
+        if !seg.is_empty() && norm_u16_path(seg) == want {
+            continue;
+        }
+        if !first {
+            out.push(semi);
+        }
+        first = false;
+        out.extend_from_slice(seg);
+    }
+    out
+}
+
 /// Pure testable helper: appends `bin_dir` to a `;`-separated Windows PATH value
 /// if not already present (case-insensitive, trailing-backslash normalized).
 /// Returns `(updated_value, preexisting)`.
 pub fn append_path_entry(current: &str, bin_dir: &str) -> (String, bool) {
-    let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    let want = norm(bin_dir);
-    if current.split(';').any(|seg| !seg.trim().is_empty() && norm(seg) == want) {
-        return (current.to_owned(), true);
-    }
-    let trimmed = current.trim_end_matches(';');
-    if trimmed.is_empty() {
-        (bin_dir.to_owned(), false)
-    } else {
-        (format!("{trimmed};{bin_dir}"), false)
-    }
+    let c: Vec<u16> = current.encode_utf16().collect();
+    let b: Vec<u16> = bin_dir.encode_utf16().collect();
+    let (next, pre) = append_path_u16(&c, &b);
+    (String::from_utf16_lossy(&next), pre)
 }
 
 /// Pure testable helper: removes `bin_dir` from a `;`-separated Windows PATH value.
 pub fn remove_path_entry(current: &str, bin_dir: &str) -> String {
-    let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    let want = norm(bin_dir);
-    current
-        .split(';')
-        .filter(|seg| {
-            let t = seg.trim();
-            !t.is_empty() && norm(t) != want
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+    let c: Vec<u16> = current.encode_utf16().collect();
+    let b: Vec<u16> = bin_dir.encode_utf16().collect();
+    String::from_utf16_lossy(&remove_path_u16(&c, &b))
 }
 
 #[cfg(windows)]
@@ -225,25 +265,13 @@ pub fn create_shortcut_lnk(lnk_path: &Path, target_exe: &Path, work_dir: &Path, 
 }
 
 #[cfg(windows)]
-fn update_hkcu_path(bin_dir: &Path, add: bool) -> Result<bool> {
-    use windows_sys::Win32::{
-        System::Registry::{
-            HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-            RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-        },
-        UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE},
-    };
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    let subkey = wide_z("Environment");
-    let valname = wide_z("Path");
-    let bin_str = bin_dir.to_string_lossy().to_string();
-    let mut hkey = std::ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut hkey) };
-    ensure!(rc == 0, "failed to open HKCU\\Environment (err {rc})");
-
-    let mut reg_type: u32 = REG_EXPAND_SZ;
+fn read_hkcu_path_raw(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    valname: &[u16],
+) -> Result<(Vec<u16>, u32)> {
+    use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, RegQueryValueExW};
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let mut reg_type: u32 = 0;
     let mut byte_len: u32 = 0;
     let qrc = unsafe {
         RegQueryValueExW(
@@ -255,68 +283,110 @@ fn update_hkcu_path(bin_dir: &Path, add: bool) -> Result<bool> {
             &mut byte_len,
         )
     };
-    let current = if qrc == 0 && byte_len >= 2 {
-        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-        let qrc2 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                valname.as_ptr(),
-                std::ptr::null(),
-                &mut reg_type,
-                buf.as_mut_ptr().cast(),
-                &mut byte_len,
-            )
-        };
-        if qrc2 != 0 {
-            unsafe { RegCloseKey(hkey) };
-            anyhow::bail!("failed to read HKCU\\Environment\\Path (err {qrc2})");
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
-    } else {
-        reg_type = REG_EXPAND_SZ;
-        String::new()
-    };
-
-    let preserve_type = if reg_type == REG_SZ { REG_SZ } else { REG_EXPAND_SZ };
-    let (next, preexisting) = if add {
-        append_path_entry(&current, &bin_str)
-    } else {
-        (remove_path_entry(&current, &bin_str), false)
-    };
-
-    if next != current {
-        let encoded = wide_z(&next);
-        let src = unsafe {
-            RegSetValueExW(
-                hkey,
-                valname.as_ptr(),
-                0,
-                preserve_type,
-                encoded.as_ptr().cast(),
-                (encoded.len() * 2) as u32,
-            )
-        };
-        if src != 0 {
-            unsafe { RegCloseKey(hkey) };
-            anyhow::bail!("failed to write HKCU\\Environment\\Path (err {src})");
-        }
-        let env_name = wide_z("Environment");
-        unsafe {
-            let mut result = 0usize;
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                env_name.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                1000,
-                &mut result,
-            );
-        }
+    if qrc == ERROR_FILE_NOT_FOUND {
+        return Ok((Vec::new(), REG_EXPAND_SZ));
     }
+    ensure!(
+        qrc == 0,
+        "failed to query HKCU\\Environment\\Path (err {qrc}); leaving PATH unchanged"
+    );
+    ensure!(
+        reg_type == REG_SZ || reg_type == REG_EXPAND_SZ,
+        "unsupported HKCU\\Environment\\Path registry type {reg_type}; leaving PATH unchanged"
+    );
+    if byte_len == 0 {
+        return Ok((Vec::new(), reg_type));
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let qrc2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            valname.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+        )
+    };
+    ensure!(
+        qrc2 == 0,
+        "failed to read HKCU\\Environment\\Path (err {qrc2}); leaving PATH unchanged"
+    );
+    ensure!(
+        reg_type == REG_SZ || reg_type == REG_EXPAND_SZ,
+        "unsupported HKCU\\Environment\\Path registry type {reg_type}; leaving PATH unchanged"
+    );
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    buf.truncate(end);
+    Ok((buf, reg_type))
+}
+
+#[cfg(windows)]
+fn update_hkcu_path(bin_dir: &Path, add: bool) -> Result<bool> {
+    use windows_sys::Win32::{
+        System::Registry::{
+            HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+        },
+        UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE},
+    };
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let subkey = wide_z("Environment");
+    let valname = wide_z("Path");
+    let bin_u16: Vec<u16> = bin_dir.to_string_lossy().encode_utf16().collect();
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut hkey) };
+    ensure!(rc == 0, "failed to open HKCU\\Environment (err {rc})");
+
+    let res = (|| -> Result<bool> {
+        for _attempt in 0..3 {
+            let (current, preserve_type) = read_hkcu_path_raw(hkey, &valname)?;
+            let (next, preexisting) = if add {
+                append_path_u16(&current, &bin_u16)
+            } else {
+                (remove_path_u16(&current, &bin_u16), false)
+            };
+            if next == current {
+                return Ok(preexisting);
+            }
+            // Re-read right before writing to avoid clobbering concurrent changes.
+            let (verify, verify_type) = read_hkcu_path_raw(hkey, &valname)?;
+            if verify != current || verify_type != preserve_type {
+                continue;
+            }
+            let mut encoded = next;
+            encoded.push(0);
+            let src = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    valname.as_ptr(),
+                    0,
+                    preserve_type,
+                    encoded.as_ptr().cast(),
+                    (encoded.len() * 2) as u32,
+                )
+            };
+            ensure!(src == 0, "failed to write HKCU\\Environment\\Path (err {src})");
+            let env_name = wide_z("Environment");
+            unsafe {
+                let mut result = 0usize;
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env_name.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    &mut result,
+                );
+            }
+            return Ok(preexisting);
+        }
+        anyhow::bail!("HKCU\\Environment\\Path changed concurrently; aborted to preserve user settings")
+    })();
     unsafe { RegCloseKey(hkey) };
-    Ok(preexisting)
+    res
 }
 
 #[cfg(windows)]
@@ -354,31 +424,39 @@ pub fn apply(
     choice.clamp_to(spec);
     let ledger = LedgerStore::new(base);
     let logical = LogicalRoot(install_root.to_path_buf());
-    let mut records = ledger.load(product_id, &logical).unwrap_or_default();
+    let mut records = ledger
+        .load(product_id, &logical)
+        .context("cannot read side-effects ledger; aborting to preserve existing records")?;
     let mut notes = Vec::new();
     let target_exe = install_root.join(executable);
 
     let mut apply_shortcut = |id: &str, kind: EffectKind, dir_res: Result<PathBuf>| -> Result<()> {
         let dir = dir_res?;
+        fs::create_dir_all(&dir)?;
         let lnk = collision_safe_lnk_path(&dir, product_name, install_root);
+        let tmp_dir = tempfile::tempdir_in(&dir)?;
+        let tmp_lnk = tmp_dir.path().join("staged.lnk");
+        create_shortcut_lnk(&tmp_lnk, &target_exe, install_root, product_name)?;
+        let lnk_sha = sha256_file(&tmp_lnk)?;
         let mut rec = SideEffectRecord {
             id: id.into(),
             placement_id,
             logical_root: install_root.to_path_buf(),
             kind,
             target_path: lnk.clone(),
-            sha256: String::new(),
+            sha256: lnk_sha,
             preexisting: false,
             shared: false,
-            phase: EffectPhase::Planned,
+            phase: EffectPhase::Applying,
         };
         records.push(rec.clone());
         ledger.save(product_id, &logical, &records)?;
-        rec.phase = EffectPhase::Applying;
-        *records.last_mut().unwrap() = rec.clone();
-        ledger.save(product_id, &logical, &records)?;
-        create_shortcut_lnk(&lnk, &target_exe, install_root, product_name)?;
-        rec.sha256 = sha256_file(&lnk)?;
+        fs::rename(&tmp_lnk, &lnk).map_err(|e| {
+            rec.phase = EffectPhase::Failed;
+            *records.last_mut().unwrap() = rec.clone();
+            let _ = ledger.save(product_id, &logical, &records);
+            e
+        })?;
         rec.phase = EffectPhase::Applied;
         *records.last_mut().unwrap() = rec;
         ledger.save(product_id, &logical, &records)?;
@@ -421,51 +499,63 @@ pub fn apply(
                 notes.push(format!("add-to-path skipped (missing): {exe_name}"));
                 continue;
             }
-            let mut rec = SideEffectRecord {
+            let cfg_bytes = serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "root": install_root,
+                "target": target_file,
+            }))?;
+            let cfg_sha = sha256_bytes(&cfg_bytes);
+            let shim_sha = sha256_bytes(SHIM_BYTES);
+
+            let mut cfg_rec = SideEffectRecord {
+                id: format!("shim-cfg-{stem}"),
+                placement_id,
+                logical_root: install_root.to_path_buf(),
+                kind: EffectKind::PathShimConfig,
+                target_path: cfg_path.clone(),
+                sha256: cfg_sha,
+                preexisting: false,
+                shared: false,
+                phase: EffectPhase::Applying,
+            };
+            let mut shim_rec = SideEffectRecord {
                 id: format!("shim-{stem}"),
                 placement_id,
                 logical_root: install_root.to_path_buf(),
                 kind: EffectKind::PathShim,
                 target_path: shim_path.clone(),
-                sha256: String::new(),
+                sha256: shim_sha,
                 preexisting: false,
                 shared: false,
-                phase: EffectPhase::Planned,
+                phase: EffectPhase::Applying,
             };
-            records.push(rec.clone());
-            ledger.save(product_id, &logical, &records)?;
-            rec.phase = EffectPhase::Applying;
-            *records.last_mut().unwrap() = rec.clone();
+            records.push(cfg_rec.clone());
+            records.push(shim_rec.clone());
             ledger.save(product_id, &logical, &records)?;
 
-            let cfg_bytes = serde_json::to_vec(&serde_json::json!({
-                "schema": 1,
-                "target": target_file,
-            }))?;
+            let cfg_idx = records.len() - 2;
+            let shim_idx = records.len() - 1;
             fs::File::create_new(&cfg_path)?.write_all(&cfg_bytes)?;
-            fs::File::create_new(&shim_path)?.write_all(SHIM_BYTES)?;
-            rec.sha256 = sha256_bytes(SHIM_BYTES);
-            rec.phase = EffectPhase::Applied;
-            *records.last_mut().unwrap() = rec;
+            cfg_rec.phase = EffectPhase::Applied;
+            records[cfg_idx] = cfg_rec;
+            ledger.save(product_id, &logical, &records)?;
+
+            if let Err(e) = fs::File::create_new(&shim_path).and_then(|mut f| f.write_all(SHIM_BYTES)) {
+                let _ = fs::remove_file(&cfg_path);
+                shim_rec.phase = EffectPhase::Failed;
+                records[shim_idx] = shim_rec;
+                let _ = ledger.save(product_id, &logical, &records);
+                return Err(e.into());
+            }
+            shim_rec.phase = EffectPhase::Applied;
+            records[shim_idx] = shim_rec;
             ledger.save(product_id, &logical, &records)?;
             any_shim = true;
             notes.push(format!("add-to-path: {exe_name}"));
         }
         if any_shim {
             let preexisting = update_hkcu_path(&bin_dir, true)?;
-            let bin_sha = sha256_bytes(bin_dir.to_string_lossy().as_bytes());
-            records.push(SideEffectRecord {
-                id: "user-path".into(),
-                placement_id,
-                logical_root: install_root.to_path_buf(),
-                kind: EffectKind::UserPathEntry,
-                target_path: bin_dir,
-                sha256: bin_sha,
-                preexisting,
-                shared: true,
-                phase: EffectPhase::Applied,
-            });
-            ledger.save(product_id, &logical, &records)?;
+            ledger.record_shared_path_holder(&bin_dir, placement_id, !preexisting)?;
         }
     }
 
@@ -504,53 +594,67 @@ pub fn cleanup_placement(
     if let Ok(s) = start_menu_programs_dir() {
         allowed.push(s);
     }
-    let other_shims = ledger.has_other_path_shims(placement_id)?;
+    let other_shims = ledger.has_other_path_shims(placement_id, install_root)?;
     let mut notes = Vec::new();
-    for rec in &mut records {
-        if !matches!(rec.phase, EffectPhase::Applying | EffectPhase::Applied) {
+    let len = records.len();
+    for idx in 0..len {
+        if !matches!(
+            records[idx].phase,
+            EffectPhase::Applying | EffectPhase::Applied | EffectPhase::Failed
+        ) {
             continue;
         }
-        let current_sha = if rec.kind == EffectKind::UserPathEntry {
-            Some(rec.sha256.clone())
-        } else if rec.target_path.is_file() {
-            sha256_file(&rec.target_path).ok()
-        } else {
-            None
+        if records[idx].kind == EffectKind::UserPathEntry {
+            // Legacy 2.3.0/2.4.0 per-placement UserPathEntry records are now superseded by shared-path.json.
+            records[idx].phase = EffectPhase::Removed;
+            continue;
+        }
+        let current = match records[idx].target_path.symlink_metadata() {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => match fs::read(&records[idx].target_path) {
+                Ok(b) => CurrentArtifactState::Present(sha256_bytes(&b)),
+                Err(_) => CurrentArtifactState::Unreadable,
+            },
+            Ok(_) => CurrentArtifactState::Unreadable,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CurrentArtifactState::Missing,
+            Err(_) => CurrentArtifactState::Unreadable,
         };
-        let decision = verify_ownership_for_removal(
-            rec,
-            current_sha.as_deref(),
-            &allowed,
-            rec.kind == EffectKind::UserPathEntry && other_shims,
-        );
+        let decision = verify_artifact_removal(&records[idx], &current, &allowed, false);
         match decision {
             RemovalDecision::Remove => {
-                rec.phase = EffectPhase::Removing;
-                if rec.kind == EffectKind::UserPathEntry {
-                    update_hkcu_path(&rec.target_path, false)?;
-                } else {
-                    if rec.kind == EffectKind::PathShim
-                        && let Some(stem) = rec.target_path.file_stem()
-                    {
-                        let _ = fs::remove_file(
-                            rec.target_path.with_file_name(format!("{}.unpm-target", stem.to_string_lossy())),
-                        );
+                records[idx].phase = EffectPhase::Removing;
+                let id_copy = records[idx].id.clone();
+                let target_copy = records[idx].target_path.clone();
+                ledger.save(product_id, &logical, &records)?;
+                match fs::remove_file(&target_copy) {
+                    Ok(()) => {
+                        records[idx].phase = EffectPhase::Removed;
+                        notes.push(format!("removed: {id_copy}"));
                     }
-                    let _ = fs::remove_file(&rec.target_path);
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        records[idx].phase = EffectPhase::Removed;
+                    }
+                    Err(e) => {
+                        records[idx].phase = EffectPhase::Failed;
+                        notes.push(format!("failed ({e}): {id_copy}"));
+                    }
                 }
-                rec.phase = EffectPhase::Removed;
-                notes.push(format!("removed: {}", rec.id));
             }
             RemovalDecision::AlreadyGone => {
-                rec.phase = EffectPhase::Removed;
+                records[idx].phase = EffectPhase::Removed;
             }
             other => {
-                rec.phase = EffectPhase::Skipped;
-                notes.push(format!("skipped ({other:?}): {}", rec.id));
+                records[idx].phase = EffectPhase::Skipped;
+                notes.push(format!("skipped ({other:?}): {}", records[idx].id));
             }
         }
     }
     ledger.save(product_id, &logical, &records)?;
+    if let Some(rm_bin) = ledger.release_shared_path_holder(placement_id)? {
+        if !other_shims {
+            update_hkcu_path(&rm_bin, false)?;
+            notes.push("removed: user-path".into());
+        }
+    }
     Ok(notes)
 }
 
@@ -596,10 +700,22 @@ mod tests {
         assert!(c.shortcut_desktop);
         assert!(!c.shortcut_start_menu);
         assert!(!c.launch);
+        // On remains user-toggleable; Off is strictly clamped to false.
         c.shortcut_desktop = false;
         c.launch = true;
         c.clamp_to(&spec);
-        assert!(c.shortcut_desktop);
+        assert!(!c.shortcut_desktop);
         assert!(!c.launch);
+    }
+
+    #[test]
+    fn path_u16_preserves_empty_segments_and_order() {
+        let cur: Vec<u16> = r"C:\A;;C:\B;".encode_utf16().collect();
+        let bin: Vec<u16> = r"C:\UNPM\bin".encode_utf16().collect();
+        let (added, pre) = append_path_u16(&cur, &bin);
+        assert!(!pre);
+        assert_eq!(String::from_utf16_lossy(&added), r"C:\A;;C:\B;C:\UNPM\bin");
+        let removed = remove_path_u16(&added, &bin);
+        assert_eq!(String::from_utf16_lossy(&removed), r"C:\A;;C:\B");
     }
 }

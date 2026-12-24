@@ -1938,9 +1938,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
                     crate::language::msg(crate::language::Msg::ViewPostProcessOptional)
                 };
                 p.txt(cx + cw - 92., ry + 2., 76., 12., 1, if is_on { MINT } else { SOFT }, badge);
-                if !is_on {
-                    p.hit(TogglePostProcess(*bit), area(cx + 16., ry, cw - 32., row_h));
-                }
+                p.hit(TogglePostProcess(*bit), area(cx + 16., ry, cw - 32., row_h));
             }
         } else if is_forget {
             let py = 188. + card_h + 16.;
@@ -2007,9 +2005,23 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         } else {
             p.txt(cx + 4., 188. + card_h + 18., cw - 8., 15., 0, SOFT, help);
         }
-        if let Some(uri) = &app.deferred_uri {
+        if let Some(uri) = app.deferred_uris.peek() {
             let banner_y = h - 116.;
             p.block(cx, banner_y, cw, 36., 8., CARD);
+            let banner_txt = if app.deferred_uris.len() > 1 {
+                crate::language::format(
+                    crate::language::Msg::ViewDeferredUriQueued,
+                    &[
+                        ("count", &app.deferred_uris.len().to_string()),
+                        ("id", uri.product_id()),
+                    ],
+                )
+            } else {
+                crate::language::format(
+                    crate::language::Msg::ViewDeferredUriBanner,
+                    &[("id", uri.product_id())],
+                )
+            };
             p.txt(
                 cx + 14.,
                 banner_y + 9.,
@@ -2017,10 +2029,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
                 13.,
                 0,
                 GOLD,
-                &crate::language::format(
-                    crate::language::Msg::ViewDeferredUriBanner,
-                    &[("id", uri.product_id())],
-                ),
+                &banner_txt,
             );
             p.button(
                 DismissDeferredUri,
@@ -2312,7 +2321,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
             Page::Library => p.library(app),
             Page::Update => p.plan(app),
         }
-        if let Some(uri) = &app.deferred_uri {
+        if let Some(uri) = app.deferred_uris.peek() {
             let (ux, uy, uw) = if app.page == Page::Update {
                 let cw = (w - 80.).min(940.).max(660.);
                 let cx = ((w - cw) * 0.5).max(24.);
@@ -2321,6 +2330,20 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
                 (244., h - 100., (w - 244. - 24.).max(400.))
             };
             p.block(ux, uy, uw, 38., 8., CARD);
+            let banner_txt = if app.deferred_uris.len() > 1 {
+                crate::language::format(
+                    crate::language::Msg::ViewDeferredUriQueued,
+                    &[
+                        ("count", &app.deferred_uris.len().to_string()),
+                        ("id", uri.product_id()),
+                    ],
+                )
+            } else {
+                crate::language::format(
+                    crate::language::Msg::ViewDeferredUriBanner,
+                    &[("id", uri.product_id())],
+                )
+            };
             p.txt(
                 ux + 14.,
                 uy + 10.,
@@ -2328,10 +2351,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
                 13.,
                 0,
                 GOLD,
-                &crate::language::format(
-                    crate::language::Msg::ViewDeferredUriBanner,
-                    &[("id", uri.product_id())],
-                ),
+                &banner_txt,
             );
             p.button_gated(
                 OpenDeferredUri,

@@ -214,7 +214,7 @@ struct App {
     mods: ModifiersState,
     proxy: winit::event_loop::EventLoopProxy<Completion>,
     skip_enter: bool,
-    deferred_uri: Option<unpm_engine::ipc::UnpmUri>,
+    deferred_uris: unpm_engine::ipc::DeferredUriQueue,
     pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
     ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
     self_installed: bool,
@@ -391,15 +391,12 @@ impl App {
             mods: ModifiersState::empty(),
             proxy,
             skip_enter: false,
-            deferred_uri: None,
+            deferred_uris: unpm_engine::ipc::DeferredUriQueue::default(),
             pending_open_uri: initial_uri,
             ipc_blocked,
             self_installed: false,
         };
-        h.self_installed = un_packagemanager::self_install::load_meta(&h.base)
-            .ok()
-            .flatten()
-            .is_some();
+        h.self_installed = un_packagemanager::self_install::is_healthy_installed(&h.base);
         h.reload()?;
         let arg1 = std::env::args_os().nth(1);
         if !bundled {
@@ -1400,12 +1397,15 @@ impl App {
                 }
             }
             OpenDeferredUri => {
-                if let Some(uri) = self.deferred_uri.take() {
+                if !self.busy
+                    && self.pending.is_none()
+                    && let Some(uri) = self.deferred_uris.pop_front()
+                {
                     self.focus_uri_product(&uri);
                 }
             }
             DismissDeferredUri => {
-                self.deferred_uri = None;
+                let _ = self.deferred_uris.pop_front();
             }
             SelfInstall => {
                 let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;
@@ -1865,8 +1865,9 @@ fn ensure_binding(base: &Path, dir: &Path) {
     if id == portable::PRODUCT || id.is_empty() {
         return;
     }
-    let binding = base.join("catalog-v1").join(format!("binding-{id}.json"));
-    if !binding.is_file() {
+    let binding_v2 = base.join("catalog-v2").join(format!("binding-{id}.json"));
+    let binding_v1 = base.join("catalog-v1").join(format!("binding-{id}.json"));
+    if !binding_v2.is_file() && !binding_v1.is_file() {
         let _ = un_packagemanager::store::Store::open(base).and_then(|s| s.refresh());
     }
 }
@@ -1981,14 +1982,17 @@ fn run(
     instance.spawn_wake_listener(proxy.clone())?;
     let ipc_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ipc_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut ipc_warn = None;
     if !bundled {
         let blocked_flag = ipc_blocked.clone();
         let ipc_proxy = proxy.clone();
-        let _ = un_packagemanager::ipc::spawn_server(base.clone(), ipc_stop.clone(), move |uri| {
+        if let Err(e) = un_packagemanager::ipc::spawn_server(base.clone(), ipc_stop.clone(), move |uri| {
             let blocked = blocked_flag.load(std::sync::atomic::Ordering::Relaxed);
             let _ = ipc_proxy.send_event(Completion::OpenUri(uri));
             !blocked
-        });
+        }) {
+            ipc_warn = Some(format!("IPC unavailable: {e:#}"));
+        }
     }
     let mut app = App::new(
         proxy,
@@ -1996,6 +2000,9 @@ fn run(
         initial_uri.map(|(_, u)| u),
         ipc_blocked,
     )?;
+    if let Some(w) = ipc_warn {
+        app.record_notice(w);
+    }
     events.run_app(&mut app)?;
     ipc_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -2010,9 +2017,11 @@ fn entry() -> Result<()> {
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
         .join("UNPackageManager");
     if args.first().map(String::as_str) == Some("self-install") {
+        let _ = unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
         let reg_uri = args.iter().any(|a| a == "--register-uri");
         let shortcut = args.iter().any(|a| a == "--shortcut");
-        let report = un_packagemanager::self_install::install_self(&base, reg_uri, shortcut)?;
+        let force = args.iter().any(|a| a == "--force");
+        let report = un_packagemanager::self_install::install_self_with_force(&base, reg_uri, shortcut, force)?;
         println!("INSTALLED {}", report.launcher_exe.display());
         for legacy in report.legacy_references {
             println!("LEGACY_SHORTCUT {} -> {}", legacy.shortcut_path.display(), legacy.target_path.display());
@@ -2020,13 +2029,20 @@ fn entry() -> Result<()> {
         return Ok(());
     }
     if args == ["self-install-status"] {
-        match un_packagemanager::self_install::load_meta(&base)? {
-            Some(m) => println!("INSTALLED {} {} uri={}", m.version, un_packagemanager::self_install::launcher_exe_path(&base).display(), m.uri_registered),
-            None => println!("NOT_INSTALLED"),
+        let _ = unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
+        match un_packagemanager::self_install::check_health(&base) {
+            un_packagemanager::self_install::SelfInstallHealth::Installed(exe) => {
+                let m = un_packagemanager::self_install::load_meta(&base)?.unwrap();
+                println!("INSTALLED {} {} uri={}", m.version, exe.display(), m.uri_registered);
+            }
+            un_packagemanager::self_install::SelfInstallHealth::Missing => println!("MISSING"),
+            un_packagemanager::self_install::SelfInstallHealth::Modified => println!("MODIFIED"),
+            un_packagemanager::self_install::SelfInstallHealth::NotInstalled => println!("NOT_INSTALLED"),
         }
         return Ok(());
     }
     if args == ["self-uninstall"] {
+        let _ = unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
         for n in un_packagemanager::self_install::uninstall_self(&base)? {
             println!("{n}");
         }

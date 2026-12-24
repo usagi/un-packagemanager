@@ -108,33 +108,99 @@ fn process_user_sid(proc_handle: windows_sys::Win32::Foundation::HANDLE) -> Resu
 }
 
 #[cfg(windows)]
-fn verify_pipe_client_same_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> Result<()> {
+fn verify_process_same_user(pid: u32) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
         Security::EqualSid,
-        System::{
-            Pipes::GetNamedPipeClientProcessId,
-            Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-        },
+        System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
+    unsafe {
+        ensure!(pid != 0, "invalid IPC peer PID");
+        let my_sid = process_user_sid(GetCurrentProcess())?;
+        let peer_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        ensure!(!peer_proc.is_null(), "cannot open IPC peer process");
+        let res = process_user_sid(peer_proc);
+        CloseHandle(peer_proc);
+        let peer_sid = res?;
+        ensure!(
+            EqualSid(my_sid.as_ptr().cast_mut().cast(), peer_sid.as_ptr().cast_mut().cast()) != 0,
+            "IPC peer SID mismatch"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_pipe_client_same_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> Result<()> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     let mut pid: u32 = 0;
     unsafe {
         ensure!(
             GetNamedPipeClientProcessId(pipe, &mut pid) != 0 && pid != 0,
             "GetNamedPipeClientProcessId failed"
         );
-        let my_sid = process_user_sid(GetCurrentProcess())?;
-        let client_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        ensure!(!client_proc.is_null(), "cannot open IPC client process");
-        let res = process_user_sid(client_proc);
-        CloseHandle(client_proc);
-        let client_sid = res?;
+    }
+    verify_process_same_user(pid)
+}
+
+#[cfg(windows)]
+fn verify_pipe_server_same_user(pipe: windows_sys::Win32::Foundation::HANDLE) -> Result<()> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    let mut pid: u32 = 0;
+    unsafe {
         ensure!(
-            EqualSid(my_sid.as_ptr().cast_mut().cast(), client_sid.as_ptr().cast_mut().cast()) != 0,
-            "IPC client SID mismatch"
+            GetNamedPipeServerProcessId(pipe, &mut pid) != 0 && pid != 0,
+            "GetNamedPipeServerProcessId failed"
         );
     }
-    Ok(())
+    verify_process_same_user(pid)
+}
+
+#[cfg(windows)]
+struct PipeSecurity {
+    sd: *mut core::ffi::c_void,
+    sa: windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+}
+
+#[cfg(windows)]
+impl PipeSecurity {
+    /// Protected DACL allowing only the owner (current user) full access.
+    fn current_user_only() -> Result<Self> {
+        use windows_sys::Win32::Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        };
+        let sddl = wide_z("D:P(A;;GA;;;OW)");
+        let mut sd = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(ok != 0 && !sd.is_null(), "failed to build IPC pipe DACL");
+        Ok(Self {
+            sd,
+            sa: SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            },
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(self.sd);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -146,6 +212,8 @@ pub fn send_uri(base: &Path, uri: &str) -> Result<IpcResponse> {
         Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile},
     };
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -153,7 +221,7 @@ pub fn send_uri(base: &Path, uri: &str) -> Result<IpcResponse> {
             FILE_SHARE_NONE,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             std::ptr::null_mut(),
         )
     };
@@ -161,6 +229,10 @@ pub fn send_uri(base: &Path, uri: &str) -> Result<IpcResponse> {
         handle != INVALID_HANDLE_VALUE,
         "cannot connect to running UNPM IPC pipe"
     );
+    if let Err(e) = verify_pipe_server_same_user(handle) {
+        unsafe { CloseHandle(handle) };
+        return Err(e);
+    }
     let payload = serde_json::to_vec(&IpcRequest {
         schema: IPC_SCHEMA,
         token,
@@ -217,24 +289,34 @@ pub fn spawn_server(
                     PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
                 },
             };
+            const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
             let wname = wide_z(&pname);
+            let mut first = true;
+            let sec = PipeSecurity::current_user_only();
             while !stop.load(Ordering::Relaxed) {
+                let open_mode = PIPE_ACCESS_DUPLEX
+                    | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+                let sa_ptr = sec.as_ref().map_or(std::ptr::null(), |s| &s.sa);
                 let pipe = unsafe {
                     CreateNamedPipeW(
                         wname.as_ptr(),
-                        PIPE_ACCESS_DUPLEX,
+                        open_mode,
                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                         4,
                         2048,
                         2048,
                         0,
-                        std::ptr::null(),
+                        sa_ptr,
                     )
                 };
                 if pipe == INVALID_HANDLE_VALUE {
+                    if first {
+                        break;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     continue;
                 }
+                first = false;
                 let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
                     || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
                 if !connected {
@@ -250,16 +332,45 @@ pub fn spawn_server(
                 }
                 let resp = match verify_pipe_client_same_user(pipe) {
                     Ok(()) => {
+                        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                        let mut avail: u32 = 0;
+                        let mut ready = false;
+                        while std::time::Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                            let pok = unsafe {
+                                PeekNamedPipe(
+                                    pipe,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    std::ptr::null_mut(),
+                                    &mut avail,
+                                    std::ptr::null_mut(),
+                                )
+                            };
+                            if pok == 0 {
+                                break;
+                            }
+                            if avail > 0 {
+                                ready = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
                         let mut buf = [0u8; MAX_IPC_FRAME_BYTES];
                         let mut n: u32 = 0;
-                        let ok = unsafe {
-                            ReadFile(
-                                pipe,
-                                buf.as_mut_ptr(),
-                                buf.len() as u32,
-                                &mut n,
-                                std::ptr::null_mut(),
-                            )
+                        let ok = if ready {
+                            unsafe {
+                                ReadFile(
+                                    pipe,
+                                    buf.as_mut_ptr(),
+                                    buf.len() as u32,
+                                    &mut n,
+                                    std::ptr::null_mut(),
+                                )
+                            }
+                        } else {
+                            0
                         };
                         if ok != 0 && n > 0 {
                             match validate_request(&buf[..n as usize], &token) {

@@ -668,4 +668,7 @@ messages! {
     ViewSelfInstall => ("view.self_install", "Install UNPM locally", "固定ランチャーへ導入"),
     ViewSelfInstalled => ("view.self_installed", "Launcher installed", "固定ランチャー導入済み"),
     ViewSelfInstallDone => ("view.self_install_done", "Installed UNPM launcher to %{path}", "固定ランチャーへ導入しました: %{path}"),
+    PlacementTrashedAndRemoved => ("placement.trashed_and_removed", "Moved folder to Recycle Bin and removed from library.", "製品フォルダーをごみ箱へ移動し、登録を解除しました。"),
+    PlacementTrashedOnly => ("placement.trashed_only", "Moved folder to Recycle Bin.", "製品フォルダーをごみ箱へ移動しました。"),
+    ViewDeferredUriQueued => ("view.deferred_uri_queued", "Open requests queued (%{count}): %{id}", "保留中の起動要求（%{count} 件）: %{id}"),
 }

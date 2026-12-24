@@ -14,8 +14,8 @@ use std::{
 use unpm_engine::{
     backend::{ProcessRunner, ShellIntegration},
     ledger::{
-        EffectKind, EffectPhase, LedgerStore, RemovalDecision, SideEffectRecord,
-        verify_ownership_for_removal,
+        CurrentArtifactState, EffectKind, EffectPhase, LedgerStore, RemovalDecision,
+        SideEffectRecord, verify_artifact_removal,
     },
     paths::UserPaths,
     placement::{ActiveRoot, LogicalRoot},
@@ -48,31 +48,21 @@ impl PostProcessChoice {
     }
 
     pub fn clamp_to(&mut self, spec: &PostProcess) {
-        self.shortcut_desktop = match spec.shortcut_desktop {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.shortcut_desktop,
-        };
-        self.shortcut_start_menu = match spec.shortcut_start_menu {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.shortcut_start_menu,
-        };
-        self.add_to_path = match spec.add_to_path.as_ref().map(|a| a.mode).unwrap_or_default() {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.add_to_path,
-        };
-        self.open_manual = match spec.open_manual.as_ref().map(|m| m.mode).unwrap_or_default() {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.open_manual,
-        };
-        self.launch = match spec.launch {
-            PostProcessMode::On => true,
-            PostProcessMode::Off => false,
-            PostProcessMode::Optional => self.launch,
-        };
+        if spec.shortcut_desktop == PostProcessMode::Off {
+            self.shortcut_desktop = false;
+        }
+        if spec.shortcut_start_menu == PostProcessMode::Off {
+            self.shortcut_start_menu = false;
+        }
+        if spec.add_to_path.as_ref().map(|a| a.mode).unwrap_or_default() == PostProcessMode::Off {
+            self.add_to_path = false;
+        }
+        if spec.open_manual.as_ref().map(|m| m.mode).unwrap_or_default() == PostProcessMode::Off {
+            self.open_manual = false;
+        }
+        if spec.launch == PostProcessMode::Off {
+            self.launch = false;
+        }
     }
 }
 
@@ -82,9 +72,9 @@ fn sha256_bytes(b: &[u8]) -> String {
 
 fn desktop_file_body(name: &str, exec_path: &Path) -> String {
     let escaped_name = name.replace(['\r', '\n'], " ");
-    let escaped_exec = exec_path.display().to_string().replace('"', "\\\"");
+    let escaped_exec = crate::self_install::escape_desktop_exec_arg(&exec_path.display().to_string());
     format!(
-        "[Desktop Entry]\nType=Application\nName={escaped_name}\nExec=\"{escaped_exec}\"\nTerminal=false\n"
+        "[Desktop Entry]\nType=Application\nName={escaped_name}\nExec={escaped_exec}\nTerminal=false\n"
     )
 }
 
@@ -118,7 +108,7 @@ pub fn apply(
     choice.clamp_to(post);
     let ledger = LedgerStore::new(&paths.data_dir);
     let logical = LogicalRoot(logical_root.to_path_buf());
-    let mut records = ledger.load(&spec.id, &logical).unwrap_or_default();
+    let mut records = ledger.load(&spec.id, &logical)?;
     let mut notes = Vec::new();
     let current_exec = logical_root.join("current").join(&spec.launch);
 
@@ -245,32 +235,52 @@ pub fn cleanup_placement(
         roots
     });
     let mut notes = Vec::new();
-    for rec in &mut records {
-        if !matches!(rec.phase, EffectPhase::Applying | EffectPhase::Applied) {
+    let len = records.len();
+    for idx in 0..len {
+        if !matches!(
+            records[idx].phase,
+            EffectPhase::Applying | EffectPhase::Applied | EffectPhase::Failed
+        ) {
             continue;
         }
-        let current_sha = match rec.target_path.symlink_metadata() {
-            Ok(m) if m.file_type().is_symlink() => fs::read_link(&rec.target_path)
-                .ok()
-                .map(|t| sha256_bytes(t.as_os_str().as_encoded_bytes())),
-            Ok(m) if m.is_file() => fs::read(&rec.target_path).ok().map(|b| sha256_bytes(&b)),
-            _ => None,
+        let current = match records[idx].target_path.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => fs::read_link(&records[idx].target_path)
+                .map(|t| CurrentArtifactState::Present(sha256_bytes(t.as_os_str().as_encoded_bytes())))
+                .unwrap_or(CurrentArtifactState::Unreadable),
+            Ok(m) if m.is_file() => fs::read(&records[idx].target_path)
+                .map(|b| CurrentArtifactState::Present(sha256_bytes(&b)))
+                .unwrap_or(CurrentArtifactState::Unreadable),
+            Ok(_) => CurrentArtifactState::Unreadable,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CurrentArtifactState::Missing,
+            Err(_) => CurrentArtifactState::Unreadable,
         };
-        let decision =
-            verify_ownership_for_removal(rec, current_sha.as_deref(), &allowed, false);
+        let decision = verify_artifact_removal(&records[idx], &current, &allowed, false);
         match decision {
             RemovalDecision::Remove => {
-                rec.phase = EffectPhase::Removing;
-                let _ = fs::remove_file(&rec.target_path);
-                rec.phase = EffectPhase::Removed;
-                notes.push(format!("removed: {}", rec.id));
+                records[idx].phase = EffectPhase::Removing;
+                let id_copy = records[idx].id.clone();
+                let target_copy = records[idx].target_path.clone();
+                ledger.save(product_id, &logical, &records)?;
+                match fs::remove_file(&target_copy) {
+                    Ok(()) => {
+                        records[idx].phase = EffectPhase::Removed;
+                        notes.push(format!("removed: {id_copy}"));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        records[idx].phase = EffectPhase::Removed;
+                    }
+                    Err(e) => {
+                        records[idx].phase = EffectPhase::Failed;
+                        notes.push(format!("failed ({e}): {id_copy}"));
+                    }
+                }
             }
             RemovalDecision::AlreadyGone => {
-                rec.phase = EffectPhase::Removed;
+                records[idx].phase = EffectPhase::Removed;
             }
             other => {
-                rec.phase = EffectPhase::Skipped;
-                notes.push(format!("skipped ({other:?}): {}", rec.id));
+                records[idx].phase = EffectPhase::Skipped;
+                notes.push(format!("skipped ({other:?}): {}", records[idx].id));
             }
         }
     }

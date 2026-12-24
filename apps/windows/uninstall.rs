@@ -1,8 +1,20 @@
 //! Fail-closed Recycle Bin removal for Windows UNPM installations.
+//! Uses `IFileOperationProgressSink` to confirm recycling and abort if Shell would delete permanently.
 //! Never falls back to permanent deletion (`remove_dir_all` is intentionally absent).
 use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use unpm_engine::uninstall::{TrashValidationContext, validate_trash_target};
+
+/// `TSF_DELETE_RECYCLE_IF_POSSIBLE` from Windows SDK `ShObjIdl_core.h`.
+const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0080;
+
+pub(crate) fn pre_delete_allows_recycle(dw_flags: u32) -> bool {
+    dw_flags & TSF_DELETE_RECYCLE_IF_POSSIBLE != 0
+}
+
+pub(crate) fn post_delete_confirmed(hr_ok: bool, has_new_item: bool) -> bool {
+    hr_ok && has_new_item
+}
 
 fn display_win_path(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -42,7 +54,56 @@ fn ensure_fixed_drive(clean: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
+#[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
+struct RecycleSink {
+    recycled: std::sync::atomic::AtomicBool,
+    blocked_non_recycle: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl RecycleSink {
+    fn new() -> Self {
+        Self {
+            recycled: std::sync::atomic::AtomicBool::new(false),
+            blocked_non_recycle: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for RecycleSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+    fn FinishOperations(&self, _hrresult: windows::core::HRESULT) -> windows::core::Result<()> { Ok(()) }
+    fn PreRenameItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostRenameItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR, _hrrename: windows::core::HRESULT, _psinewlycreated: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreMoveItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostMoveItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR, _hrmove: windows::core::HRESULT, _psinewlycreated: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreCopyItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostCopyItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR, _hrcopy: windows::core::HRESULT, _psinewlycreated: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreDeleteItem(&self, dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        if !pre_delete_allows_recycle(dwflags) {
+            self.blocked_non_recycle.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(windows::core::Error::from(windows::core::HRESULT(0x8000_4004u32 as i32)));
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _dwflags: u32, _psiitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, hrdelete: windows::core::HRESULT, psinewlycreated: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> {
+        if post_delete_confirmed(hrdelete.is_ok(), psinewlycreated.is_some()) {
+            self.recycled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn PreNewItem(&self, _dwflags: u32, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostNewItem(&self, _dwflags: u32, _psidestinationfolder: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>, _psznewname: &windows::core::PCWSTR, _psztemplatename: &windows::core::PCWSTR, _dwfileattributes: u32, _hrnew: windows::core::HRESULT, _psinewitem: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> { Ok(()) }
+    fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
+}
+
+#[cfg(windows)]
 pub fn move_dir_to_recycle_bin(path: &Path) -> Result<()> {
+    use std::sync::atomic::Ordering;
     use windows::{
         Win32::{
             System::Com::{
@@ -50,12 +111,14 @@ pub fn move_dir_to_recycle_bin(path: &Path) -> Result<()> {
                 CoInitializeEx, CoUninitialize,
             },
             UI::Shell::{
-                FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
-                FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+                FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+                FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+                IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
             },
         },
         core::HSTRING,
     };
+    const FOFX_EARLYFAILURE: FILEOPERATION_FLAGS = FILEOPERATION_FLAGS(0x0010_0000);
     let clean = display_win_path(path);
     ensure_fixed_drive(&clean)?;
 
@@ -69,18 +132,35 @@ pub fn move_dir_to_recycle_bin(path: &Path) -> Result<()> {
                 | FOF_NOCONFIRMATION
                 | FOF_NOERRORUI
                 | FOF_SILENT
-                | FOFX_RECYCLEONDELETE;
+                | FOF_WANTNUKEWARNING
+                | FOFX_RECYCLEONDELETE
+                | FOFX_EARLYFAILURE;
             op.SetOperationFlags(flags)
                 .context("cannot configure Recycle Bin operation flags")?;
+            let sink_impl = windows::core::ComObject::new(RecycleSink::new());
+            let sink_iface: IFileOperationProgressSink = sink_impl.to_interface();
+            let cookie = op.Advise(&sink_iface).context("cannot attach Recycle Bin sink")?;
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(clean.as_str()), None)
                 .with_context(|| format!("cannot open shell item for {clean}"))?;
-            op.DeleteItem(&item, None)
-                .context("cannot queue Recycle Bin deletion")?;
-            op.PerformOperations()
-                .context("Recycle Bin move failed (disabled or quota exceeded); files preserved")?;
+            let op_res = op
+                .DeleteItem(&item, None)
+                .context("cannot queue Recycle Bin deletion")
+                .and_then(|()| {
+                    op.PerformOperations()
+                        .context("Recycle Bin move failed (disabled or quota exceeded); files preserved")
+                });
+            let _ = op.Unadvise(cookie);
+            if sink_impl.blocked_non_recycle.load(Ordering::SeqCst) {
+                bail!("Recycle Bin unavailable (Shell attempted permanent delete); aborted and files preserved");
+            }
+            op_res?;
             if op.GetAnyOperationsAborted()?.as_bool() {
                 bail!("Recycle Bin move was aborted; files preserved");
             }
+            ensure!(
+                sink_impl.recycled.load(Ordering::SeqCst),
+                "Recycle Bin destination could not be confirmed; check folder and Recycle Bin"
+            );
             Ok(())
         })();
         if need_uninit {
@@ -138,6 +218,16 @@ pub fn validate_and_trash(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn recycle_sink_fail_closed_flags() {
+        assert!(!pre_delete_allows_recycle(0));
+        assert!(!pre_delete_allows_recycle(0x0004));
+        assert!(pre_delete_allows_recycle(TSF_DELETE_RECYCLE_IF_POSSIBLE));
+        assert!(!post_delete_confirmed(true, false));
+        assert!(!post_delete_confirmed(false, true));
+        assert!(post_delete_confirmed(true, true));
+    }
 
     #[test]
     fn rejects_unc_and_unmanaged_dir_without_deleting() {

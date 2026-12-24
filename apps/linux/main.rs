@@ -552,10 +552,20 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             }
             Ok(true)
         }
-        "uninstall" if a.len() >= 2 && a.len() <= 4 => {
+        "uninstall" if a.len() >= 2 => {
             let id: u32 = a[1].parse()?;
-            let do_cleanup = a.iter().any(|x| x == "--cleanup");
-            let do_trash = a.iter().any(|x| x == "--trash");
+            let mut do_cleanup = false;
+            let mut do_trash = false;
+            for flag in &a[2..] {
+                match flag.as_str() {
+                    "--cleanup" if !do_cleanup => do_cleanup = true,
+                    "--trash" if !do_trash => do_trash = true,
+                    other => {
+                        eprintln!("unknown or duplicate flag for uninstall: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             let rows = library.load()?;
             let row = rows
                 .iter()
@@ -587,10 +597,14 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
         "self-install" => {
             let reg_uri = a.iter().any(|x| x == "--register-uri");
             let desktop = a.iter().any(|x| x == "--desktop-entry");
-            let report = self_install::install_self(&paths, reg_uri, desktop)?;
+            let force = a.iter().any(|x| x == "--force");
+            let report = self_install::install_self_with_force(&paths, reg_uri, desktop, force)?;
             println!("INSTALLED {}", report.launcher_exe.display());
             if let Some(dp) = report.desktop_entry {
                 println!("DESKTOP {}", dp.display());
+            }
+            if let Some(up) = report.uri_desktop_entry {
+                println!("URI_DESKTOP {} registered={}", up.display(), report.uri_registered);
             }
             for (u, cmd) in report.legacy_systemd_units {
                 println!("LEGACY_UNIT {} {}", u.display(), cmd);
@@ -598,14 +612,14 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             Ok(true)
         }
         "self-install-status" => {
-            match self_install::load_meta(&paths)? {
-                Some(m) => println!(
-                    "INSTALLED {} {} uri={}",
-                    m.version,
-                    self_install::launcher_exe_path(&paths).display(),
-                    m.uri_registered
-                ),
-                None => println!("NOT_INSTALLED"),
+            match self_install::check_health(&paths) {
+                self_install::SelfInstallHealth::Installed(exe) => {
+                    let m = self_install::load_meta(&paths)?.unwrap();
+                    println!("INSTALLED {} {} uri={}", m.version, exe.display(), m.uri_registered);
+                }
+                self_install::SelfInstallHealth::Missing => println!("MISSING"),
+                self_install::SelfInstallHealth::Modified => println!("MODIFIED"),
+                self_install::SelfInstallHealth::NotInstalled => println!("NOT_INSTALLED"),
             }
             Ok(true)
         }
@@ -627,6 +641,15 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 paths.data_dir.join("apps").join(&spec.directory)
             };
             ensure!(root.is_absolute(), "absolute root required");
+            if root.exists() {
+                let is_empty = fs::read_dir(&root)?.next().is_none();
+                let is_managed = backend::inspect_any(&root, false).is_ok();
+                ensure!(
+                    is_empty || is_managed,
+                    "refusing to install into non-empty unmanaged directory: {}",
+                    root.display()
+                );
+            }
             let src = store::LinuxSource::from_env()?;
             let offers = src.offers_for(&repo, &spec)?;
             let idx = store::candidate_index(
@@ -652,7 +675,7 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 && entry.product.post_process.has_visible_actions()
             {
                 let choice = post_process::PostProcessChoice::defaults_for(&entry.product.post_process);
-                if let Ok(notes) = post_process::apply(
+                match post_process::apply(
                     &paths,
                     &spec,
                     &entry.product.name,
@@ -661,8 +684,13 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                     &entry.product.post_process,
                     choice,
                 ) {
-                    for n in notes {
-                        println!("POST {n}");
+                    Ok(notes) => {
+                        for n in notes {
+                            println!("POST {n}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("POST_PROCESS_WARNING {e:#}");
                     }
                 }
             }
@@ -760,8 +788,21 @@ fn main() -> Result<()> {
     if self_update::bootstrap(&a)? {
         return Ok(());
     }
-    if let Ok(exe) = env::current_exe() {
-        let _ = self_update::record_launcher_if_unix(&exe);
+    if let Ok(exe) = env::current_exe()
+        && let Ok(paths) = unpm_engine::paths::UserPaths::from_env()
+        && !self_install::is_healthy_installed(&paths)
+    {
+        let lp = paths.data_dir.join("launcher.json");
+        let need_record = match fs::read(&lp) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v["path"].as_str().map(PathBuf::from))
+                .is_none_or(|p| !p.is_file()),
+            Err(_) => true,
+        };
+        if need_record {
+            let _ = self_update::record_launcher_if_unix(&exe);
+        }
     }
     if a == ["--version"] {
         println!("un-packagemanager {}", env!("CARGO_PKG_VERSION"));
@@ -771,12 +812,28 @@ fn main() -> Result<()> {
         return handle_notify(&a);
     }
     if a.first().is_some_and(|s| s == "--open-uri") {
-        let raw = a.get(1).context("missing URI after --open-uri")?;
+        let Some(raw) = a.get(1) else {
+            #[cfg(feature = "gui")]
+            if terminal::display_requested() {
+                return desktop_gui::run(desktop_gui::StartMode::Auto);
+            }
+            return Ok(());
+        };
         let uri = unpm_engine::ipc::parse_unpm_uri(raw)?;
         let paths = unpm_engine::paths::UserPaths::from_env()?;
-        if let Ok(resp) = ipc::send_uri(&paths, raw) {
-            println!("IPC {}", resp.status);
-            return Ok(());
+        match ipc::send_uri(&paths, raw) {
+            Ok(resp) if resp.ok => {
+                println!("IPC {}", resp.status);
+                return Ok(());
+            }
+            Ok(resp) => {
+                bail!(
+                    "IPC rejected ({}): {}",
+                    resp.status,
+                    resp.message.unwrap_or_default()
+                );
+            }
+            Err(_) => {}
         }
         #[cfg(feature = "gui")]
         if terminal::display_requested() {

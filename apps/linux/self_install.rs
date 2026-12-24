@@ -18,6 +18,14 @@ use unpm_engine::paths::UserPaths;
 const BIN_NAME: &str = "un-packagemanager";
 const META_NAME: &str = "self-install-v1.json";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelfInstallHealth {
+    NotInstalled,
+    Installed(PathBuf),
+    Missing,
+    Modified,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SelfInstallMeta {
     pub schema: u8,
@@ -26,6 +34,12 @@ pub struct SelfInstallMeta {
     pub source_origin: PathBuf,
     pub uri_registered: bool,
     pub desktop_entry: Option<PathBuf>,
+    #[serde(default)]
+    pub desktop_sha256: Option<String>,
+    #[serde(default)]
+    pub uri_desktop_entry: Option<PathBuf>,
+    #[serde(default)]
+    pub uri_desktop_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +47,27 @@ pub struct SelfInstallReport {
     pub launcher_exe: PathBuf,
     pub uri_registered: bool,
     pub desktop_entry: Option<PathBuf>,
+    pub uri_desktop_entry: Option<PathBuf>,
     pub legacy_systemd_units: Vec<(PathBuf, String)>,
+}
+
+/// Escape an argument for the `Exec=` key per the FreeDesktop Desktop Entry Specification.
+pub fn escape_desktop_exec_arg(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len() + 2);
+    escaped.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '`' => escaped.push_str("\\`"),
+            '$' => escaped.push_str("\\$"),
+            '%' => escaped.push_str("%%"),
+            '\r' | '\n' => escaped.push(' '),
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 pub fn launcher_dir(paths: &UserPaths) -> PathBuf {
@@ -60,6 +94,24 @@ pub fn load_meta(paths: &UserPaths) -> Result<Option<SelfInstallMeta>> {
     let meta: SelfInstallMeta = serde_json::from_slice(&fs::read(&p)?)?;
     ensure!(meta.schema == 1, "unsupported self-install schema");
     Ok(Some(meta))
+}
+
+pub fn check_health(paths: &UserPaths) -> SelfInstallHealth {
+    let Ok(Some(meta)) = load_meta(paths) else {
+        return SelfInstallHealth::NotInstalled;
+    };
+    let exe = launcher_exe_path(paths);
+    if !exe.is_file() {
+        return SelfInstallHealth::Missing;
+    }
+    match fs::read(&exe) {
+        Ok(b) if sha256_bytes(&b) == meta.exe_sha256 => SelfInstallHealth::Installed(exe),
+        _ => SelfInstallHealth::Modified,
+    }
+}
+
+pub fn is_healthy_installed(paths: &UserPaths) -> bool {
+    matches!(check_health(paths), SelfInstallHealth::Installed(_))
 }
 
 pub fn scan_legacy_systemd_units(paths: &UserPaths) -> Vec<(PathBuf, String)> {
@@ -126,10 +178,51 @@ fn applications_dir(paths: &UserPaths) -> Option<PathBuf> {
     paths.data_dir.parent().map(|d| d.join("applications"))
 }
 
+fn write_desktop_checked(path: &Path, body: &str, expected_prev_sha: Option<&str>) -> Result<String> {
+    if path.try_exists()? {
+        let cur_sha = sha256_bytes(&fs::read(path)?);
+        if expected_prev_sha != Some(cur_sha.as_str()) {
+            anyhow::bail!("existing desktop entry is not owned by UNPM: {}", path.display());
+        }
+    }
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(sha256_bytes(body.as_bytes()))
+}
+
+pub fn desktop_entries_for(launcher: &Path, icon_path: Option<&Path>) -> (String, String) {
+    let exec_escaped = escape_desktop_exec_arg(&launcher.display().to_string());
+    let icon_line = icon_path
+        .map(|p| format!("Icon={}\n", p.display().to_string().replace(['\r', '\n'], " ")))
+        .unwrap_or_default();
+    let main_entry = format!(
+        "[Desktop Entry]\nType=Application\nName=UNPackageManager\nExec={exec_escaped}\n{icon_line}Terminal=false\nCategories=Utility;\n"
+    );
+    let uri_entry = format!(
+        "[Desktop Entry]\nType=Application\nName=UNPackageManager URI Handler\nExec={exec_escaped} --open-uri %u\n{icon_line}Terminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/unpm;\n"
+    );
+    (main_entry, uri_entry)
+}
+
 pub fn install_self(
     paths: &UserPaths,
     register_uri: bool,
     desktop_entry: bool,
+) -> Result<SelfInstallReport> {
+    install_self_with_force(paths, register_uri, desktop_entry, false)
+}
+
+pub fn install_self_with_force(
+    paths: &UserPaths,
+    register_uri: bool,
+    desktop_entry: bool,
+    force: bool,
 ) -> Result<SelfInstallReport> {
     let uid = rustix::process::geteuid();
     ensure!(
@@ -139,19 +232,38 @@ pub fn install_self(
     let src_exe = std::env::current_exe()?;
     let bytes = fs::read(&src_exe)?;
     let digest = sha256_bytes(&bytes);
-    let version = env!("CARGO_PKG_VERSION").to_owned();
+    let current_ver = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let version = current_ver.to_string();
+
+    let prev_meta = load_meta(paths).ok().flatten();
+    if !force
+        && let Some(prev) = &prev_meta
+        && let Ok(prev_ver) = semver::Version::parse(&prev.version)
+    {
+        ensure!(
+            current_ver >= prev_ver,
+            "refusing to downgrade installed launcher ({prev_ver} -> {current_ver}); pass --force to override"
+        );
+    }
 
     let ldir = launcher_dir(paths);
     fs::create_dir_all(&ldir)?;
     let _ = fs::set_permissions(&ldir, fs::Permissions::from_mode(0o700));
     let dest = launcher_exe_path(paths);
     if src_exe.canonicalize().ok() != dest.canonicalize().ok() {
-        let mut tmp = tempfile::NamedTempFile::new_in(&ldir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".probe-")
+            .tempfile_in(&ldir)?;
         tmp.write_all(&bytes)?;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o700))?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&dest)?;
+        // Close writable descriptor before execve (avoids ETXTBSY on Linux).
+        let staged = tmp.into_temp_path();
+        probe_exe(&staged, &version)?;
+        staged.persist(&dest)?;
+    } else {
+        probe_exe(&dest, &version)?;
     }
     for extra in ["UNPM-NOTICES.md", "un-packagemanager.png", "un-packagemanager.desktop.in"] {
         if let Some(s) = src_exe.parent().map(|d| d.join(extra))
@@ -168,37 +280,39 @@ pub fn install_self(
             }
         }
     }
-    probe_exe(&dest, &version)?;
 
+    let icon_path = {
+        let p = ldir.join("un-packagemanager.png");
+        p.is_file().then_some(p)
+    };
+    let (main_body, uri_body) = desktop_entries_for(&dest, icon_path.as_deref());
     let mut written_desktop = None;
-    if (desktop_entry || register_uri)
-        && let Some(apps) = applications_dir(paths)
-    {
-        fs::create_dir_all(&apps)?;
-        let dp = apps.join("un-packagemanager.desktop");
-        let icon_line = if ldir.join("un-packagemanager.png").is_file() {
-            format!("Icon={}\n", ldir.join("un-packagemanager.png").display())
-        } else {
-            String::new()
-        };
-        let body = format!(
-            "[Desktop Entry]\nType=Application\nName=UNPackageManager\nExec={} --open-uri %u\n{icon_line}Terminal=false\nCategories=Utility;\nMimeType=x-scheme-handler/unpm;\n",
-            dest.display()
-        );
-        let mut tmp = tempfile::NamedTempFile::new_in(&apps)?;
-        tmp.write_all(body.as_bytes())?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&dp)?;
-        written_desktop = Some(dp);
+    let mut desktop_sha256 = None;
+    let mut written_uri_desktop = None;
+    let mut uri_desktop_sha256 = None;
+    let mut actual_uri_registered = false;
+
+    if let Some(apps) = applications_dir(paths) {
+        if desktop_entry {
+            let dp = apps.join("un-packagemanager.desktop");
+            let prev_sha = prev_meta.as_ref().and_then(|m| m.desktop_sha256.as_deref());
+            desktop_sha256 = Some(write_desktop_checked(&dp, &main_body, prev_sha)?);
+            written_desktop = Some(dp);
+        }
         if register_uri {
-            let _ = Command::new("xdg-mime")
-                .args(["default", "un-packagemanager.desktop", "x-scheme-handler/unpm"])
+            let up = apps.join("un-packagemanager-uri.desktop");
+            let prev_sha = prev_meta
+                .as_ref()
+                .and_then(|m| m.uri_desktop_sha256.as_deref());
+            uri_desktop_sha256 = Some(write_desktop_checked(&up, &uri_body, prev_sha)?);
+            written_uri_desktop = Some(up);
+            actual_uri_registered = Command::new("xdg-mime")
+                .args(["default", "un-packagemanager-uri.desktop", "x-scheme-handler/unpm"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .is_ok_and(|s| s.success());
         }
     }
 
@@ -208,8 +322,11 @@ pub fn install_self(
         version,
         exe_sha256: digest,
         source_origin: src_exe,
-        uri_registered: register_uri,
+        uri_registered: actual_uri_registered,
         desktop_entry: written_desktop.clone(),
+        desktop_sha256,
+        uri_desktop_entry: written_uri_desktop.clone(),
+        uri_desktop_sha256,
     };
     fs::create_dir_all(&paths.data_dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
@@ -222,24 +339,31 @@ pub fn install_self(
     let legacy_systemd_units = scan_legacy_systemd_units(paths);
     Ok(SelfInstallReport {
         launcher_exe: dest,
-        uri_registered: register_uri,
+        uri_registered: actual_uri_registered,
         desktop_entry: written_desktop,
+        uri_desktop_entry: written_uri_desktop,
         legacy_systemd_units,
     })
 }
 
 pub fn uninstall_self(paths: &UserPaths) -> Result<Vec<String>> {
     let mut notes = Vec::new();
-    let dest = launcher_exe_path(paths);
     if let Some(meta) = load_meta(paths)? {
-        if let Some(dp) = meta.desktop_entry
-            && dp.is_file()
-            && fs::read_to_string(&dp)
-                .ok()
-                .is_some_and(|t| t.contains(&dest.display().to_string()))
-        {
-            let _ = fs::remove_file(&dp);
-            notes.push(format!("removed desktop entry {}", dp.display()));
+        for (dp_opt, sha_opt) in [
+            (meta.desktop_entry, meta.desktop_sha256),
+            (meta.uri_desktop_entry, meta.uri_desktop_sha256),
+        ] {
+            if let Some(dp) = dp_opt
+                && dp.is_file()
+            {
+                let cur_sha = sha256_bytes(&fs::read(&dp)?);
+                if sha_opt.as_deref() == Some(cur_sha.as_str()) {
+                    fs::remove_file(&dp)?;
+                    notes.push(format!("removed desktop entry {}", dp.display()));
+                } else {
+                    notes.push(format!("skipped modified desktop entry {}", dp.display()));
+                }
+            }
         }
         let _ = fs::remove_file(meta_path(paths));
         notes.push("removed self-install metadata".into());
@@ -250,6 +374,20 @@ pub fn uninstall_self(paths: &UserPaths) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_exec_escape_and_separate_entries() {
+        assert_eq!(
+            escape_desktop_exec_arg("/opt/My App/bin$1%foo\"bar"),
+            "\"/opt/My App/bin\\$1%%foo\\\"bar\""
+        );
+        let (main_e, uri_e) = desktop_entries_for(Path::new("/opt/My App/un-packagemanager"), None);
+        assert!(main_e.contains("Exec=\"/opt/My App/un-packagemanager\"\n"));
+        assert!(!main_e.contains("--open-uri"));
+        assert!(uri_e.contains("NoDisplay=true"));
+        assert!(uri_e.contains("Exec=\"/opt/My App/un-packagemanager\" --open-uri %u\n"));
+        assert!(uri_e.contains("MimeType=x-scheme-handler/unpm;"));
+    }
 
     #[test]
     fn detects_legacy_systemd_unit_and_preserves_origin() -> Result<()> {

@@ -347,6 +347,23 @@ impl LinuxCatalogStore {
                 }
             }
         }
+        let previous = self.cached().unwrap_or_default();
+        let mut seen_ids: std::collections::BTreeSet<String> = accepted
+            .iter()
+            .map(|e| e.product.id.clone())
+            .collect();
+        for old in previous {
+            if seen_ids.contains(&old.product.id) {
+                continue;
+            }
+            if let Ok(Some(binding)) = self.bindings.load(&old.product.id)
+                && binding.repository_id == old.repository_id
+                && binding.repo == old.repo
+            {
+                seen_ids.insert(old.product.id.clone());
+                accepted.push(old);
+            }
+        }
         let bytes = serde_json::to_vec(&accepted)?;
         let mut f = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
         f.write_all(&bytes)?;

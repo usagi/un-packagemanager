@@ -63,6 +63,32 @@ fn sha256_bytes(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelfInstallHealth {
+    NotInstalled,
+    Installed(PathBuf),
+    Missing,
+    Modified,
+}
+
+pub fn check_health(base: &Path) -> SelfInstallHealth {
+    let Ok(Some(meta)) = load_meta(base) else {
+        return SelfInstallHealth::NotInstalled;
+    };
+    let exe = launcher_exe_path(base);
+    if !exe.is_file() {
+        return SelfInstallHealth::Missing;
+    }
+    match fs::read(&exe) {
+        Ok(b) if sha256_bytes(&b) == meta.exe_sha256 => SelfInstallHealth::Installed(exe),
+        _ => SelfInstallHealth::Modified,
+    }
+}
+
+pub fn is_healthy_installed(base: &Path) -> bool {
+    matches!(check_health(base), SelfInstallHealth::Installed(_))
+}
+
 pub fn load_meta(base: &Path) -> Result<Option<SelfInstallMeta>> {
     let p = meta_path(base);
     if !p.try_exists()? {
@@ -336,6 +362,16 @@ pub fn install_self(
     register_uri: bool,
     create_shortcut: bool,
 ) -> Result<SelfInstallReport> {
+    install_self_with_force(base, register_uri, create_shortcut, false)
+}
+
+#[cfg(windows)]
+pub fn install_self_with_force(
+    base: &Path,
+    register_uri: bool,
+    create_shortcut: bool,
+    force: bool,
+) -> Result<SelfInstallReport> {
     ensure!(
         !crate::self_update::is_elevated()?,
         "self-install must run as a non-elevated user"
@@ -344,16 +380,36 @@ pub fn install_self(
     let src_exe = std::env::current_exe()?;
     let bytes = fs::read(&src_exe)?;
     let digest = sha256_bytes(&bytes);
-    let version = crate::self_update::current().to_string();
+    let current_ver = crate::self_update::current();
+    let version = current_ver.to_string();
+
+    let prev_meta = load_meta(base).ok().flatten();
+    if !force
+        && let Some(prev) = &prev_meta
+        && let Ok(prev_ver) = semver::Version::parse(&prev.version)
+    {
+        ensure!(
+            current_ver >= prev_ver,
+            "refusing to downgrade installed launcher ({prev_ver} -> {current_ver}); pass --force to override"
+        );
+    }
 
     let ldir = launcher_dir(base);
     fs::create_dir_all(&ldir)?;
     let dest = launcher_exe_path(base);
     if src_exe.canonicalize().ok() != dest.canonicalize().ok() {
-        let mut tmp = tempfile::NamedTempFile::new_in(&ldir)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("probe-")
+            .suffix(".exe")
+            .tempfile_in(&ldir)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&dest).context("cannot write fixed launcher")?;
+        // Close writable handle before spawning probe executable.
+        let staged = tmp.into_temp_path();
+        probe_exe(&staged, &version)?;
+        staged.persist(&dest).context("cannot write fixed launcher")?;
+    } else {
+        probe_exe(&dest, &version)?;
     }
     if let Some(src_notice) = src_exe.parent().map(|d| d.join(NOTICE_NAME))
         && src_notice.is_file()
@@ -366,7 +422,6 @@ pub fn install_self(
             let _ = tmp.persist(&dest_notice);
         }
     }
-    probe_exe(&dest, &version)?;
 
     if register_uri {
         write_hkcu_uri_handler(&dest)?;
@@ -374,8 +429,21 @@ pub fn install_self(
 
     let mut shortcut_path = None;
     if create_shortcut {
-        let programs = crate::post_process::start_menu_programs_dir()?;
-        let lnk = crate::post_process::collision_safe_lnk_path(&programs, "UNPackageManager", &ldir);
+        let reuse = prev_meta
+            .as_ref()
+            .and_then(|m| m.shortcut_path.clone())
+            .filter(|p| {
+                p.is_file()
+                    && resolve_lnk_target(p)
+                        .is_some_and(|t| t.canonicalize().ok() == dest.canonicalize().ok() || t == dest)
+            });
+        let lnk = match reuse {
+            Some(p) => p,
+            None => {
+                let programs = crate::post_process::start_menu_programs_dir()?;
+                crate::post_process::collision_safe_lnk_path(&programs, "UNPackageManager", &ldir)
+            }
+        };
         crate::post_process::create_shortcut_lnk(&lnk, &dest, &ldir, "UNPackageManager")?;
         shortcut_path = Some(lnk);
     }

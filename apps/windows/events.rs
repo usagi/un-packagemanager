@@ -260,7 +260,7 @@ impl ApplicationHandler<Completion> for App {
             }
             Completion::OpenUri(uri) => {
                 if self.busy || self.pending.is_some() {
-                    self.deferred_uri = Some(uri);
+                    let _ = self.deferred_uris.enqueue_or_dispatch(uri, true);
                 } else {
                     if let Some(w) = self.win.clone() {
                         w.set_minimized(false);
@@ -321,8 +321,16 @@ impl ApplicationHandler<Completion> for App {
                         }
                         self.shelf.art.clear();
                         self.load_art();
-                        if let Some(uri) = self.pending_open_uri.take() {
-                            self.focus_uri_product(&uri);
+                        if let Some(uri) = self.pending_open_uri.clone() {
+                            let found = self
+                                .shelf
+                                .entries
+                                .iter()
+                                .any(|e| e.product.id == uri.product_id());
+                            if found || done {
+                                self.pending_open_uri = None;
+                                self.focus_uri_product(&uri);
+                            }
                         }
                         if self.page == Page::Catalog {
                             self.pressed = None;

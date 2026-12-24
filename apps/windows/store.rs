@@ -55,10 +55,14 @@ impl Policy {
         let v1_dir = base.join("catalog-v1");
         let e = if portable::regular(&v2_entry)? {
             let entries: Vec<Entry> = serde_json::from_slice(&read(&v2_entry, 16 << 20)?)?;
-            entries
-                .into_iter()
-                .find(|x| x.product.id == id)
-                .with_context(|| format!("missing catalog-v2 entry for {id}"))?
+            match entries.into_iter().find(|x| x.product.id == id) {
+                Some(found) => found,
+                None => serde_json::from_slice(&read(
+                    &v1_dir.join(format!("binding-{id}.json")),
+                    1 << 20,
+                )?)
+                .with_context(|| format!("missing catalog entry for {id}"))?,
+            }
         } else {
             serde_json::from_slice(&read(&v1_dir.join(format!("binding-{id}.json")), 1 << 20)?)?
         };
@@ -266,6 +270,23 @@ impl Store {
                 Err(conflict) => {
                     eprintln!("catalog binding conflict isolated: {conflict}");
                 }
+            }
+        }
+        let previous = self.cached().unwrap_or_default();
+        let mut seen_ids: std::collections::BTreeSet<String> = accepted
+            .iter()
+            .map(|e| e.product.id.clone())
+            .collect();
+        for old in previous {
+            if seen_ids.contains(&old.product.id) {
+                continue;
+            }
+            if let Ok(Some(binding)) = self.bindings.load(&old.product.id)
+                && binding.repository_id == old.repository_id
+                && binding.repo == old.repo
+            {
+                seen_ids.insert(old.product.id.clone());
+                accepted.push(old);
             }
         }
         let bytes = serde_json::to_vec(&accepted)?;
