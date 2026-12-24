@@ -99,6 +99,10 @@ impl App {
             Key::Named(N::Escape) if !e.repeat => {
                 if self.pending.is_some() {
                     self.dispatch(el, Act::Cancel)
+                } else if self.release_notes {
+                    self.release_notes = false
+                } else if self.version_picker {
+                    self.version_picker = false
                 } else if self.details {
                     self.details = false
                 } else if self.photo || self.page == Page::Update {
@@ -117,7 +121,29 @@ impl App {
                     self.dispatch(el, a);
                 }
             }
-            _ if self.pending.is_some() || self.details || self.photo => {}
+            Key::Named(N::ArrowUp | N::ArrowDown | N::PageUp | N::PageDown)
+                if self.release_notes =>
+            {
+                let step: isize = match key {
+                    Key::Named(N::ArrowUp) => -1,
+                    Key::Named(N::ArrowDown) => 1,
+                    Key::Named(N::PageUp) => -10,
+                    _ => 10,
+                };
+                self.notes_scroll = (self.notes_scroll as isize + step).max(0) as usize;
+            }
+            Key::Named(N::ArrowUp | N::ArrowDown) if self.version_picker => {
+                if key == Key::Named(N::ArrowUp) {
+                    self.picker_scroll = self.picker_scroll.saturating_sub(1);
+                } else {
+                    self.picker_scroll = self.picker_scroll.saturating_add(1);
+                }
+            }
+            _ if self.pending.is_some()
+                || self.details
+                || self.release_notes
+                || self.version_picker
+                || self.photo => {}
             Key::Named(N::ArrowLeft | N::ArrowUp | N::ArrowRight | N::ArrowDown) => {
                 self.step(matches!(key, Key::Named(N::ArrowRight | N::ArrowDown)))
             }
@@ -256,10 +282,10 @@ impl ApplicationHandler<Completion> for App {
                         self.shelf.message.clear();
                         if self.page == Page::Catalog
                             && !self.catalog_id().is_empty()
-                            && self.feed_id != self.catalog_id()
+                            && self.feed_state_for(self.catalog_id()) == FeedState::Unverified
                             && let Err(e) = self.refresh()
                         {
-                            self.feed_error = Some(e.to_string());
+                            self.record_notice(e.to_string());
                         }
                         self.shelf.art.clear();
                         self.load_art();
@@ -296,56 +322,63 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
-            Completion::Feed(seq, result) => {
-                if seq != self.feed_seq {
+            Completion::Progress(prog) => {
+                self.progress = Some(prog);
+                if let Some(w) = &self.win {
+                    w.request_redraw();
+                }
+                return;
+            }
+            Completion::ProductFeed(pid, seq, result) => {
+                let err_msg = result.as_ref().err().cloned();
+                if !apply_product_feed(&mut self.feeds, &pid, seq, result) {
                     return;
                 }
-                self.fetching = false;
-                match result {
-                    Ok(offers) => self.offers = offers,
-                    Err(e) => {
-                        let msg = crate::language::format(
-                            crate::language::Msg::ReleaseFetchError,
-                            &[("error", &e)],
-                        );
-                        self.push_history(&msg);
-                        self.feed_error = Some(e);
-                    }
+                if let Some(e) = err_msg {
+                    let msg = crate::language::format(
+                        crate::language::Msg::ReleaseFetchError,
+                        &[("error", &e)],
+                    );
+                    self.push_history(&msg);
                 }
-                for row in &mut self.rows {
-                    row.update = row.product == self.feed_id
-                        && row.problem.is_none()
-                        && channels::candidate(&self.offers, Some(&row.version), row.channel)
-                            .is_some()
-                }
+                self.recompute_row_updates(&pid);
                 self.pressed = None;
                 self.regions.clear();
-                self.win.as_ref().unwrap().request_redraw();
+                if let Some(w) = &self.win {
+                    w.request_redraw();
+                }
                 return;
             }
             Completion::Manager(seq, result) => {
-                if seq != self.feed_seq {
+                if seq != self.manager_seq {
                     return;
                 }
-                self.fetching = false;
+                self.manager_fetching = false;
                 match result {
-                    Ok(offer) => self.runtime = offer,
+                    Ok(offer) => {
+                        self.runtime = offer;
+                        self.manager_error = None;
+                    }
                     Err(e) => {
                         let msg = crate::language::format(
                             crate::language::Msg::ReleaseFetchError,
                             &[("error", &e)],
                         );
                         self.push_history(&msg);
-                        self.feed_error = Some(e);
+                        self.manager_error = Some(e);
                     }
                 }
                 self.pressed = None;
                 self.regions.clear();
-                self.win.as_ref().unwrap().request_redraw();
+                if let Some(w) = &self.win {
+                    w.request_redraw();
+                }
                 return;
             }
             Completion::Switched(result) => {
                 self.busy = false;
+                self.progress = None;
+                self.cancel_flag = None;
                 match result {
                     Ok(()) => el.exit(),
                     Err(e) => {
@@ -360,6 +393,8 @@ impl ApplicationHandler<Completion> for App {
         self.manual = None;
         self.ack = false;
         self.busy = false;
+        self.progress = None;
+        self.cancel_flag = None;
         self.done = msg.is_ok() && self.page == Page::Update;
         let next_notice = match msg {
             Ok((msg, id)) => {
@@ -431,7 +466,13 @@ impl ApplicationHandler<Completion> for App {
                 };
                 if dy != 0. {
                     let step = if dy < 0. { 1 } else { -1 };
-                    if self.page == Page::Library {
+                    if self.release_notes {
+                        self.notes_scroll =
+                            (self.notes_scroll as isize + step * 3).max(0) as usize;
+                    } else if self.version_picker {
+                        self.picker_scroll =
+                            (self.picker_scroll as isize + step).max(0) as usize;
+                    } else if self.page == Page::Library {
                         let hits = self.hits();
                         let cap = ((self.win_h - 270.) / 42.).floor().max(1.) as usize;
                         let mut rw = RowWindow::new(hits.len(), cap, self.list_scroll);

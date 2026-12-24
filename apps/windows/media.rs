@@ -132,7 +132,8 @@ impl App {
         if self.shelf.shot(self.catalog_id()).is_none() {
             self.load_art();
         }
-        if self.feed_id == self.catalog_id() && self.feed_error.is_none() {
+        if self.feed_state_for(self.catalog_id()) == FeedState::Ready {
+            self.feed_id = self.catalog_id().to_owned();
             return Ok(());
         }
         self.feed_for(self.catalog_id().to_owned())

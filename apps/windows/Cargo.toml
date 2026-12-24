@@ -2,7 +2,7 @@
 [package]
 license = "MIT"
 name = "unpm-atelier"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 publish = false
 
@@ -47,7 +47,7 @@ windows-sys = {version="0.61.2",features=["Win32_Security","Win32_System_Console
 semver="1"
 unpm-plan={path="../../crates/core"}
 
-windows = { version="=0.61.3", features=["Win32_System_Com","Win32_UI_Shell","Win32_Storage_FileSystem"] }
+windows = { version="=0.61.3", features=["Win32_System_Com","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_Storage_FileSystem"] }
 serde = { version="1",features=["derive"] }
 
 [features]

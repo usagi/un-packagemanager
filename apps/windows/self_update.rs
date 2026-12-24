@@ -441,7 +441,9 @@ pub fn bootstrap(args: &[String]) -> Result<bool> {
         }
         return Ok(true);
     }
-    let skip_auto_activate = args.first().is_some_and(|a| a.starts_with("self-"));
+    let skip_auto_activate = args
+        .first()
+        .is_some_and(|a| a.starts_with("self-") || a.starts_with("agent-"));
     if !skip_auto_activate
         && env::var_os("UNPM_NO_AUTO_SELF_UPDATE").is_none()
         && !elevated().unwrap_or(true)
@@ -449,9 +451,17 @@ pub fn bootstrap(args: &[String]) -> Result<bool> {
     {
         let _ = activate(&v);
     }
-    if let Some(path) = active()? {
-        dispatch(path, args)?;
-        return Ok(true);
+    if !skip_auto_activate {
+        match active() {
+            Ok(Some(path)) => {
+                dispatch(path, args)?;
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("UNPM runtime unavailable, falling back to launcher: {e:#}");
+            }
+        }
     }
     match args {
         [cmd] if cmd == "self-check" => {
@@ -718,7 +728,7 @@ pub fn auto_stage_and_activate() -> Result<Option<Version>> {
             return Ok(None);
         }
         if let Some(v) = ready()? {
-            let _ = activate(&v);
+            activate(&v)?;
             return Ok(Some(v));
         }
         let Some(a) = latest()? else {

@@ -55,6 +55,66 @@ impl FeedState {
         }
     }
 }
+#[derive(Clone, Debug)]
+struct ProductFeed {
+    seq: u64,
+    state: FeedState,
+    offers: Vec<Offer>,
+    error: Option<String>,
+}
+impl Default for ProductFeed {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            state: FeedState::Unverified,
+            offers: vec![],
+            error: None,
+        }
+    }
+}
+fn apply_product_feed(
+    feeds: &mut std::collections::HashMap<String, ProductFeed>,
+    product_id: &str,
+    seq: u64,
+    result: Result<Vec<Offer>, String>,
+) -> bool {
+    let entry = feeds.entry(product_id.to_owned()).or_default();
+    if entry.seq != seq {
+        return false;
+    }
+    match result {
+        Ok(offers) => {
+            entry.state = FeedState::Ready;
+            entry.offers = offers;
+            entry.error = None;
+        }
+        Err(err) => {
+            entry.state = FeedState::Failed;
+            entry.offers.clear();
+            entry.error = Some(err);
+        }
+    }
+    true
+}
+fn https_url_ok(url: &str) -> bool {
+    if url.trim() != url || url.chars().any(char::is_control) || url.contains('@') {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("https") && uri.host().is_some()
+}
+fn open_https_url(url: &str) -> Result<()> {
+    ensure!(https_url_ok(url), "invalid HTTPS URL");
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SHOW_WINDOW_CMD};
+    use windows::core::HSTRING;
+    let op = HSTRING::from("open");
+    let target = HSTRING::from(url);
+    let ret = unsafe { ShellExecuteW(None, &op, &target, None, None, SHOW_WINDOW_CMD(1)) };
+    ensure!((ret.0 as isize) > 32, "failed to open browser");
+    Ok(())
+}
 const HISTORY_CAP: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -83,7 +143,6 @@ enum Act {
     Back,
     Reload,
     SetChannel(Channel),
-    PickVersion(bool),
     Recommended,
     Details,
     Copy,
@@ -97,6 +156,14 @@ enum Act {
     PathInfo(u32),
     CopyPath(u32),
     OpenFolder(u32),
+    OpenReleaseNotes,
+    CloseReleaseNotes,
+    OpenVersionPicker,
+    CloseVersionPicker,
+    SelectVersion(usize),
+    OpenUrlReleases,
+    OpenUrlHomepage,
+    CancelTransfer,
     Install,
     Photo,
     ManagerUpdate,
@@ -109,7 +176,8 @@ enum Completion {
     Catalog(Result<Vec<un_packagemanager::catalog::Entry>, String>, bool),
     Images(u64, String, media::Art, Option<String>),
     Action(std::result::Result<(String, Option<u32>), String>),
-    Feed(u64, std::result::Result<Vec<Offer>, String>),
+    Progress(portable::TransferProgress),
+    ProductFeed(String, u64, std::result::Result<Vec<Offer>, String>),
 }
 fn verify_offer(src: &Source, expected: &Offer) -> Result<()> {
     ensure!(
@@ -146,19 +214,19 @@ struct App {
     page: Page,
     base: PathBuf,
     pending: Option<Pending>,
-    fetching: bool,
-    feed_error: Option<String>,
     install_channel: Channel,
     manual: Option<usize>,
     source: Source,
     rows: Vec<Install>,
-    offers: Vec<Offer>,
     selected: Option<u32>,
+    feeds: std::collections::HashMap<String, ProductFeed>,
     shelf: media::Shelf,
     feed_id: String,
     runtime: Option<manager::Asset>,
     cached_runtime: Option<semver::Version>,
-    feed_seq: u64,
+    manager_seq: u64,
+    manager_fetching: bool,
+    manager_error: Option<String>,
     art_seq: u64,
     product: usize,
     query: Field,
@@ -170,6 +238,12 @@ struct App {
     origin: Option<Arc<origin::Origin>>,
     bundled: Option<PathBuf>,
     details: bool,
+    release_notes: bool,
+    notes_scroll: usize,
+    version_picker: bool,
+    picker_scroll: usize,
+    progress: Option<portable::TransferProgress>,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     photo: bool,
     show_full_path: bool,
     win_w: f32,
@@ -307,20 +381,20 @@ impl App {
             },
             base,
             pending: None,
-            fetching: false,
-            feed_error: None,
             install_channel: Channel::Stable,
             manual: None,
             source,
             rows: vec![],
-            offers: vec![],
             selected: id,
+            feeds: std::collections::HashMap::new(),
             product: 0,
             shelf: Default::default(),
             feed_id: String::new(),
             runtime: None,
             cached_runtime: manager::ready().unwrap_or_default(),
-            feed_seq: 0,
+            manager_seq: 0,
+            manager_fetching: false,
+            manager_error: None,
             art_seq: 0,
             query: Field::default(),
             ack: false,
@@ -335,6 +409,12 @@ impl App {
             },
             bundled: bundled.then(|| dir.canonicalize()).transpose()?,
             details: false,
+            release_notes: false,
+            notes_scroll: 0,
+            version_picker: false,
+            picker_scroll: 0,
+            progress: None,
+            cancel_flag: None,
             photo: false,
             show_full_path: false,
             win_w: W,
@@ -368,16 +448,21 @@ impl App {
         }
         h.sync_catalog(false)?;
         if let Some((pid, offers)) = prefetched {
-            h.feed_id = pid;
-            h.offers = offers;
-            h.fetching = false;
-            for row in &mut h.rows {
-                row.update = row.product == h.feed_id
-                    && row.problem.is_none()
-                    && channels::candidate(&h.offers, Some(&row.version), row.channel).is_some();
-            }
-        } else if bundled || h.page == Page::Library {
+            h.feed_id = pid.clone();
+            h.feeds.insert(
+                pid.clone(),
+                ProductFeed {
+                    seq: 1,
+                    state: FeedState::Ready,
+                    offers,
+                    error: None,
+                },
+            );
+            h.recompute_row_updates(&pid);
+        } else if bundled {
             h.refresh()?;
+        } else if h.page == Page::Library {
+            h.refresh_all_library_feeds(false)?;
         }
         if !cfg!(feature = "rehearsal") && std::env::var_os("UNPM_NO_AUTO_SELF_UPDATE").is_none() {
             let proxy = h.proxy.clone();
@@ -389,6 +474,22 @@ impl App {
         }
         Ok(h)
     }
+    fn offers_for_product(&self, id: &str) -> &[Offer] {
+        self.feeds.get(id).map_or(&[], |f| f.offers.as_slice())
+    }
+    fn recompute_row_updates(&mut self, pid: &str) {
+        let (state, offers) = match self.feeds.get(pid) {
+            Some(f) => (f.state, f.offers.as_slice()),
+            None => (FeedState::Unverified, &[][..]),
+        };
+        for r in &mut self.rows {
+            if r.product == pid {
+                r.update = state == FeedState::Ready
+                    && r.problem.is_none()
+                    && channels::candidate(offers, Some(&r.version), r.channel).is_some();
+            }
+        }
+    }
     fn refresh(&mut self) -> Result<()> {
         let id = if self.page == Page::Catalog {
             self.catalog_id().to_owned()
@@ -399,44 +500,95 @@ impl App {
         };
         self.feed_for(id)
     }
+    fn refresh_all_library_feeds(&mut self, force: bool) -> Result<()> {
+        let mut queue = Vec::new();
+        let mut queued_ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for r in &self.rows {
+            if r.problem.is_some() || !seen.insert(r.product.clone()) {
+                continue;
+            }
+            if !force
+                && matches!(
+                    self.feed_state_for(&r.product),
+                    FeedState::Ready | FeedState::Checking
+                )
+            {
+                continue;
+            }
+            if self.feed_state_for(&r.product) == FeedState::Checking {
+                continue;
+            }
+            let entry = self.feeds.entry(r.product.clone()).or_default();
+            entry.seq += 1;
+            entry.state = FeedState::Checking;
+            entry.error = None;
+            queue.push((r.product.clone(), entry.seq));
+            queued_ids.push(r.product.clone());
+            if self.row().is_some_and(|sel| sel.product == r.product) {
+                self.manual = None;
+                self.ack = false;
+            }
+        }
+        for pid in queued_ids {
+            self.recompute_row_updates(&pid);
+        }
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let workers = queue.len().min(4);
+        let shared = Arc::new(std::sync::Mutex::new(queue));
+        for _ in 0..workers {
+            let shared = shared.clone();
+            let src = self.source.clone();
+            let proxy = self.proxy.clone();
+            std::thread::Builder::new().spawn(move || {
+                loop {
+                    let next = shared.lock().ok().and_then(|mut q| q.pop());
+                    let Some((pid, seq)) = next else { break };
+                    let res = src.offers_for(&pid).map_err(|e| format!("{e:#}"));
+                    let _ = proxy.send_event(Completion::ProductFeed(pid, seq, res));
+                }
+            })?;
+        }
+        Ok(())
+    }
     fn feed_for(&mut self, id: String) -> Result<()> {
         if id.is_empty() {
             return Ok(());
         }
         self.feed_id = id.clone();
-        self.feed_seq += 1;
-        let seq = self.feed_seq;
         let src = self.source.clone();
         let proxy = self.proxy.clone();
-        self.runtime = None;
         if id == manager::ID {
+            self.runtime = None;
             self.cached_runtime = manager::ready()?;
-        } else {
-            self.cached_runtime = None;
-        }
-        let offline = self.cached_runtime.is_some();
-        std::thread::Builder::new().spawn(move || {
-            if id == manager::ID {
+            self.manager_seq += 1;
+            let seq = self.manager_seq;
+            self.manager_fetching = true;
+            self.manager_error = None;
+            let offline = self.cached_runtime.is_some();
+            std::thread::Builder::new().spawn(move || {
                 let result = if offline { Ok(None) } else { manager::latest() };
                 let _ = proxy.send_event(Completion::Manager(
                     seq,
                     result.map_err(|e| format!("{e:#}")),
                 ));
-                return;
-            }
-            let _ = proxy.send_event(Completion::Feed(
-                seq,
-                src.offers_for(&id).map_err(|e| format!("{e:#}")),
-            ));
-        })?;
-        self.fetching = true;
-        self.offers.clear();
+            })?;
+            return Ok(());
+        }
+        let entry = self.feeds.entry(id.clone()).or_default();
+        entry.seq += 1;
+        entry.state = FeedState::Checking;
+        entry.error = None;
+        let seq = entry.seq;
         self.manual = None;
         self.ack = false;
-        self.feed_error = None;
-        for r in &mut self.rows {
-            r.update = false
-        }
+        self.recompute_row_updates(&id);
+        std::thread::Builder::new().spawn(move || {
+            let res = src.offers_for(&id).map_err(|e| format!("{e:#}"));
+            let _ = proxy.send_event(Completion::ProductFeed(id, seq, res));
+        })?;
         Ok(())
     }
     fn reload(&mut self) -> Result<()> {
@@ -463,9 +615,14 @@ impl App {
                 Ok((m, c)) => (Some(m), c, None),
                 Err(e) => (None, Channel::Stable, Some(format!("{e:#}"))),
             };
-            let update = entry.product == self.feed_id
-                && problem.is_none()
-                && channels::candidate(&self.offers, Some(&entry.version), channel).is_some();
+            let update = self
+                .feeds
+                .get(&entry.product)
+                .is_some_and(|f| {
+                    f.state == FeedState::Ready
+                        && problem.is_none()
+                        && channels::candidate(&f.offers, Some(&entry.version), channel).is_some()
+                });
             rows.push(Install {
                 name: label(&entry.path),
                 entry,
@@ -508,14 +665,9 @@ impl App {
         Ok(())
     }
     fn install_offer(&self) -> Option<&Offer> {
-        if self.page == Page::Catalog && self.catalog_id() != self.feed_id {
-            return None;
-        }
-        self.offers.get(channels::candidate(
-            &self.offers,
-            None,
-            self.install_channel,
-        )?)
+        let id = self.catalog_id();
+        let offers = self.offers_for_product(id);
+        offers.get(channels::candidate(offers, None, self.install_channel)?)
     }
     fn push_history(&mut self, msg: &str) {
         let trimmed = msg.trim();
@@ -556,14 +708,32 @@ impl App {
         }
     }
     fn feed_state_for(&self, product_id: &str) -> FeedState {
-        if self.fetching && self.feed_id == product_id {
-            FeedState::Checking
-        } else if self.feed_id != product_id {
-            FeedState::Unverified
-        } else if self.feed_error.is_some() {
-            FeedState::Failed
+        if product_id == manager::ID {
+            if self.manager_fetching {
+                FeedState::Checking
+            } else if self.manager_error.is_some() {
+                FeedState::Failed
+            } else if self.manager_seq > 0 || self.cached_runtime.is_some() {
+                FeedState::Ready
+            } else {
+                FeedState::Unverified
+            }
         } else {
-            FeedState::Ready
+            self.feeds
+                .get(product_id)
+                .map_or(FeedState::Unverified, |f| f.state)
+        }
+    }
+    fn active_feed_error(&self) -> Option<&str> {
+        let id = if self.page == Page::Catalog {
+            self.catalog_id()
+        } else {
+            self.row().map_or(self.feed_id.as_str(), |r| r.product.as_str())
+        };
+        if id == manager::ID {
+            self.manager_error.as_deref()
+        } else {
+            self.feeds.get(id).and_then(|f| f.error.as_deref())
         }
     }
     fn status_for(&self, product_id: &str) -> &'static str {
@@ -571,7 +741,7 @@ impl App {
             FeedState::Unverified => crate::language::msg(crate::language::Msg::ManagerUnverified),
             FeedState::Checking => crate::language::msg(crate::language::Msg::ManagerChecking),
             FeedState::Failed => crate::language::msg(crate::language::Msg::ManagerFetchFailed),
-            FeedState::Ready if self.offers.is_empty() => {
+            FeedState::Ready if self.offers_for_product(product_id).is_empty() => {
                 crate::language::msg(crate::language::Msg::ManagerNoRelease)
             }
             FeedState::Ready => crate::language::msg(crate::language::Msg::ManagerNone),
@@ -588,6 +758,18 @@ impl App {
     }
     fn gate_state(&self, act: Act) -> GateState {
         use Act::*;
+        if act == CancelTransfer {
+            return if matches!(
+                self.progress,
+                Some(portable::TransferProgress::Downloading { .. })
+            ) {
+                GateState::Ready
+            } else {
+                GateState::Disabled(
+                    crate::language::msg(crate::language::Msg::ViewApplyingProgress).into(),
+                )
+            };
+        }
         if self.busy {
             return GateState::Running(
                 crate::language::msg(crate::language::Msg::ViewWorkingWait).into(),
@@ -595,7 +777,13 @@ impl App {
         }
         match act {
             Reload => {
-                if self.fetching || (self.page == Page::Catalog && self.shelf.loading) {
+                let any_checking = if self.page == Page::Catalog {
+                    self.feed_state_for(self.catalog_id()) == FeedState::Checking
+                        || self.shelf.loading
+                } else {
+                    self.feeds.values().any(|f| f.state == FeedState::Checking)
+                };
+                if any_checking {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
                     )
@@ -605,13 +793,13 @@ impl App {
             }
             ManagerUpdate => {
                 let has_offer = self.cached_runtime.is_some() || self.runtime.is_some();
-                if self.fetching {
+                if self.manager_fetching {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
                     )
                 } else if self.page == Page::Catalog
                     && has_offer
-                    && (self.feed_id == manager::ID || self.current().is_none())
+                    && (self.catalog_id() == manager::ID || self.current().is_none())
                 {
                     GateState::Ready
                 } else {
@@ -621,7 +809,7 @@ impl App {
                 }
             }
             Install => {
-                if self.fetching {
+                if self.feed_state_for(self.catalog_id()) == FeedState::Checking {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
                     )
@@ -676,11 +864,23 @@ impl App {
                     crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
                 ),
             },
-            PickVersion(_) | Recommended => {
+            OpenReleaseNotes => {
+                if self.candidate().is_some() {
+                    GateState::Ready
+                } else {
+                    GateState::Disabled(
+                        crate::language::msg(crate::language::Msg::ManagerNoOtherVersionAvailable)
+                            .into(),
+                    )
+                }
+            }
+            OpenVersionPicker | Recommended => {
+                let prod = self.row().map_or("", |r| r.product.as_str());
+                let offers = self.offers_for_product(prod);
                 let has_other = self
                     .row()
-                    .is_some_and(|r| self.offers.iter().any(|o| o.version != r.version));
-                if self.fetching {
+                    .is_some_and(|r| offers.iter().any(|o| o.version != r.version));
+                if self.feed_state_for(prod) == FeedState::Checking {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
                     )
@@ -691,6 +891,17 @@ impl App {
                         crate::language::msg(crate::language::Msg::ManagerNoOtherVersionAvailable)
                             .into(),
                     )
+                }
+            }
+            OpenUrlHomepage => {
+                if self
+                    .current()
+                    .and_then(|e| e.product.homepage.as_deref())
+                    .is_some_and(https_url_ok)
+                {
+                    GateState::Ready
+                } else {
+                    GateState::Disabled("".into())
                 }
             }
             _ => GateState::Ready,
@@ -749,13 +960,17 @@ impl App {
     }
     fn candidate(&self) -> Option<&Offer> {
         let r = self.row()?;
-        if r.product != self.feed_id || r.problem.is_some() {
+        if r.problem.is_some() {
+            return None;
+        }
+        let feed = self.feeds.get(&r.product)?;
+        if feed.state != FeedState::Ready {
             return None;
         }
         let index = self
             .manual
-            .or_else(|| channels::candidate(&self.offers, Some(&r.version), r.channel))?;
-        self.offers.get(index).filter(|o| o.version != r.version)
+            .or_else(|| channels::candidate(&feed.offers, Some(&r.version), r.channel))?;
+        feed.offers.get(index).filter(|o| o.version != r.version)
     }
     fn target(&self) -> Option<Act> {
         self.regions.iter().rev().find_map(|(a, b)| {
@@ -780,12 +995,22 @@ impl App {
             self.show_full_path = false;
         }
         self.selected = Some(id);
-        if self.page == Page::Library && !self.busy && self.feed_id != product {
+        self.feed_id = product.clone();
+        if self.page == Page::Library
+            && !self.busy
+            && self.feed_state_for(&product) == FeedState::Unverified
+        {
             let _ = self.feed_for(product);
         }
     }
     fn activate(&mut self, el: &ActiveEventLoop, a: Act) -> Result<()> {
         use Act::*;
+        if a == CancelTransfer {
+            if let Some(flag) = &self.cancel_flag {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         if self.busy || self.query.composing() {
             return Ok(());
         }
@@ -843,12 +1068,7 @@ impl App {
                     }
                 }
                 self.page = Page::Library;
-                let want = self
-                    .row()
-                    .map_or(portable::PRODUCT, |r| r.product.as_str());
-                if self.feed_id != want {
-                    self.refresh()?;
-                }
+                self.refresh_all_library_feeds(false)?;
             }
             Row(id) | Star(id) => self.select(id),
             Clear => {
@@ -860,8 +1080,12 @@ impl App {
             Reload => {
                 if self.page == Page::Catalog {
                     self.sync_catalog(true)?;
+                    self.refresh()?;
+                } else if self.page == Page::Library {
+                    self.refresh_all_library_feeds(true)?;
+                } else {
+                    self.refresh()?;
                 }
-                self.refresh()?;
                 self.reload()?;
                 self.done = false;
             }
@@ -885,32 +1109,65 @@ impl App {
                 self.ack = false;
                 self.done = false;
             }
-            PickVersion(forward) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                let ids: Vec<_> = self
-                    .offers
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, o)| (o.version != r.version).then_some(i))
-                    .collect();
-                ensure!(
-                    !ids.is_empty(),
-                    crate::language::msg(crate::language::Msg::ManagerNoOtherVersionAvailable)
-                );
-                let pos = self.candidate().and_then(|current| {
-                    ids.iter()
-                        .position(|&i| self.offers[i].version == current.version)
-                });
-                let i = match pos {
-                    Some(k) if forward => (k + 1) % ids.len(),
-                    Some(k) => (k + ids.len() - 1) % ids.len(),
-                    None => 0,
+            OpenReleaseNotes => {
+                self.notes_scroll = 0;
+                self.release_notes = true;
+            }
+            CloseReleaseNotes => self.release_notes = false,
+            OpenVersionPicker => {
+                self.picker_scroll = 0;
+                self.version_picker = true;
+            }
+            CloseVersionPicker => self.version_picker = false,
+            SelectVersion(idx) => {
+                let prod = self
+                    .row()
+                    .map(|r| (r.product.clone(), r.version.clone()));
+                if let Some((pid, cur_ver)) = prod
+                    && let Some(o) = self.offers_for_product(&pid).get(idx)
+                    && o.version != cur_ver
+                {
+                    self.manual = Some(idx);
+                    self.ack = false;
+                    self.done = false;
+                    self.version_picker = false;
+                }
+            }
+            OpenUrlReleases => {
+                let url = if self.page == Page::Catalog {
+                    self.current().map(|e| format!("https://github.com/{}/releases", e.repo))
+                } else if let Some(r) = self.row() {
+                    let repo = self
+                        .candidate()
+                        .map(|o| o.policy.repo.clone())
+                        .or_else(|| {
+                            self.shelf
+                                .entries
+                                .iter()
+                                .find(|e| e.product.id == r.product)
+                                .map(|e| e.repo.clone())
+                        });
+                    repo.map(|repo| {
+                        if let Some(o) = self.candidate() {
+                            format!("https://github.com/{repo}/releases/tag/{}", o.tag)
+                        } else {
+                            format!("https://github.com/{repo}/releases")
+                        }
+                    })
+                } else {
+                    None
                 };
-                self.manual = Some(ids[i]);
-                self.ack = false;
-                self.done = false
+                if let Some(url) = url {
+                    open_https_url(&url)?;
+                }
+            }
+            OpenUrlHomepage => {
+                if let Some(url) = self
+                    .current()
+                    .and_then(|e| e.product.homepage.as_deref())
+                {
+                    open_https_url(url)?;
+                }
             }
             Pin(id) if self.selected == Some(id) => {
                 let r = self.row().context(crate::language::msg(
@@ -936,10 +1193,13 @@ impl App {
                     crate::language::Msg::ManagerNoInstallation,
                 ))?;
                 validate(r)?;
+                let pid = r.product.clone();
                 self.manual = None;
                 self.page = Page::Update;
-                if self.row().is_some_and(|r| r.product != self.feed_id) {
-                    self.refresh()?;
+                self.release_notes = false;
+                self.version_picker = false;
+                if self.feed_state_for(&pid) == FeedState::Unverified {
+                    self.feed_for(pid)?;
                 }
                 self.ack = false;
                 self.done = false;
@@ -976,9 +1236,7 @@ impl App {
             ManagerUpdate => {
                 ensure!(
                     self.page == Page::Catalog
-                        && ((self.catalog_id() == manager::ID
-                            && self.feed_id == manager::ID
-                            && !self.fetching)
+                        && ((self.catalog_id() == manager::ID && !self.manager_fetching)
                             || (self.current().is_none() && self.cached_runtime.is_some())),
                     crate::language::msg(crate::language::Msg::ManagerRefreshAndTryAgain)
                 );
@@ -1132,7 +1390,7 @@ impl App {
                 let base = self.base.clone();
 
                 self.ack = false;
-                self.spawn(move || {
+                self.spawn_with_progress(move |cancel, on_progress| {
                     let expected = validate(&r)?;
                     verify_offer(&src, &offer)?;
                     ensure!(
@@ -1140,8 +1398,14 @@ impl App {
                         crate::language::msg(crate::language::Msg::ManagerChannelChangedRefreshAndTryAgain)
                     );
                     let mut closed = false;
-                    let result =
-                        portable::apply_with_shutdown(&r.path, &expected, &src, &offer, || {
+                    let result = portable::apply_with_shutdown_progress(
+                        &r.path,
+                        &expected,
+                        &src,
+                        &offer,
+                        Some(cancel),
+                        on_progress,
+                        || {
                             ensure!(
                                 channels::load(&r.path)? == r.channel
                                     && Index::load(&base)?.entries.iter().any(|e| e.id == r.id
@@ -1155,7 +1419,8 @@ impl App {
                                 closed = p.close()?
                             }
                             Ok(())
-                        });
+                        },
+                    );
                     if let Err(e) = result {
                         if closed {
                             return match portable::resume_previous(&r.path, &expected, || {
@@ -1213,6 +1478,37 @@ impl App {
             let _ = proxy.send_event(Completion::Action(op().map_err(|e| format!("{e:#}"))));
         })?;
         self.busy = true;
+        self.progress = None;
+        self.cancel_flag = None;
+        self.record_notice(crate::language::msg(
+            crate::language::Msg::ManagerVerifyingAndApplyingThePackageKeep,
+        ));
+        Ok(())
+    }
+    fn spawn_with_progress(
+        &mut self,
+        op: impl FnOnce(
+                &std::sync::atomic::AtomicBool,
+                &mut dyn FnMut(portable::TransferProgress),
+            ) -> Result<(String, Option<u32>)>
+            + Send
+            + 'static,
+    ) -> Result<()> {
+        let proxy = self.proxy.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let progress_proxy = proxy.clone();
+        std::thread::Builder::new().spawn(move || {
+            let mut emit = |p: portable::TransferProgress| {
+                let _ = progress_proxy.send_event(Completion::Progress(p));
+            };
+            let _ = proxy.send_event(Completion::Action(
+                op(&cancel_worker, &mut emit).map_err(|e| format!("{e:#}")),
+            ));
+        })?;
+        self.busy = true;
+        self.progress = Some(portable::TransferProgress::Downloading { done: 0, total: 0 });
+        self.cancel_flag = Some(cancel);
         self.record_notice(crate::language::msg(
             crate::language::Msg::ManagerVerifyingAndApplyingThePackageKeep,
         ));
@@ -1337,6 +1633,46 @@ mod ui_gate_tests {
         ));
         assert!(notify_due_at(&recs, "un-agent-link", "1.0.2", 10_001));
         assert!(notify_due_at(&recs, "unvet", "1.0.1", 10_001));
+    }
+
+    #[test]
+    fn per_product_feed_ignores_stale_generations() {
+        let mut feeds = std::collections::HashMap::new();
+        feeds.insert(
+            "un-agent-link".into(),
+            ProductFeed {
+                seq: 2,
+                state: FeedState::Checking,
+                offers: vec![],
+                error: None,
+            },
+        );
+        feeds.insert(
+            "unvet".into(),
+            ProductFeed {
+                seq: 1,
+                state: FeedState::Checking,
+                offers: vec![],
+                error: None,
+            },
+        );
+        assert!(!apply_product_feed(&mut feeds, "un-agent-link", 1, Ok(vec![])));
+        assert_eq!(feeds["un-agent-link"].state, FeedState::Checking);
+        assert!(apply_product_feed(&mut feeds, "un-agent-link", 2, Ok(vec![])));
+        assert_eq!(feeds["un-agent-link"].state, FeedState::Ready);
+        assert_eq!(feeds["unvet"].state, FeedState::Checking);
+    }
+
+    #[test]
+    fn https_url_validation_strict() {
+        assert!(https_url_ok("https://github.com/usagi/un-packagemanager/releases"));
+        assert!(!https_url_ok("http://github.com/usagi/un-packagemanager"));
+        assert!(!https_url_ok("file:///C:/Windows/System32/calc.exe"));
+        assert!(!https_url_ok("javascript:alert(1)"));
+        assert!(!https_url_ok("https://userinfo@github.com/"));
+        let with_creds = ["https://", "u", ":", "p", "@github.com/"].concat();
+        assert!(!https_url_ok(&with_creds));
+        assert!(!https_url_ok("https://github.com/\nfoo"));
     }
 }
 include!("events.rs");

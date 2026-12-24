@@ -132,24 +132,37 @@ impl Sheet<'_> {
                 &app.gate_state(Reload),
             );
         } else {
+            let unverified = app
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.problem.is_none()
+                        && app.feed_state_for(&r.product) != FeedState::Ready
+                })
+                .count();
+            let updates_label = if unverified > 0 {
+                crate::language::format(
+                    crate::language::Msg::ViewUpdatesSummaryUnverified,
+                    &[("unverified", &unverified.to_string())],
+                )
+            } else {
+                crate::language::msg(crate::language::Msg::ViewUpdates).into()
+            };
             for (i, (s, n)) in [
                 (
-                    crate::language::msg(crate::language::Msg::ViewInstalled),
+                    crate::language::msg(crate::language::Msg::ViewInstalled).to_owned(),
                     app.rows.len(),
                 ),
+                (updates_label, app.rows.iter().filter(|r| r.update).count()),
                 (
-                    crate::language::msg(crate::language::Msg::ViewUpdates),
-                    app.rows.iter().filter(|r| r.update).count(),
-                ),
-                (
-                    crate::language::msg(crate::language::Msg::ViewFavorites),
+                    crate::language::msg(crate::language::Msg::ViewFavorites).to_owned(),
                     app.rows.iter().filter(|r| r.pinned).count(),
                 ),
             ]
             .into_iter()
             .enumerate()
             {
-                self.txt(26., 242. + i as f32 * 38., 124., 14., 0, SOFT, s);
+                self.txt(26., 242. + i as f32 * 38., 140., 14., 0, SOFT, &s);
                 self.txt(
                     168.,
                     238. + i as f32 * 38.,
@@ -488,7 +501,7 @@ impl Sheet<'_> {
                     GOLD,
                     &app.gate_state(Open),
                 );
-                if ioff.is_some() || app.fetching {
+                if ioff.is_some() || fs_state == FeedState::Checking {
                     self.button_gated(
                         Install,
                         area(bx, by1 + 42., btn_w, 34.),
@@ -506,7 +519,7 @@ impl Sheet<'_> {
                     );
                 }
             } else {
-                if ioff.is_some() || app.fetching {
+                if ioff.is_some() || fs_state == FeedState::Checking {
                     self.button_gated(
                         Install,
                         area(bx, by1, btn_w, 34.),
@@ -578,6 +591,32 @@ impl Sheet<'_> {
                 tone_color(fs_state.tone(ioff.is_some())),
                 &ioff.map_or_else(|| app.status_for(&item.id).into(), |o| o.version.to_string()),
             );
+            ry += 28.;
+            if item.homepage.as_deref().is_some_and(https_url_ok) {
+                let hw = (rw - 6.) * 0.5;
+                self.button_gated(
+                    OpenUrlHomepage,
+                    area(rx, ry, hw, 28.),
+                    crate::language::msg(crate::language::Msg::ViewOpenHomepage),
+                    0,
+                    &app.gate_state(OpenUrlHomepage),
+                );
+                self.button_gated(
+                    OpenUrlReleases,
+                    area(rx + hw + 6., ry, hw, 28.),
+                    "GitHub",
+                    0,
+                    &app.gate_state(OpenUrlReleases),
+                );
+            } else {
+                self.button_gated(
+                    OpenUrlReleases,
+                    area(rx, ry, rw, 28.),
+                    crate::language::msg(crate::language::Msg::ViewOpenGitHub),
+                    0,
+                    &app.gate_state(OpenUrlReleases),
+                );
+            }
             let btn2_y = right_b.bottom() - 50.;
             let btn1_y = btn2_y - 46.;
             if n > 0 {
@@ -591,7 +630,7 @@ impl Sheet<'_> {
                     GOLD,
                     &app.gate_state(Open),
                 );
-                if ioff.is_some() || app.fetching {
+                if ioff.is_some() || fs_state == FeedState::Checking {
                     self.button_gated(
                         Install,
                         area(rx, btn2_y, rw, 38.),
@@ -609,7 +648,7 @@ impl Sheet<'_> {
                     );
                 }
             } else {
-                if ioff.is_some() || app.fetching {
+                if ioff.is_some() || fs_state == FeedState::Checking {
                     self.button_gated(
                         Install,
                         area(rx, btn1_y, rw, 38.),
@@ -646,7 +685,7 @@ impl Sheet<'_> {
                 &format!("{:02} / {:02}", app.product + 1, app.shelf.entries.len()),
             );
             self.button_gated(Next, area(main_x + 128., pager_y, 44., 28.), "→", 0, &app.gate_state(Next));
-        } else if image.is_some() && app.feed_error.is_none() {
+        } else if image.is_some() && app.active_feed_error().is_none() {
             self.txt(
                 main_x,
                 pager_y + 4.,
@@ -887,7 +926,24 @@ impl Sheet<'_> {
             } else if r.update {
                 (crate::language::msg(crate::language::Msg::ViewStatusUpdate), MINT)
             } else {
-                (crate::language::msg(crate::language::Msg::ViewStatusOk), DIM)
+                match app.feed_state_for(&r.product) {
+                    FeedState::Checking => (
+                        crate::language::msg(crate::language::Msg::ViewStatusChecking),
+                        LILAC,
+                    ),
+                    FeedState::Failed => (
+                        crate::language::msg(crate::language::Msg::ViewStatusFailed),
+                        GOLD,
+                    ),
+                    FeedState::Unverified => (
+                        crate::language::msg(crate::language::Msg::ViewStatusUnverified),
+                        DIM,
+                    ),
+                    FeedState::Ready => (
+                        crate::language::msg(crate::language::Msg::ViewStatusOk),
+                        DIM,
+                    ),
+                }
             };
             self.txt(col_stat_x, ty, col_stat_w, 12., 1, st_col, st_label);
             self.hit(Row(id), b);
@@ -1058,51 +1114,93 @@ impl Sheet<'_> {
                 &cand.map_or_else(|| app.status_for(&r.product).into(), |o| o.version.to_string()),
             );
 
+            let is_app = LaunchMode::for_product(&r.product) == LaunchMode::Application;
             let gap = 6.;
-            let w_launch = (dw * 0.21).floor();
-            let w_check = (dw * 0.23).floor();
-            let w_pin = (dw * 0.33).floor();
-            let w_rem = dw - w_launch - w_check - w_pin - gap * 3.;
-            let mut bx = dx;
-            self.button_gated(
-                Launch(r.id),
-                area(bx, btn_y, w_launch, 34.),
-                if LaunchMode::for_product(&r.product) == LaunchMode::Application {
-                    crate::language::msg(crate::language::Msg::ViewLaunch)
+            if is_app {
+                let w_launch = (dw * 0.17).floor();
+                let w_check = (dw * 0.27).floor();
+                let w_pin = (dw * 0.33).floor();
+                let w_rem = dw - w_launch - w_check - w_pin - gap * 3.;
+                let mut bx = dx;
+                self.button_gated(
+                    Launch(r.id),
+                    area(bx, btn_y, w_launch, 34.),
+                    crate::language::msg(crate::language::Msg::ViewLaunch),
+                    if cand.is_some() { 0 } else { GOLD },
+                    &app.gate_state(Launch(r.id)),
+                );
+                bx += w_launch + gap;
+                self.button_gated(
+                    Review(r.id),
+                    area(bx, btn_y, w_check, 34.),
+                    if cand.is_some() {
+                        crate::language::msg(crate::language::Msg::ViewReviewUpdateShort)
+                    } else {
+                        crate::language::msg(crate::language::Msg::ViewVersionsShort)
+                    },
+                    if cand.is_some() { GOLD } else { 0 },
+                    &app.gate_state(Review(r.id)),
+                );
+                bx += w_check + gap;
+                self.button_gated(
+                    Pin(r.id),
+                    area(bx, btn_y, w_pin, 34.),
+                    if r.pinned {
+                        crate::language::msg(crate::language::Msg::ViewUnfavorite)
+                    } else {
+                        crate::language::msg(crate::language::Msg::ViewFavorite)
+                    },
+                    0,
+                    &app.gate_state(Pin(r.id)),
+                );
+                bx += w_pin + gap;
+                self.button_gated(
+                    Forget(r.id),
+                    area(bx, btn_y, w_rem, 34.),
+                    crate::language::msg(crate::language::Msg::ViewRemove),
+                    0,
+                    &app.gate_state(Forget(r.id)),
+                );
+            } else {
+                let w_rev = (dw * 0.44).floor();
+                let w_pin = (dw * 0.30).floor();
+                let w_rem = dw - w_rev - w_pin - gap * 2.;
+                let rev_label = if let Some(o) = cand {
+                    crate::language::format(
+                        crate::language::Msg::ViewReviewUpdateVersion,
+                        &[("version", &o.version.to_string())],
+                    )
+                } else if fs_state == FeedState::Ready {
+                    crate::language::msg(crate::language::Msg::ViewVersionsAndChannel).into()
                 } else {
-                    crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings)
-                },
-                if LaunchMode::for_product(&r.product) == LaunchMode::Application { GOLD } else { 0 },
-                &app.gate_state(Launch(r.id)),
-            );
-            bx += w_launch + gap;
-            self.button_gated(
-                Review(r.id),
-                area(bx, btn_y, w_check, 34.),
-                crate::language::msg(crate::language::Msg::LibraryCheck),
-                0,
-                &app.gate_state(Review(r.id)),
-            );
-            bx += w_check + gap;
-            self.button_gated(
-                Pin(r.id),
-                area(bx, btn_y, w_pin, 34.),
-                if r.pinned {
-                    crate::language::msg(crate::language::Msg::ViewUnfavorite)
-                } else {
-                    crate::language::msg(crate::language::Msg::ViewFavorite)
-                },
-                0,
-                &app.gate_state(Pin(r.id)),
-            );
-            bx += w_pin + gap;
-            self.button_gated(
-                Forget(r.id),
-                area(bx, btn_y, w_rem, 34.),
-                crate::language::msg(crate::language::Msg::ViewRemove),
-                0,
-                &app.gate_state(Forget(r.id)),
-            );
+                    crate::language::msg(crate::language::Msg::LibraryCheck).into()
+                };
+                self.button_gated(
+                    Review(r.id),
+                    area(dx, btn_y, w_rev, 34.),
+                    &rev_label,
+                    if cand.is_some() { GOLD } else { 0 },
+                    &app.gate_state(Review(r.id)),
+                );
+                self.button_gated(
+                    Pin(r.id),
+                    area(dx + w_rev + gap, btn_y, w_pin, 34.),
+                    if r.pinned {
+                        crate::language::msg(crate::language::Msg::ViewUnfavorite)
+                    } else {
+                        crate::language::msg(crate::language::Msg::ViewFavorite)
+                    },
+                    0,
+                    &app.gate_state(Pin(r.id)),
+                );
+                self.button_gated(
+                    Forget(r.id),
+                    area(dx + w_rev + w_pin + gap * 2., btn_y, w_rem, 34.),
+                    crate::language::msg(crate::language::Msg::ViewRemove),
+                    0,
+                    &app.gate_state(Forget(r.id)),
+                );
+            }
             return;
         }
 
@@ -1222,45 +1320,93 @@ impl Sheet<'_> {
             &cand.map_or_else(|| app.status_for(&r.product).into(), |o| o.version.to_string()),
         );
 
+        let is_app = LaunchMode::for_product(&r.product) == LaunchMode::Application;
         let sec_y = footer_y - 46.;
         let pri_y = sec_y - 48.;
-        self.button_gated(
-            Launch(r.id),
-            area(dx, pri_y, dw, 40.),
-            if LaunchMode::for_product(&r.product) == LaunchMode::Application {
-                crate::language::msg(crate::language::Msg::ViewLaunch)
-            } else {
-                crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings)
-            },
-            if LaunchMode::for_product(&r.product) == LaunchMode::Application { GOLD } else { 0 },
-            &app.gate_state(Launch(r.id)),
-        );
         let half = (dw - 8.) * 0.5;
-        self.button_gated(
-            Review(r.id),
-            area(dx, sec_y, half, 38.),
-            crate::language::msg(crate::language::Msg::LibraryCheck),
-            0,
-            &app.gate_state(Review(r.id)),
-        );
-        self.button_gated(
-            Pin(r.id),
-            area(dx + half + 8., sec_y, half, 38.),
-            if r.pinned {
-                crate::language::msg(crate::language::Msg::ViewUnfavorite)
+        if is_app {
+            self.button_gated(
+                Launch(r.id),
+                area(dx, pri_y, dw, 40.),
+                crate::language::msg(crate::language::Msg::ViewLaunch),
+                if cand.is_some() { 0 } else { GOLD },
+                &app.gate_state(Launch(r.id)),
+            );
+            self.button_gated(
+                Review(r.id),
+                area(dx, sec_y, half, 38.),
+                if cand.is_some() {
+                    crate::language::msg(crate::language::Msg::ViewReviewUpdateShort)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewVersionsShort)
+                },
+                if cand.is_some() { GOLD } else { 0 },
+                &app.gate_state(Review(r.id)),
+            );
+            self.button_gated(
+                Pin(r.id),
+                area(dx + half + 8., sec_y, half, 38.),
+                if r.pinned {
+                    crate::language::msg(crate::language::Msg::ViewUnfavorite)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewFavorite)
+                },
+                0,
+                &app.gate_state(Pin(r.id)),
+            );
+            self.button_gated(
+                Forget(r.id),
+                area(dx, footer_y, dw, 28.),
+                crate::language::msg(crate::language::Msg::ViewRemove),
+                0,
+                &app.gate_state(Forget(r.id)),
+            );
+        } else {
+            self.txt(
+                dx,
+                pri_y - 26.,
+                dw,
+                12.,
+                0,
+                DIM,
+                crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings),
+            );
+            let rev_label = if let Some(o) = cand {
+                crate::language::format(
+                    crate::language::Msg::ViewReviewUpdateVersion,
+                    &[("version", &o.version.to_string())],
+                )
+            } else if fs_state == FeedState::Ready {
+                crate::language::msg(crate::language::Msg::ViewVersionsAndChannel).into()
             } else {
-                crate::language::msg(crate::language::Msg::ViewFavorite)
-            },
-            0,
-            &app.gate_state(Pin(r.id)),
-        );
-        self.button_gated(
-            Forget(r.id),
-            area(dx, footer_y, dw, 28.),
-            crate::language::msg(crate::language::Msg::ViewRemove),
-            0,
-            &app.gate_state(Forget(r.id)),
-        );
+                crate::language::msg(crate::language::Msg::LibraryCheck).into()
+            };
+            self.button_gated(
+                Review(r.id),
+                area(dx, pri_y, dw, 40.),
+                &rev_label,
+                if cand.is_some() { GOLD } else { 0 },
+                &app.gate_state(Review(r.id)),
+            );
+            self.button_gated(
+                Pin(r.id),
+                area(dx, sec_y, half, 38.),
+                if r.pinned {
+                    crate::language::msg(crate::language::Msg::ViewUnfavorite)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewFavorite)
+                },
+                0,
+                &app.gate_state(Pin(r.id)),
+            );
+            self.button_gated(
+                Forget(r.id),
+                area(dx + half + 8., sec_y, half, 38.),
+                crate::language::msg(crate::language::Msg::ViewRemove),
+                0,
+                &app.gate_state(Forget(r.id)),
+            );
+        }
     }
 
     fn plan(&mut self, a: &App) {
@@ -1341,7 +1487,7 @@ impl Sheet<'_> {
             let sub_y = if compact { 326. } else { 404. };
             let act_y = (h - 140.).clamp(354., (h - 140.).max(354.));
 
-            self.txt(left, path_y, cw - (left - cx) - 270., 14., 0, LILAC, &display(&r.path));
+            self.txt(left, path_y, (cw - (left - cx) - 310.).max(80.), 14., 0, LILAC, &display(&r.path));
             let ch_x = cx + cw - 456.;
             for (c, off_x, bw, t) in [
                 (Channel::Stable, 0., 88., crate::language::msg(crate::language::Msg::ViewStable)),
@@ -1363,20 +1509,21 @@ impl Sheet<'_> {
                 0,
                 &a.gate_state(Reload),
             );
-            let pv_x = cx + cw - 252.;
-            self.button_gated(PickVersion(false), area(pv_x, pv_y, 44., 34.), "‹", 0, &a.gate_state(PickVersion(false)));
+            let pv_x = cx + cw - 296.;
             self.button_gated(
-                Recommended,
-                area(pv_x + 50., pv_y, 152., 34.),
-                if a.manual.is_some() {
-                    crate::language::msg(crate::language::Msg::ViewUseSuggested)
-                } else {
-                    crate::language::msg(crate::language::Msg::ViewSuggested)
-                },
+                OpenVersionPicker,
+                area(pv_x, pv_y, 144., 34.),
+                crate::language::msg(crate::language::Msg::ViewChooseVersion),
                 0,
-                &a.gate_state(Recommended),
+                &a.gate_state(OpenVersionPicker),
             );
-            self.button_gated(PickVersion(true), area(pv_x + 208., pv_y, 44., 34.), "›", 0, &a.gate_state(PickVersion(true)));
+            self.button_gated(
+                OpenReleaseNotes,
+                area(pv_x + 150., pv_y, 146., 34.),
+                crate::language::msg(crate::language::Msg::ViewReleaseNotes),
+                0,
+                &a.gate_state(OpenReleaseNotes),
+            );
 
             self.block(cx, card_y, cw, card_h, 14., CARD);
             let next = a.candidate();
@@ -1476,7 +1623,63 @@ impl Sheet<'_> {
                 } else {
                     crate::language::msg(crate::language::Msg::ViewUpdateThisCopy)
                 };
-                if !a.busy {
+                if a.busy {
+                    let (label, frac, cancellable) = match &a.progress {
+                        Some(portable::TransferProgress::Downloading { done, total }) => {
+                            let f = if *total > 0 {
+                                (*done as f32 / *total as f32).clamp(0., 1.)
+                            } else {
+                                0.
+                            };
+                            (
+                                crate::language::format(
+                                    crate::language::Msg::ViewDownloadingProgress,
+                                    &[
+                                        ("done", &format!("{:.1}", *done as f64 / 1_048_576.0)),
+                                        ("total", &format!("{:.1}", *total as f64 / 1_048_576.0)),
+                                    ],
+                                ),
+                                f,
+                                true,
+                            )
+                        }
+                        Some(portable::TransferProgress::Verifying) => (
+                            crate::language::msg(crate::language::Msg::ViewVerifyingProgress)
+                                .into(),
+                            1.,
+                            false,
+                        ),
+                        Some(portable::TransferProgress::Extracting) => (
+                            crate::language::msg(crate::language::Msg::ViewExtractingProgress)
+                                .into(),
+                            1.,
+                            false,
+                        ),
+                        Some(portable::TransferProgress::Applying) | None => (
+                            crate::language::msg(crate::language::Msg::ViewApplyingProgress)
+                                .into(),
+                            1.,
+                            false,
+                        ),
+                    };
+                    self.txt(cx, act_y + 2., cw - 290., 14., 1, GOLD, &label);
+                    let bar_w = (cw - 290.).max(160.);
+                    self.block(cx, act_y + 26., bar_w, 12., 6., CARD);
+                    if frac > 0. {
+                        self.block(cx, act_y + 26., (bar_w * frac).max(8.), 12., 6., LILAC);
+                    }
+                    if cancellable {
+                        self.button_gated(
+                            CancelTransfer,
+                            action,
+                            crate::language::msg(crate::language::Msg::ViewCancelDownload),
+                            0,
+                            &a.gate_state(CancelTransfer),
+                        );
+                    } else {
+                        self.button_gated(Accept(r.id), action, text, 0, &accept_gate);
+                    }
+                } else {
                     let b = area(cx, act_y + 6., 385., 36.);
                     self.shape(
                         area(cx + 1., act_y + 13., 21., 21.),
@@ -1503,10 +1706,10 @@ impl Sheet<'_> {
                         },
                     );
                     self.hit(Ack, b);
-                }
-                self.button_gated(Accept(r.id), action, text, GOLD, &accept_gate);
-                if let Some(reason) = accept_gate.reason() {
-                    self.txt(cx, act_y + 52., cw - 290., 13., 0, DIM, reason);
+                    self.button_gated(Accept(r.id), action, text, GOLD, &accept_gate);
+                    if let Some(reason) = accept_gate.reason() {
+                        self.txt(cx, act_y + 52., cw - 290., 13., 0, DIM, reason);
+                    }
                 }
             } else {
                 self.txt(
@@ -1518,13 +1721,13 @@ impl Sheet<'_> {
                     SOFT,
                     if let Some(error) = &r.problem {
                         error.as_str()
-                    } else if a.fetching {
+                    } else if a.feed_state_for(&r.product) == FeedState::Checking {
                         crate::language::msg(crate::language::Msg::ViewCheckingReleases)
-                    } else if a.feed_error.is_some() {
+                    } else if a.feed_state_for(&r.product) == FeedState::Failed {
                         crate::language::msg(crate::language::Msg::ViewCouldNotRetrieveReleases)
-                    } else if a.feed_id != r.product {
+                    } else if a.feed_state_for(&r.product) == FeedState::Unverified {
                         crate::language::msg(crate::language::Msg::ManagerUnverified)
-                    } else if a.offers.is_empty() {
+                    } else if a.offers_for_product(&r.product).is_empty() {
                         crate::language::msg(crate::language::Msg::ViewNoUnpmPackageIsAvailableYet)
                     } else if r.channel == Channel::Manual {
                         crate::language::msg(crate::language::Msg::ViewManualModeUseTheArrowsTo)
@@ -1688,6 +1891,207 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         }
         p.txt(32., h - 60., w - 250., 19., 1, TEXT, app.shelf.title(app.catalog_id()));
         p.button(Photo, area(w - 208., h - 68., 180., 44.), crate::language::msg(crate::language::Msg::ViewCloseEsc), 0);
+    } else if app.release_notes {
+        let cand = app.candidate();
+        let prod = app.row().map_or("", |r| r.product.as_str());
+        let title = if let Some(o) = cand {
+            format!("{}  {}  —  {}", app.shelf.title(prod), o.version, crate::language::msg(crate::language::Msg::ViewReleaseNotes))
+        } else {
+            crate::language::msg(crate::language::Msg::ViewReleaseNotes).to_owned()
+        };
+        p.txt(44., 28., w - 88., 22., 1, TEXT, &title);
+        p.txt(
+            44.,
+            58.,
+            w - 88.,
+            13.,
+            1,
+            GOLD,
+            crate::language::msg(crate::language::Msg::ViewReleaseNotesNotice),
+        );
+        let body = cand
+            .and_then(|o| o.body.as_deref())
+            .unwrap_or_else(|| crate::language::msg(crate::language::Msg::ViewNoReleaseNotes));
+        let wrap_w = (w - 112.).max(320.);
+        let box_b = area(44., 86., w - 88., (h - 170.).max(160.));
+        p.shape(box_b, 12., CARD, 0.);
+        let mut lines_out: Vec<String> = Vec::new();
+        for para in body.split('\n') {
+            if para.is_empty() {
+                lines_out.push(String::new());
+                continue;
+            }
+            let sanitized: String = para
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let mut canvas = p.canvas(0);
+            let ranges = canvas
+                .prepare(&sanitized, 13.5, 22., Mode::Wrap(wrap_w))
+                .map(|prepared| {
+                    prepared
+                        .plan()
+                        .lines()
+                        .map(|l| l.bytes())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            drop(canvas);
+            if ranges.is_empty() {
+                lines_out.push(sanitized);
+            } else {
+                for range in ranges {
+                    lines_out.push(sanitized[range].to_owned());
+                }
+            }
+        }
+        let max_lines = ((box_b.h - 24.) / 21.).floor().max(4.) as usize;
+        let max_scroll = lines_out.len().saturating_sub(max_lines);
+        app.notes_scroll = app.notes_scroll.min(max_scroll);
+        for (i, line) in lines_out
+            .iter()
+            .skip(app.notes_scroll)
+            .take(max_lines)
+            .enumerate()
+        {
+            let col = if line.starts_with('#') { GOLD } else { TEXT };
+            p.txt(
+                box_b.x + 14.,
+                box_b.y + 12. + i as f32 * 21.,
+                wrap_w + 4.,
+                13.5,
+                if line.starts_with('#') { 1 } else { 0 },
+                col,
+                line,
+            );
+        }
+        if max_scroll > 0 {
+            p.txt(
+                box_b.right() - 120.,
+                box_b.bottom() - 22.,
+                110.,
+                12.,
+                0,
+                DIM,
+                &format!(
+                    "{}–{} / {}",
+                    app.notes_scroll + 1,
+                    (app.notes_scroll + max_lines).min(lines_out.len()),
+                    lines_out.len()
+                ),
+            );
+        }
+        p.button(
+            OpenUrlReleases,
+            area(44., h - 68., 210., 44.),
+            crate::language::msg(crate::language::Msg::ViewOpenGitHub),
+            0,
+        );
+        p.button(
+            CloseReleaseNotes,
+            area(w - 228., h - 68., 184., 44.),
+            crate::language::msg(crate::language::Msg::ViewBackEsc),
+            0,
+        );
+    } else if app.version_picker {
+        let row_opt = app.row();
+        let prod = row_opt.map_or("", |r| r.product.as_str());
+        let cur_ver = row_opt.map(|r| &r.version);
+        let offers = app.offers_for_product(prod);
+        let suggested_idx = row_opt.and_then(|r| channels::candidate(offers, Some(&r.version), r.channel));
+        p.txt(
+            44.,
+            32.,
+            w - 88.,
+            24.,
+            1,
+            GOLD,
+            &format!(
+                "{}  —  {}",
+                app.shelf.title(prod),
+                crate::language::msg(crate::language::Msg::ViewVersionListTitle)
+            ),
+        );
+        let box_b = area(44., 74., w - 88., (h - 158.).max(160.));
+        p.shape(box_b, 12., CARD, 0.);
+        let row_h = 40.;
+        let cap = ((box_b.h - 20.) / row_h).floor().max(1.) as usize;
+        let rw = RowWindow::new(offers.len(), cap, app.picker_scroll);
+        let picker_first = rw.first();
+        for (slot, idx) in rw.visible().enumerate() {
+            let o = &offers[idx];
+            let y = box_b.y + 10. + slot as f32 * row_h;
+            let rb = area(box_b.x + 12., y, box_b.w - 24., row_h - 4.);
+            let is_cur = cur_ver == Some(&o.version);
+            let is_sug = suggested_idx == Some(idx);
+            let is_sel = app.manual == Some(idx) || (app.manual.is_none() && is_sug);
+            if is_sel || (!is_cur && p.hot(rb)) {
+                p.shape(rb, 7., if is_sel { SEL } else { 0x242039 }, 0.);
+            }
+            p.txt(
+                rb.x + 12.,
+                rb.y + 8.,
+                160.,
+                15.,
+                1,
+                if is_cur { DIM } else if is_sel { GOLD } else { TEXT },
+                &o.version.to_string(),
+            );
+            let date_txt = o.published_at.as_deref().unwrap_or("—");
+            p.txt(rb.x + 180., rb.y + 9., 120., 13., 0, SOFT, date_txt);
+            let ch_txt = if o.prerelease {
+                crate::language::msg(crate::language::Msg::ViewPreRelease)
+            } else {
+                crate::language::msg(crate::language::Msg::ViewStable)
+            };
+            p.txt(
+                rb.x + 310.,
+                rb.y + 9.,
+                140.,
+                13.,
+                0,
+                if o.prerelease { LILAC } else { MINT },
+                ch_txt,
+            );
+            if is_cur {
+                p.txt(
+                    rb.right() - 108.,
+                    rb.y + 9.,
+                    96.,
+                    12.,
+                    1,
+                    DIM,
+                    crate::language::msg(crate::language::Msg::ViewCurrentBadge),
+                );
+            } else if is_sug {
+                p.txt(
+                    rb.right() - 108.,
+                    rb.y + 9.,
+                    96.,
+                    12.,
+                    1,
+                    GOLD,
+                    crate::language::msg(crate::language::Msg::ViewRecommendedBadge),
+                );
+            }
+            if !is_cur {
+                p.hit(SelectVersion(idx), rb);
+            }
+        }
+        app.picker_scroll = picker_first;
+        p.button_gated(
+            Recommended,
+            area(44., h - 68., 210., 44.),
+            crate::language::msg(crate::language::Msg::ViewUseSuggested),
+            0,
+            &app.gate_state(Recommended),
+        );
+        p.button(
+            CloseVersionPicker,
+            area(w - 228., h - 68., 184., 44.),
+            crate::language::msg(crate::language::Msg::ViewBackEsc),
+            0,
+        );
     } else if app.details {
         p.txt(44., 40., w - 88., 26., 1, GOLD, crate::language::msg(crate::language::Msg::ViewDetails));
         let full = app.details_text();
@@ -1742,7 +2146,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         }
         let (bar_text, bar_is_warn) = if !app.notice.is_empty() {
             (app.notice.clone(), false)
-        } else if let Some(error) = &app.feed_error {
+        } else if let Some(error) = app.active_feed_error() {
             (
                 crate::language::format(
                     crate::language::Msg::ReleaseFetchError,
@@ -1790,7 +2194,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
     }
 
     if app.busy {
-        p.buttons.clear()
+        p.buttons.retain(|(a, _)| *a == CancelTransfer);
     }
     app.regions = p.buttons;
     app.fonts = Some(fonts);

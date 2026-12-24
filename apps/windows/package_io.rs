@@ -8,6 +8,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -37,7 +38,78 @@ pub fn product_files(web: bool) -> &'static [&'static str] {
     }
 }
 const LIMIT: u64 = 128 * 1024 * 1024;
+const MAX_RELEASE_BODY: usize = 64 * 1024;
 const PENDING: &str = ".unpm-transaction";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferProgress {
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Extracting,
+    Applying,
+}
+
+#[derive(Debug)]
+pub struct DownloadCancelled;
+impl std::fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::language::msg(
+            crate::language::Msg::ViewDownloadCancelled,
+        ))
+    }
+}
+impl std::error::Error for DownloadCancelled {}
+
+pub fn sanitize_release_body(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in trimmed.chars() {
+        let rep = if ch == '\n' || ch == '\t' {
+            None
+        } else if ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            Some(format!("⟦U+{:04X}⟧", ch as u32))
+        } else {
+            None
+        };
+        let add_len = rep.as_ref().map_or(ch.len_utf8(), String::len);
+        if out.len() + add_len > MAX_RELEASE_BODY {
+            truncated = true;
+            break;
+        }
+        if let Some(r) = rep {
+            out.push_str(&r);
+        } else {
+            out.push(ch);
+        }
+    }
+    if truncated {
+        out.push_str("\n…");
+    }
+    Some(out)
+}
+
+fn trim_published_at(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let t = s.trim();
+    if t.len() >= 10
+        && t.as_bytes()[4] == b'-'
+        && t.as_bytes()[7] == b'-'
+        && t[..4].bytes().all(|b| b.is_ascii_digit())
+        && t[5..7].bytes().all(|b| b.is_ascii_digit())
+        && t[8..10].bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(t[..10].to_owned())
+    } else {
+        None
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -132,6 +204,8 @@ pub struct Offer {
     pub version: Version,
     pub tag: String,
     pub prerelease: bool,
+    pub body: Option<String>,
+    pub published_at: Option<String>,
     digest: [u8; 32],
     size: u64,
 }
@@ -148,6 +222,10 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
     assets: Vec<Asset>,
 }
 #[derive(Deserialize)]
@@ -185,25 +263,97 @@ impl Release {
             prerelease: self.prerelease || !version.pre.is_empty(),
             version,
             tag: self.tag_name,
+            body: self.body.as_deref().and_then(sanitize_release_body),
+            published_at: trim_published_at(self.published_at),
             digest,
             size: asset.size,
         })
     }
 }
-fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+fn http_agent(body_timeout_secs: u64, global_timeout_secs: Option<u64>) -> ureq::Agent {
+    ureq::Agent::config_builder()
         .https_only(true)
-        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_body(Some(Duration::from_secs(body_timeout_secs)))
+        .timeout_global(global_timeout_secs.map(Duration::from_secs))
         .build()
-        .into();
-    Ok(agent
+        .into()
+}
+fn check_status(status: u16, retry_after: Option<&str>) -> Result<()> {
+    if status == 200 {
+        return Ok(());
+    }
+    if matches!(status, 403 | 429) {
+        if let Some(ra) = retry_after.filter(|s| !s.trim().is_empty()) {
+            bail!("HTTP {status} (rate limited; retry after {ra})");
+        }
+        bail!("HTTP {status} (rate limited)");
+    }
+    bail!("HTTP {status}");
+}
+fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
+    let agent = http_agent(30, Some(60));
+    let mut resp = agent
         .get(url)
         .header("User-Agent", "UNPackageManager")
-        .call()?
+        .call()?;
+    let ra = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    check_status(resp.status().as_u16(), ra.as_deref())?;
+    Ok(resp
         .body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()?)
+}
+fn fetch_with_progress(
+    url: &str,
+    limit: u64,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DownloadCancelled.into());
+    }
+    let agent = http_agent(30, None);
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", "UNPackageManager")
+        .call()?;
+    let ra = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    check_status(resp.status().as_u16(), ra.as_deref())?;
+    let mut reader = resp.body_mut().as_reader().take(limit + 1);
+    let mut out = Vec::with_capacity(limit.min(8 << 20) as usize);
+    let mut buf = [0u8; 65536];
+    let mut last_reported = 0u64;
+    on_progress(0, limit);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(n as u64) > limit {
+            bail!("download exceeded expected size");
+        }
+        out.extend_from_slice(&buf[..n]);
+        let done = out.len() as u64;
+        if done.saturating_sub(last_reported) >= 65536 || done == limit {
+            last_reported = done;
+            on_progress(done, limit);
+        }
+    }
+    Ok(out)
 }
 impl Source {
     pub fn offers(&self) -> Result<Vec<Offer>> {
@@ -244,7 +394,12 @@ impl Source {
         );
         Ok(out)
     }
-    fn bytes(&self, offer: &Offer) -> Result<Vec<u8>> {
+    fn bytes_with_progress(
+        &self,
+        offer: &Offer,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Vec<u8>> {
         ensure!(
             offer.policy == Policy::for_id(&offer.policy.id)?,
             crate::language::msg(crate::language::Msg::PackageIoProductDefinitionChanged)
@@ -252,6 +407,9 @@ impl Source {
         let repo = &offer.policy.repo;
         let name = format!("{}-{}-windows-x86_64.zip", offer.policy.id, offer.version);
         let limit = offer.size;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
         match self {
             Self::Directory(dir) => {
                 let path = dir.join(name);
@@ -259,7 +417,9 @@ impl Source {
                     regular(&path)? && path.metadata()?.len() <= limit,
                     crate::language::msg(crate::language::Msg::PackageIoPackageMissingOrTooLarge)
                 );
-                Ok(fs::read(path)?)
+                let data = fs::read(path)?;
+                on_progress(data.len() as u64, limit);
+                Ok(data)
             }
             Self::Github => {
                 ensure!(
@@ -267,18 +427,27 @@ impl Source {
                         || offer.tag == format!("v{}", offer.version),
                     crate::language::msg(crate::language::Msg::PackageIoTagMismatch)
                 );
-                fetch(
+                fetch_with_progress(
                     &format!(
                         "https://github.com/{repo}/releases/download/{}/{name}",
                         offer.tag
                     ),
                     limit,
+                    cancel,
+                    on_progress,
                 )
             }
         }
     }
-    fn unpack(&self, offer: &Offer, old: &Manifest, stage: &Path) -> Result<Manifest> {
-        let mut next = self.verify_package(offer, stage)?;
+    fn unpack_with_progress(
+        &self,
+        offer: &Offer,
+        old: &Manifest,
+        stage: &Path,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<Manifest> {
+        let mut next = self.verify_package_with_progress(offer, stage, cancel, on_progress)?;
         if next.manager <= old.manager {
             if next.manager == old.manager {
                 ensure!(
@@ -296,11 +465,27 @@ impl Source {
         Ok(next)
     }
     pub fn verify_package(&self, offer: &Offer, stage: &Path) -> Result<Manifest> {
-        let bytes = self.bytes(offer)?;
+        self.verify_package_with_progress(offer, stage, None, &mut |_| {})
+    }
+    pub fn verify_package_with_progress(
+        &self,
+        offer: &Offer,
+        stage: &Path,
+        cancel: Option<&AtomicBool>,
+        on_progress: &mut dyn FnMut(TransferProgress),
+    ) -> Result<Manifest> {
+        let bytes = self.bytes_with_progress(offer, cancel, &mut |done, total| {
+            on_progress(TransferProgress::Downloading { done, total });
+        })?;
+        on_progress(TransferProgress::Verifying);
         ensure!(
             bytes.len() as u64 == offer.size && Sha256::digest(&bytes)[..] == offer.digest,
             crate::language::msg(crate::language::Msg::PackageIoZipSizeOrSha256Mismatch)
         );
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
+        on_progress(TransferProgress::Extracting);
         let m = Self::extract_for(&bytes, &offer.version, stage, &offer.policy)?;
         #[cfg(windows)]
         if matches!(self, Self::Github)
@@ -359,6 +544,17 @@ impl Source {
 /// Publish a fully verified sibling directory. MoveFileExW without REPLACE_EXISTING never replaces an existing target.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn install_new(root: &Path, source: &Source, offer: &Offer) -> Result<Manifest> {
+    install_new_with_progress(root, source, offer, None, &mut |_| {})
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn install_new_with_progress(
+    root: &Path,
+    source: &Source,
+    offer: &Offer,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(TransferProgress),
+) -> Result<Manifest> {
     ensure!(
         root.is_absolute() && root.file_name().is_some(),
         crate::language::msg(crate::language::Msg::PackageIoEnterAnAbsolutePathToA)
@@ -377,7 +573,11 @@ pub fn install_new(root: &Path, source: &Source, offer: &Offer) -> Result<Manife
     let stage = tempfile::Builder::new()
         .prefix(".unpm-")
         .tempdir_in(parent)?;
-    let next = source.verify_package(offer, stage.path())?;
+    let next = source.verify_package_with_progress(offer, stage.path(), cancel, on_progress)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DownloadCancelled.into());
+    }
+    on_progress(TransferProgress::Applying);
     move_new(stage.path(), root)?;
     let _ = stage.keep();
     Ok(next)
@@ -494,6 +694,18 @@ pub fn apply_with_shutdown(
     offer: &Offer,
     shutdown: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    apply_with_shutdown_progress(root, expected, source, offer, None, &mut |_| {}, shutdown)
+}
+
+pub fn apply_with_shutdown_progress(
+    root: &Path,
+    expected: &Manifest,
+    source: &Source,
+    offer: &Offer,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(TransferProgress),
+    shutdown: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let _guard = lock(root)?;
     recover_locked(root)?;
     ensure!(
@@ -507,7 +719,10 @@ pub fn apply_with_shutdown(
         expected.id == offer.policy.id && expected.repository == offer.policy.repo,
         crate::language::msg(crate::language::Msg::PackageIoCannotSwitchProductsDuringAnUpdate)
     );
-    let next = source.unpack(offer, expected, &fresh)?;
+    let next = source.unpack_with_progress(offer, expected, &fresh, cancel, on_progress)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DownloadCancelled.into());
+    }
     expected.verify(root)?;
     ensure!(
         Manifest::load(root)? == *expected,
@@ -543,9 +758,28 @@ pub fn apply_with_shutdown(
     for name in clients.into_iter().filter(|_| vet) {
         check_write(name)?;
     }
+    on_progress(TransferProgress::Applying);
     shutdown()?;
     for name in offer.policy.files(was_web).into_iter().chain([META]) {
         check_write(name)?;
     }
     recovery::run(root, expected.files.clone(), &next, staging, |_| Ok(()))
+}
+
+#[test]
+fn sanitize_release_body_and_date() {
+    assert_eq!(sanitize_release_body("   \r\n "), None);
+    let b = sanitize_release_body("## Fix\r\n- item\t1\u{202e}evil\u{0007}").unwrap();
+    assert!(b.contains("## Fix\n- item\t1⟦U+202E⟧evil⟦U+0007⟧"));
+    let huge = "a".repeat(MAX_RELEASE_BODY + 100);
+    let clipped = sanitize_release_body(&huge).unwrap();
+    assert!(clipped.ends_with("\n…"));
+    assert!(clipped.len() <= MAX_RELEASE_BODY + 8);
+    assert_eq!(
+        trim_published_at(Some("2026-12-25T01:02:03Z".into())),
+        Some("2026-12-25".into())
+    );
+    assert_eq!(trim_published_at(Some("invalid".into())), None);
+    assert!(check_status(200, None).is_ok());
+    assert!(check_status(429, Some("60")).unwrap_err().to_string().contains("60"));
 }

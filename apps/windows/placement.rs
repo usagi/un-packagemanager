@@ -240,7 +240,7 @@ impl App {
             } else {
                 un_packagemanager::legacy::check(&path)?;
                 ensure!(
-                    self.feed_id == portable::PRODUCT,
+                    self.catalog_id() == portable::PRODUCT,
                     crate::language::msg(crate::language::Msg::PlacementSelectAUnvetRelease)
                 );
                 Intent::Migrate(
@@ -350,7 +350,7 @@ impl App {
             Intent::New(offer) => {
                 let src = self.source.clone();
                 let channel = self.install_channel;
-                self.spawn(move || {
+                self.spawn_with_progress(move |cancel, on_progress| {
                     for dir in path
                         .parent()
                         .context(crate::language::msg(
@@ -364,7 +364,13 @@ impl App {
                         )
                     }
                     verify_offer(&src, &offer)?;
-                    let m = portable::install_new(&path, &src, &offer)?;
+                    let m = portable::install_new_with_progress(
+                        &path,
+                        &src,
+                        &offer,
+                        Some(cancel),
+                        on_progress,
+                    )?;
                     #[cfg(feature = "rehearsal")]
                     if m.id == portable::PRODUCT && matches!(src, Source::Directory(_)) {
                         trial_config(&path).context(crate::language::msg(

@@ -15,7 +15,7 @@ pub struct Product {
     schema: u32,
     pub id: String,
     pub name: String,
-    homepage: Option<String>,
+    pub homepage: Option<String>,
     pub summary: Text,
     pub description: Text,
     #[serde(default)]
