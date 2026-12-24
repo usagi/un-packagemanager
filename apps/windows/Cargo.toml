@@ -1,0 +1,54 @@
+[workspace]
+[package]
+license = "MIT"
+name = "unpm-atelier"
+version = "2.0.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lib]
+name = "un_packagemanager"
+path = "lib.rs"
+
+[[bin]]
+name="un-packagemanager"
+path="main.rs"
+[[bin]]
+name="unpm-pack"
+path="bin/unpm-pack.rs"
+[[bin]]
+name="unpm-catalog"
+path="catalog_cli.rs"
+[dependencies]
+png="=0.18.1"
+toml={version="=1.2.3",default-features=false,features=["parse","serde","std"]}
+unpm-build={path="../../crates/unpm-build"}
+sha2="0.10"
+hex="0.4"
+ureq={version="=3.5.2",default-features=false,features=["rustls"]}
+unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"]}
+unuit-ui={version="=2.0.0",default-features=false,features=["system-fonts","i18n-toml","data","expressive"]}
+winit = { version = "=0.30.13", default-features = false, features = ["x11","rwh_06"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11","x11-dlopen"] }
+ab_glyph = "=0.2.33"
+serde_json = "1"
+anyhow = "1"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+
+windows-sys = {version="0.61.2",features=["Win32_Security","Win32_System_Console","Win32_System_Pipes","Win32_UI_Input_KeyboardAndMouse","Win32_System_DataExchange","Win32_System_Memory","Win32_Storage_FileSystem","Win32_System_Diagnostics_ToolHelp","Win32_System_Threading","Win32_UI_WindowsAndMessaging"]}
+semver="1"
+unpm-plan={path="../../crates/core"}
+
+windows = { version="=0.61.3", features=["Win32_System_Com","Win32_UI_Shell","Win32_Storage_FileSystem"] }
+serde = { version="1",features=["derive"] }
+
+[features]
+rehearsal=[]

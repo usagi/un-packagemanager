@@ -1,0 +1,108 @@
+# 分散カタログ仕様 v1 / v2 / v3
+
+仕様書 3.0.0。製品担当は公開 GitHub リポジトリの既定ブランチ直下に `unpm-catalog.toml` を置き、公開準備ができたらリポジトリにトピック `unpm` を設定する。製品ごとの情報が正本。中央の一覧、別ブランチ、サイトのビルドは不要。1 リポジトリ 1 製品。
+
+## 版と互換性
+
+| 対象 | 例 | 意味 |
+| --- | --- | --- |
+| カタログ形式 | `schema = 1` | 必須の正整数。構文と意味の互換性を示す |
+| この仕様書 | 1.0.0 | 先頭が schema。互換な拡張で minor、記述の訂正で patch を上げる |
+| 配布形式 | `package-schema = 2` | ZIP 内の [管理情報](RELEASE.md) の形式 |
+| 製品・同梱マネージャー | 2.2.0、1.0.0 | それぞれ独立した [SemVer](VERSIONING.md)。製品版は Releases、同梱版は管理情報で照合 |
+| データ改訂 | Git コミット、各画像の SHA-256 | 説明・画像の差替えで schema を上げない |
+
+v1 で許す拡張は省略しても挙動に影響しない `[extensions.<名前>]` 配下の情報に限る。読者は無視できる。実行・配布条件や必須項目の変更、既存キーの型・意味の変更は次の schema とする。通常の表は未知のキーを拒否する。版を省略したときや文字列の "1" を v1 と推測しない。探索では新しい未対応 schema を診断して当該製品だけを飛ばす。個別検査は非ゼロ終了。v1 の不正や取得失敗、重複 ID、不完全な検索では一括結果を確定しない。
+
+## 例
+
+```toml
+schema = 1
+id = "sample"
+name = "Sample"
+summary = { ja = "短い紹介", en = "Short summary" }
+description = { ja = "製品の説明", en = "Product description" }
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "Sample"
+executable = "sample.exe"
+files = ["sample.exe", "LICENSE"]
+```
+
+UTF-8、最大 65,536 バイト。任意としたもの以外は必須。文字数は Unicode スカラー値で数える。空白のみ、制御文字、双方向表示の埋め込み・分離制御文字は不可。
+
+| キー | 型・条件 |
+| --- | --- |
+| id | 改名でも保持する一意の ID。`[a-z][a-z0-9-]{0,63}` |
+| name | 表示名、100 文字以内 |
+| homepage | 任意。資格情報を含まない HTTPS URI。配布元として使わない |
+| summary / description | それぞれ ja と en の文字列表。各言語 140 / 2048 文字以内 |
+| platform.windows-x86_64 | v1 の対応環境は x86_64-pc-windows-msvc。package-schema は整数 2 |
+| directory | 新規配置時に親フォルダーの下に作るフォルダー名 |
+| executable | files に含まれる起動ファイル名。末尾は .exe |
+| files | 製品直下の管理対象ファイル名を最大128件列挙。UNPM と un-package.json は標準で加えるので記載不可。設定や利用者データを含めない |
+| media | 任意。最大12件の配列テーブル。配列順に掲載。アイコンは最大1件 |
+
+ファイル・フォルダー名は各1〜128文字の ASCII 英数字と `_ - .` のみ。先頭・末尾のドット、Windows デバイス名、英字大小だけ異なる重複は禁止。パスやコマンド・引数を起動対象に指定しない。
+
+### 画像
+
+`[[media]]` ごとに以下を指定する。英語向けの画像は標準の画像に続けて別の項目にし、ファイル名を `-en.png` で終えると英語表示で優先される。コードのライセンスから画像の利用許諾を推定しない。
+
+| キー | 型・条件 |
+| --- | --- |
+| role | icon / screenshot / cover のいずれか |
+| path | 同じリポジトリのルート相対パス。上記の名前を / で連結し全体で256文字以内。v1 は .png、8 MiB 以下、縦横それぞれ1〜4096画素 |
+| sha256 | 配布する PNG 自体の SHA-256（小文字16進64桁） |
+| credit / license | 帰属表示と利用条件の文字列。512 / 2048文字以内 |
+| usage | 文字列配列。UNPM 取得・保存・縮小表示の unpm-cache-display-resize は必須。公式サイト転載・縮小を許可する場合だけ official-web-republish-resize を追加 |
+| alt | 任意。ja と en の文字列表、各256文字以内 |
+
+画像の差替えではダイジェストも同じコミットで更新する。表示側は取得したバイトを照合してからデコードし、失敗時は画像を表示しない。利用許諾は権利者に確認した範囲でのみ記述する。
+
+## 発見と検査
+
+開発用 CLI をリポジトリ直下で実行する。
+
+```sh
+cargo run --locked --manifest-path apps/windows/Cargo.toml --bin unpm-catalog -- discover
+cargo run --locked --manifest-path apps/windows/Cargo.toml --bin unpm-catalog -- check usagi/un-virtual-eye-tracker ../un-virtual-eye-tracker
+```
+
+- discover は匿名の GitHub リポジトリ検索 `user:usagi topic:unpm fork:false archived:false` を使う。100件ずつ最大1000件。所有者 ID 115972、ログイン名、公開状態、トピックを照合し、各リポジトリの HEAD から定義を読み込む。出力は ID 順の JSON（診断用）。画像と Releases は巡回しない。検索反映の遅れや通信制約があるため、検索結果だけで既存の登録を消さない。
+- check は所有者/リポジトリとローカルルートを受け取り、TOML、画像の実体・ヘッダーとハッシュを検査する。最後に ZIP パスを加えると命名、ルート、管理対象全件、内部マニフェスト、各 SHA-256 も照合する。ZIP は128 MiB 以下、管理ファイルの展開量は合計128 MiB 以下。書き出し・実行は行わない。PNG の完全なデコードや、ローカル ZIP の公開元の証明は行わない。
+- 発見は導入許可を意味しない。配布元は発見したリポジトリに固定し、既存の製品 ID とリポジトリ ID の対応は自動で付け替えない。導入時には [配布規約](RELEASE.md) の HTTPS 経由の資産 SHA-256 とマニフェスト照合が別途必要（Immutable Releases は任意の追加保護）。未対応の旧版は専用移行経路で扱う。GUI は CLI と共通の探索処理を使う。初回登録した製品 ID・リポジトリ ID・配布元・起動対象・ファイル集合は保持し、後からの差替えを拒否する。
+
+
+## GNU/Linux x86_64 と schema 2
+
+Windows のみなら従来の `schema = 1` を使う。Linux がある場合は先頭の整数を `schema = 2` に変更し、下記を追加する。v2 は Linux 必須、Windows は任意。両 OS を提供する場合は v1 と同じ Windows 表を併記できる。説明・画像・探索・重複拒否の規則は共通。旧クライアントでは v2 の製品全体が見えなくなる。
+
+```toml
+[platform.linux-x86_64]
+package-schema = 1
+directory = "UN-AgentLink"
+launch = "managed"
+files = ["un-agent-link", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"]
+executables = ["un-agent-link"]
+```
+
+- 対象は `x86_64-unknown-linux-gnu`。Linux 配布形式 1 は版別ディレクトリ直下の tar.gz。カタログの schema、Windows ZIP の package-schema はそれぞれ独立している。
+- `directory` は配置名の提案。明示した ROOT を優先する。`managed` は管理専用。カタログからコマンド、引数、設定パスやサービス名を渡すことはできない。
+- `files` は重複のない通常ファイル名 1〜128 件。共通の名前規則で各100バイト以内。`executables` はその非空の部分集合。実行ファイルは0755、その他は0644。管理 CLI、un-package.json、利用者データを含めない。
+- Linux CLI は探索・梱包・検査でこの一般形式を扱う。実配置とサービス更新は現在 UN-AgentLink の上記構成と、旧版の `ual-ops` を files と executables の両方に追加した構成に限定する。Windows GUI では Windows 表のある製品だけを掲載する。Linux のコマンドは [Linux 版](apps/linux/README.md) を参照。
+
+## Windows GUI
+
+単独版はバックグラウンドでユーザー別の `UNPackageManager/catalog-v1` を読み、必要なときだけ再検索する。「カタログを更新」で再検索を要求できる。取得処理中の重複更新は拒否する。一覧と画像はそれぞれ一時ファイルから置換する。画像は選択した製品のアイコンと最初のスクリーンショット（なければカバー）を SHA-256 ごとに保存する。画像だけの失敗では製品の導入を妨げない。
+
+同梱起動は配置の更新確認を優先する。カタログ検索の失敗や画像の不足を配布候補なしと混同しない。初めて扱う製品は単独版で定義を取得してから登録する。UNVET の既知の構成と 2.1.0 の移行はカタログの有無にかかわらず処理できる。登録した製品の配布構成を変える場合は互換性の審査が必要になる。
+
+## v3　UNPM 本体専用
+
+[実例](unpm-catalog.toml) の製品 ID `un-packagemanager` と `usagi/un-packagemanager` の組だけに予約する。通常製品は v1 / v2 を引き続き使用する。v3 を読めない旧クライアントはスキップする。画像と説明の規則は共通。両プラットフォームの定義は必須で、ファイル名・順序・起動種別は実例と一致させる。
+
+- Windows の単独 ZIP は直下に EXE と UNPM-NOTICES.md の2件を収録する。
+- GNU/Linux は `un-packagemanager-VERSION-linux-x86_64/` 内に実行ファイルと4件の付属ファイルを収録する。
+- 通常製品の配置・起動コマンドは使わない。取得先と名前はクライアントが固定する。カタログから URL や引数を受け取らない。[更新規約](RELEASE.md)を参照。

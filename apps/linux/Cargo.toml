@@ -1,0 +1,45 @@
+[workspace]
+
+[package]
+name = "unpm-linux"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "un-packagemanager"
+path = "main.rs"
+
+[features]
+rehearsal = []
+default = ["gui"]
+gui = ["dep:png","dep:unuit","unuit-ui/system-fonts","unuit-ui/data","dep:winit","dep:softbuffer"]
+
+[dependencies]
+png={version="=0.18.1",optional=true}
+anyhow = "1"
+flate2 = "1"
+semver = "1"
+sha2 = "0.10"
+tar = {version="0.4", default-features=false}
+tempfile = "3"
+rustix = {version="1",features=["fs","process","net"]}
+serde_json = "1"
+serde = { version="1", features=["derive"] }
+unpm-build = {path="../../crates/unpm-build",default-features=false,features=["linux"]}
+hex="0.4"
+ureq={version="=3.5.2",default-features=false,features=["rustls"]}
+toml={version="=1.2.3",default-features=false,features=["parse","serde","std"]}
+
+unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"],optional=true}
+unuit-ui={version="=2.0.0",default-features=false,features=["i18n-toml"]}
+winit={version="=0.30.13",default-features=false,features=["x11","wayland","wayland-dlopen","rwh_06"],optional=true}
+softbuffer={version="=0.4.8",default-features=false,features=["x11","x11-dlopen","wayland","wayland-dlopen"],optional=true}
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

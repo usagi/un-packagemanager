@@ -1,0 +1,1797 @@
+use super::*;
+use Act::*;
+use unuit_ui::software::Canvas;
+
+fn draw_focus(a: Act) -> bool {
+    a != Search
+}
+
+include!("sheet.rs");
+
+impl Sheet<'_> {
+    fn icon(&mut self, x: f32, y: f32, r: f32, m: Option<&media::Bitmap>) {
+        if let Some(m) = m {
+            let b = self.area(x, y, r, r);
+            let z = self.z;
+            media::image(&mut self.canvas(0), b, m, z)
+        }
+    }
+
+    fn menu(&mut self, app: &mut App) {
+        let (page, product, h) = (app.page, app.product, self.h);
+        let side_w = 218.;
+        self.block(0., 0., side_w, h, 0., 0x151329);
+        self.brand(21., 23., true);
+        self.txt(86., 56., 126., 12., 0, SOFT, "Package Manager");
+
+        for (i, (a, name, on)) in [
+            (
+                Catalog,
+                crate::language::msg(crate::language::Msg::NavCatalog),
+                page == Page::Catalog,
+            ),
+            (
+                Library,
+                crate::language::msg(crate::language::Msg::NavLibrary),
+                page == Page::Library,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 107. + i as f32 * 51.;
+            let b = area(14., y, 190., 44.);
+            if on || self.hot(b) {
+                self.shape(b, 9., if on { SEL } else { CARD }, 0.);
+            }
+            if on {
+                self.block(14., y + 10., 3., 24., 1., LILAC);
+            }
+            let color = if on { TEXT } else { SOFT };
+            for k in 0..4 {
+                let r = if i == 0 {
+                    area(
+                        30. + (k % 2) as f32 * 10.,
+                        y + 13. + (k / 2) as f32 * 10.,
+                        7.,
+                        7.,
+                    )
+                } else {
+                    area(30. + k as f32 * 5., y + 13., 3., 17.)
+                };
+                self.shape(r, 1.5, color, 1.);
+            }
+            self.txt(64., y + 9., 138., 17., 1, color, name);
+            self.hit(a, b);
+        }
+
+        self.line(25., 218., 166., LINE);
+        let sky_h = (h - 376.).clamp(0., 264.);
+        let sky_y = h - sky_h;
+        if page == Page::Catalog {
+            let entries = &app.shelf.entries;
+            self.txt(
+                26.,
+                231.,
+                170.,
+                12.,
+                1,
+                GOLD,
+                &crate::language::format(
+                    crate::language::Msg::CatalogCount,
+                    &[("count", &format!("{:02}", entries.len()))],
+                ),
+            );
+            let avail_h = (sky_y - 258. - 48.).max(35.);
+            let cap = (avail_h / 35.).floor().max(1.) as usize;
+            let mut rw = RowWindow::new(entries.len(), cap, app.catalog_scroll);
+            if product < entries.len() {
+                rw.reveal(product);
+            }
+            app.catalog_scroll = rw.first();
+            let vis = rw.visible();
+            let count = vis.len();
+            for (slot, i) in vis.enumerate() {
+                let e = &entries[i];
+                let t = e.product.name.trim_start_matches("U.N. ");
+                let y = 258. + slot as f32 * 35.;
+                let b = area(13., y, 191., 33.);
+                if product == i || self.hot(b) {
+                    self.shape(b, 6., if product == i { 0x332a49 } else { 0x242039 }, 0.)
+                }
+                self.txt(
+                    25.,
+                    y + 6.,
+                    30.,
+                    13.,
+                    2,
+                    if product == i { GOLD } else { DIM },
+                    &format!("{:02}", i + 1),
+                );
+                self.txt(
+                    53.,
+                    y + 5.,
+                    148.,
+                    14.,
+                    1,
+                    if product == i { GOLD } else { SOFT },
+                    t,
+                );
+                self.hit(Product(i), b)
+            }
+            let btn_y = (258. + count.max(1) as f32 * 35. + 8.).min(sky_y - 40.);
+            self.button_gated(
+                Reload,
+                area(23., btn_y, 167., 32.),
+                if app.shelf.loading {
+                    crate::language::msg(crate::language::Msg::ViewRefreshingCatalog)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewRefreshCatalog)
+                },
+                0,
+                &app.gate_state(Reload),
+            );
+        } else {
+            for (i, (s, n)) in [
+                (
+                    crate::language::msg(crate::language::Msg::ViewInstalled),
+                    app.rows.len(),
+                ),
+                (
+                    crate::language::msg(crate::language::Msg::ViewUpdates),
+                    app.rows.iter().filter(|r| r.update).count(),
+                ),
+                (
+                    crate::language::msg(crate::language::Msg::ViewFavorites),
+                    app.rows.iter().filter(|r| r.pinned).count(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.txt(26., 242. + i as f32 * 38., 124., 14., 0, SOFT, s);
+                self.txt(
+                    168.,
+                    238. + i as f32 * 38.,
+                    40.,
+                    20.,
+                    2,
+                    GOLD,
+                    &n.to_string(),
+                );
+            }
+        }
+        if sky_h >= 40. {
+            self.sky(0., sky_y, side_w, sky_h, true);
+        }
+        self.block(side_w - 1., 0., 1., h, 0., LINE);
+    }
+
+    fn header(&mut self, t: &str) {
+        let w = self.w;
+        let main_x = 244.;
+        let compact = w < 860.;
+        let ver_w = if compact { 136. } else { 156. };
+        let lang_w = if compact { 108. } else { 128. };
+        let ver_x = w - 24. - ver_w;
+        let lang_x = ver_x - 10. - lang_w;
+        let title_w = (lang_x - main_x - 12.).max(120.);
+        self.txt(main_x, 22., title_w, 14., 1, GOLD, t);
+        self.button(Language, area(lang_x, 15., lang_w, 32.), language::label(), 0);
+        self.txt(
+            ver_x,
+            22.,
+            ver_w,
+            13.,
+            0,
+            DIM,
+            if cfg!(feature = "rehearsal") {
+                crate::language::msg(crate::language::Msg::ViewWindowsX64Test)
+            } else {
+                concat!("Windows x64  /  ", env!("CARGO_PKG_VERSION"))
+            },
+        );
+    }
+
+    fn catalog(&mut self, app: &App) {
+        let (w, h) = (self.w, self.h);
+        let main_x = 244.;
+        let main_w = (w - main_x - 24.).max(400.);
+        let content_top = 64.;
+        let pager_y = h - 90.;
+        let content_bottom = pager_y - 10.;
+
+        self.header(crate::language::msg(
+            crate::language::Msg::ViewUsagiNetworkWorkshop,
+        ));
+        let Some(e) = app.current() else {
+            self.txt(
+                main_x,
+                140.,
+                main_w,
+                32.,
+                2,
+                TEXT,
+                crate::language::msg(crate::language::Msg::NavCatalog),
+            );
+            self.txt(main_x, 200., main_w, 16., 0, LILAC, app.shelf.message());
+            if let Some(v) = &app.cached_runtime {
+                self.button_gated(
+                    ManagerUpdate,
+                    area(main_x, 340., main_w.min(360.), 46.),
+                    &crate::language::format(
+                        crate::language::Msg::ManagerRestart,
+                        &[("version", &v.to_string())],
+                    ),
+                    GOLD,
+                    &app.gate_state(ManagerUpdate),
+                );
+            }
+            self.button_gated(
+                Library,
+                area(main_x, 272., main_w.min(230.), 46.),
+                crate::language::msg(crate::language::Msg::ViewOpenLibrary),
+                if app.cached_runtime.is_some() { 0 } else { GOLD },
+                &app.gate_state(Library),
+            );
+            return;
+        };
+
+        let item = &e.product;
+        let n = app.rows.iter().filter(|r| r.product == item.id).count();
+        let icon = app.shelf.icon(&item.id);
+        let icon_sz = 68.;
+        self.icon(main_x, content_top, icon_sz, icon);
+        let left = if icon.is_some() {
+            main_x + icon_sz + 16.
+        } else {
+            main_x
+        };
+        self.txt(left, content_top, main_w - (left - main_x), 14., 1, LILAC, &e.repo);
+        self.txt(left, content_top + 22., main_w - (left - main_x), 30., 2, TEXT, &item.name);
+
+        let body_top = content_top + 82.;
+        let body_h = (content_bottom - body_top).max(180.);
+        let stacked = SplitRule::Stack(660).stacked(main_w);
+        let (left_b, right_b) = if stacked {
+            let lh = (body_h * 0.48).max(120.);
+            (
+                area(main_x, body_top, main_w, lh),
+                area(main_x, body_top + lh + 12., main_w, (body_h - lh - 12.).max(120.)),
+            )
+        } else {
+            let rw = 248.;
+            let lw = (main_w - rw - 20.).max(280.);
+            (
+                area(main_x, body_top, lw, body_h),
+                area(main_x + lw + 20., body_top, rw, body_h),
+            )
+        };
+
+        // Left pane: summary, description, and screenshot.
+        self.txt(
+            left_b.x,
+            left_b.y,
+            left_b.w,
+            19.,
+            1,
+            TEXT,
+            if language::japanese() {
+                &item.summary.ja
+            } else {
+                &item.summary.en
+            },
+        );
+        let image = app.shelf.shot(&item.id);
+        let body = if language::japanese() {
+            &item.description.ja
+        } else {
+            &item.description.en
+        };
+        let max_lines = if image.is_some() {
+            if stacked { 1 } else { 2 }
+        } else {
+            ((left_b.h - 40.) / 22.).floor().max(2.) as usize
+        };
+        let wrapped = self
+            .canvas(0)
+            .prepare(body, 14., 21., Mode::Wrap(left_b.w))
+            .map(|t| t.plan().lines().map(|l| l.bytes()).collect::<Vec<_>>());
+        let mut text_end_y = left_b.y + 34.;
+        if let Ok(lines) = wrapped {
+            for (i, range) in lines.iter().take(max_lines).enumerate() {
+                let line = if i + 1 == max_lines {
+                    &body[range.start..]
+                } else {
+                    &body[range.clone()]
+                };
+                self.txt(
+                    left_b.x,
+                    left_b.y + 32. + i as f32 * 21.,
+                    left_b.w,
+                    14.,
+                    0,
+                    SOFT,
+                    line,
+                );
+                text_end_y = left_b.y + 32. + (i + 1) as f32 * 21.;
+            }
+        }
+        if let Some(m) = image {
+            let fy = text_end_y + 10.;
+            let fh = (left_b.bottom() - fy).max(80.);
+            let fw = left_b.w.min(fh * 1.65);
+            let frame = area(left_b.x, fy, fw, fh);
+            self.shape(frame, 12., CARD, 0.);
+            let b = self.area(frame.x + 8., frame.y + 8., (fw - 16.).max(20.), (fh - 16.).max(20.));
+            let z = self.z;
+            media::image(&mut self.canvas(0), b, m, z);
+            self.shape(frame, 12., if self.hot(frame) { GOLD } else { 0x695373 }, 1.);
+            self.hit(Photo, frame);
+            self.block(frame.right() - 36., frame.bottom() - 36., 28., 28., 7., BG);
+            self.center(area(frame.right() - 36., frame.bottom() - 36., 28., 28.), 16., GOLD, "＋");
+        }
+
+        // Right pane: release / channel / action card.
+        self.shape(right_b, 12., CARD, 0.);
+        let rx = right_b.x + 14.;
+        let rw = (right_b.w - 28.).max(160.);
+        let mut ry = right_b.y + 14.;
+        let compact_card = right_b.h < 220.;
+        if item.id == manager::ID {
+            let offer = app
+                .cached_runtime
+                .as_ref()
+                .or_else(|| app.runtime.as_ref().map(|a| &a.version));
+            let fs_state = app.feed_state_for(&item.id);
+            let label = if let Some(v) = offer {
+                crate::language::format(
+                    crate::language::Msg::AvailableVersion,
+                    &[("version", &v.to_string())],
+                )
+            } else if fs_state == FeedState::Ready {
+                crate::language::msg(crate::language::Msg::ViewUpToDate).into()
+            } else {
+                app.status_for(&item.id).into()
+            };
+            let source_label = if app.cached_runtime.is_some() {
+                crate::language::msg(crate::language::Msg::ViewCachedOfflineReady)
+            } else {
+                "GitHub Releases  ·  x64"
+            };
+            if compact_card {
+                let btn_w = (rw * 0.40).clamp(150., 200.);
+                let info_w = (rw - btn_w - 14.).max(120.);
+                self.txt(rx, ry, info_w, 13., 1, GOLD, crate::language::msg(crate::language::Msg::ViewUnpmStable));
+                self.txt(
+                    rx,
+                    ry + 24.,
+                    info_w,
+                    15.,
+                    1,
+                    TEXT,
+                    &crate::language::format(
+                        crate::language::Msg::InstalledVersion,
+                        &[("version", &manager::current().to_string())],
+                    ),
+                );
+                self.txt(rx, ry + 50., info_w, 15., 1, tone_color(fs_state.tone(offer.is_some())), &label);
+                self.txt(rx, ry + 78., info_w, 12., 0, DIM, source_label);
+                let bx = rx + rw - btn_w;
+                let by1 = right_b.y + (right_b.h - 78.) * 0.5;
+                self.button_gated(
+                    ManagerUpdate,
+                    area(bx, by1, btn_w, 34.),
+                    crate::language::msg(crate::language::Msg::PlanUpdateRestart),
+                    GOLD,
+                    &app.gate_state(ManagerUpdate),
+                );
+                self.button_gated(
+                    Reload,
+                    area(bx, by1 + 42., btn_w, 34.),
+                    crate::language::msg(crate::language::Msg::LibraryRefresh),
+                    0,
+                    &app.gate_state(Reload),
+                );
+            } else {
+                self.txt(rx, ry, rw, 14., 1, GOLD, crate::language::msg(crate::language::Msg::ViewUnpmStable));
+                ry += 28.;
+                self.line(rx, ry, rw, LINE);
+                ry += 14.;
+                self.txt(
+                    rx,
+                    ry,
+                    rw,
+                    16.,
+                    1,
+                    TEXT,
+                    &crate::language::format(
+                        crate::language::Msg::InstalledVersion,
+                        &[("version", &manager::current().to_string())],
+                    ),
+                );
+                ry += 32.;
+                self.txt(rx, ry, rw, 16., 1, tone_color(fs_state.tone(offer.is_some())), &label);
+                ry += 32.;
+                self.txt(rx, ry, rw, 13., 0, DIM, source_label);
+                let btn2_y = right_b.bottom() - 52.;
+                let btn1_y = btn2_y - 48.;
+                self.button_gated(
+                    ManagerUpdate,
+                    area(rx, btn1_y, rw, 40.),
+                    crate::language::msg(crate::language::Msg::PlanUpdateRestart),
+                    GOLD,
+                    &app.gate_state(ManagerUpdate),
+                );
+                self.button_gated(
+                    Reload,
+                    area(rx, btn2_y, rw, 40.),
+                    crate::language::msg(crate::language::Msg::LibraryRefresh),
+                    0,
+                    &app.gate_state(Reload),
+                );
+            }
+        } else if compact_card {
+            let btn_w = (rw * 0.40).clamp(150., 200.);
+            let info_w = (rw - btn_w - 14.).max(120.);
+            self.txt(rx, ry, info_w, 13., 1, GOLD, crate::language::msg(crate::language::Msg::ViewProductDetails));
+            let ch_w1 = (info_w * 0.40).floor();
+            let ch_w2 = (info_w - ch_w1 - 6.).max(60.);
+            self.button_gated(
+                SetChannel(Channel::Stable),
+                area(rx, ry + 22., ch_w1, 28.),
+                crate::language::msg(crate::language::Msg::ViewStable),
+                if app.install_channel == Channel::Stable { LILAC } else { 0 },
+                &app.gate_state(SetChannel(Channel::Stable)),
+            );
+            self.button_gated(
+                SetChannel(Channel::Preview),
+                area(rx + ch_w1 + 6., ry + 22., ch_w2, 28.),
+                crate::language::msg(crate::language::Msg::ViewIncludePreviews),
+                if app.install_channel == Channel::Preview { LILAC } else { 0 },
+                &app.gate_state(SetChannel(Channel::Preview)),
+            );
+            let ioff = app.install_offer();
+            let fs_state = app.feed_state_for(&item.id);
+            self.txt(
+                rx,
+                ry + 60.,
+                info_w,
+                16.,
+                1,
+                tone_color(fs_state.tone(ioff.is_some())),
+                &ioff.map_or_else(|| app.status_for(&item.id).into(), |o| o.version.to_string()),
+            );
+            self.txt(
+                rx,
+                ry + 86.,
+                info_w,
+                12.,
+                0,
+                DIM,
+                if !cfg!(feature = "rehearsal") {
+                    "GitHub Releases  ·  x64"
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewTestX64)
+                },
+            );
+            let bx = rx + rw - btn_w;
+            let by1 = right_b.y + (right_b.h - 78.) * 0.5;
+            if n > 0 {
+                self.button_gated(
+                    Open,
+                    area(bx, by1, btn_w, 34.),
+                    &crate::language::format(
+                        crate::language::Msg::LibraryLink,
+                        &[("count", &n.to_string())],
+                    ),
+                    GOLD,
+                    &app.gate_state(Open),
+                );
+                if ioff.is_some() || app.fetching {
+                    self.button_gated(
+                        Install,
+                        area(bx, by1 + 42., btn_w, 34.),
+                        crate::language::msg(crate::language::Msg::ViewInstallAnother),
+                        0,
+                        &app.gate_state(Install),
+                    );
+                } else {
+                    self.button_gated(
+                        Reload,
+                        area(bx, by1 + 42., btn_w, 34.),
+                        crate::language::msg(crate::language::Msg::ViewRefreshReleases),
+                        0,
+                        &app.gate_state(Reload),
+                    );
+                }
+            } else {
+                if ioff.is_some() || app.fetching {
+                    self.button_gated(
+                        Install,
+                        area(bx, by1, btn_w, 34.),
+                        crate::language::msg(crate::language::Msg::ViewInstall),
+                        GOLD,
+                        &app.gate_state(Install),
+                    );
+                } else {
+                    self.button_gated(
+                        Reload,
+                        area(bx, by1, btn_w, 34.),
+                        crate::language::msg(crate::language::Msg::ViewRefreshReleases),
+                        0,
+                        &app.gate_state(Reload),
+                    );
+                }
+                self.button_gated(
+                    Library,
+                    area(bx, by1 + 42., btn_w, 34.),
+                    crate::language::msg(crate::language::Msg::ViewGoToLibrary),
+                    0,
+                    &app.gate_state(Library),
+                );
+            }
+        } else {
+            self.txt(rx, ry, rw, 14., 1, GOLD, crate::language::msg(crate::language::Msg::ViewProductDetails));
+            ry += 28.;
+            self.line(rx, ry, rw, LINE);
+            ry += 12.;
+            let ch_w1 = (rw * 0.37).floor();
+            let ch_w2 = rw - ch_w1 - 6.;
+            self.button_gated(
+                SetChannel(Channel::Stable),
+                area(rx, ry, ch_w1, 34.),
+                crate::language::msg(crate::language::Msg::ViewStable),
+                if app.install_channel == Channel::Stable { LILAC } else { 0 },
+                &app.gate_state(SetChannel(Channel::Stable)),
+            );
+            self.button_gated(
+                SetChannel(Channel::Preview),
+                area(rx + ch_w1 + 6., ry, ch_w2, 34.),
+                crate::language::msg(crate::language::Msg::ViewIncludePreviews),
+                if app.install_channel == Channel::Preview { LILAC } else { 0 },
+                &app.gate_state(SetChannel(Channel::Preview)),
+            );
+            ry += 44.;
+            self.txt(
+                rx,
+                ry,
+                rw,
+                13.,
+                0,
+                DIM,
+                if !cfg!(feature = "rehearsal") {
+                    "GitHub Releases  ·  x64"
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewTestX64)
+                },
+            );
+            ry += 24.;
+            let ioff = app.install_offer();
+            let fs_state = app.feed_state_for(&item.id);
+            self.txt(
+                rx,
+                ry,
+                rw,
+                18.,
+                1,
+                tone_color(fs_state.tone(ioff.is_some())),
+                &ioff.map_or_else(|| app.status_for(&item.id).into(), |o| o.version.to_string()),
+            );
+            let btn2_y = right_b.bottom() - 50.;
+            let btn1_y = btn2_y - 46.;
+            if n > 0 {
+                self.button_gated(
+                    Open,
+                    area(rx, btn1_y, rw, 38.),
+                    &crate::language::format(
+                        crate::language::Msg::LibraryLink,
+                        &[("count", &n.to_string())],
+                    ),
+                    GOLD,
+                    &app.gate_state(Open),
+                );
+                if ioff.is_some() || app.fetching {
+                    self.button_gated(
+                        Install,
+                        area(rx, btn2_y, rw, 38.),
+                        crate::language::msg(crate::language::Msg::ViewInstallAnother),
+                        0,
+                        &app.gate_state(Install),
+                    );
+                } else {
+                    self.button_gated(
+                        Reload,
+                        area(rx, btn2_y, rw, 38.),
+                        crate::language::msg(crate::language::Msg::ViewRefreshReleases),
+                        0,
+                        &app.gate_state(Reload),
+                    );
+                }
+            } else {
+                if ioff.is_some() || app.fetching {
+                    self.button_gated(
+                        Install,
+                        area(rx, btn1_y, rw, 38.),
+                        crate::language::msg(crate::language::Msg::ViewInstall),
+                        GOLD,
+                        &app.gate_state(Install),
+                    );
+                } else {
+                    self.button_gated(
+                        Reload,
+                        area(rx, btn1_y, rw, 38.),
+                        crate::language::msg(crate::language::Msg::ViewRefreshReleases),
+                        0,
+                        &app.gate_state(Reload),
+                    );
+                }
+                self.button_gated(
+                    Library,
+                    area(rx, btn2_y, rw, 38.),
+                    crate::language::msg(crate::language::Msg::ViewGoToLibrary),
+                    0,
+                    &app.gate_state(Library),
+                );
+            }
+        }
+
+        // Pager cleanly above the fixed feedback strip.
+        if app.shelf.entries.len() > 1 {
+            self.button_gated(Prev, area(main_x, pager_y, 44., 28.), "←", 0, &app.gate_state(Prev));
+            self.center(
+                area(main_x + 48., pager_y, 76., 28.),
+                13.,
+                GOLD,
+                &format!("{:02} / {:02}", app.product + 1, app.shelf.entries.len()),
+            );
+            self.button_gated(Next, area(main_x + 128., pager_y, 44., 28.), "→", 0, &app.gate_state(Next));
+        } else if image.is_some() && app.feed_error.is_none() {
+            self.txt(
+                main_x,
+                pager_y + 4.,
+                main_w,
+                13.,
+                0,
+                DIM,
+                crate::language::msg(crate::language::Msg::ViewSelectImageToEnlargeEscTo),
+            );
+        }
+    }
+
+    fn search(&mut self, q: &mut Field, x: f32, y: f32, w: f32) {
+        let h = 38.;
+        let b = area(x, y, w, h);
+        self.shape(b, 9., CARD, 0.);
+        self.shape(
+            b,
+            9.,
+            if self.focus == Some(Search) {
+                LILAC
+            } else {
+                0x524966
+            },
+            1.,
+        );
+        self.shape(area(x + 15., y + 11., 12., 12.), 6., SOFT, 1.5);
+        for i in 0..5 {
+            self.dot(x + 26. + i as f32, y + 22. + i as f32, 1., SOFT)
+        }
+        self.hit(Search, b);
+        let t = q.display().text.into_owned();
+        if t.is_empty() && self.focus != Some(Search) {
+            self.txt(
+                x + 40.,
+                y + 9.,
+                (w - 50.).max(80.),
+                14.,
+                0,
+                DIM,
+                crate::language::msg(crate::language::Msg::ViewSearchNameOrVersionCtrlF),
+            );
+            return;
+        }
+        let inner_w = (w - 82.).max(60.);
+        let tb = self.area(x + 40., y + 2., inner_w, h - 4.);
+        let active = self.focus == Some(Search);
+        let mut c = self.canvas(0);
+        if let Ok(p) = c.prepare(&t, 14., h - 4., Mode::Natural)
+            && let Ok(g) = q.layout(p.plan(), inner_w)
+        {
+            if let Some(r) = g.selection {
+                c.rect(tb.local(r.start, 6., r.end - r.start, 22.), 0., SEL, 0.)
+            }
+            c.text(tb, &p, TEXT, g.scroll);
+            if let Some(r) = g.underline {
+                c.rect(tb.local(r.start, 27., r.end - r.start, 1.), 0., GOLD, 0.)
+            }
+            if active && let Some(cx) = g.caret {
+                c.rect(tb.local(cx, 6., 1., 22.), 0., GOLD, 0.)
+            }
+        }
+        if !t.is_empty() {
+            let cb = area(x + w - 34., y + 2., 30., h - 4.);
+            self.center(cb, 18., LILAC, "×");
+            self.hit(Clear, cb)
+        }
+    }
+
+    fn orbit(&mut self, x: f32, y: f32, w: f32, rows: &[super::Install], id: Option<u32>) {
+        if rows.is_empty() {
+            return;
+        }
+        let curve = |t: f32| y + 36. * (t - 0.5).powi(2);
+        for j in 0..w as usize {
+            let k = j as f32;
+            self.dot(x + k, curve(k / w), 0.72, 0x776496);
+            if j % 4 == 0 {
+                self.dot(x + k, curve(k / w) + 5., 0.6, 0x504566)
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let t = (i as f32 + 0.5) / rows.len() as f32;
+            let (a, b) = (x + t * w, curve(t));
+            let on = id == Some(row.id);
+            let hit = area(a - 18., b - 18., 36., 48.);
+            if on || self.hot(hit) {
+                self.dot(a, b, 13., SEL);
+                self.shape(
+                    area(a - 13., b - 13., 26., 26.),
+                    13.,
+                    if on { GOLD } else { LILAC },
+                    1.5,
+                )
+            }
+            if row.pinned {
+                self.center(area(a - 11., b - 11., 22., 22.), 15., GOLD, "★")
+            } else {
+                self.star(a, b, if on { 9. } else { 6. }, if on { GOLD } else { TEXT })
+            }
+            if row.update {
+                self.dot(a + 8., b - 10., 2.8, MINT)
+            }
+            self.center(
+                area(a - 15., b + 14., 30., 18.),
+                11.,
+                if on { GOLD } else { SOFT },
+                &row.id.to_string(),
+            );
+            self.hit(Star(row.id), hit)
+        }
+    }
+
+    fn library(&mut self, app: &mut App) {
+        let (w, h) = (self.w, self.h);
+        let main_x = 244.;
+        let main_w = (w - main_x - 24.).max(400.);
+        let stacked = SplitRule::Stack(660).stacked(main_w);
+        self.header(crate::language::msg(
+            crate::language::Msg::ViewUnpmMyLibrary,
+        ));
+        let (reg_w, rel_w, gap) = if stacked {
+            (168., 86., 8.)
+        } else {
+            (188., 104., 10.)
+        };
+        let title_w = (main_w - reg_w - rel_w - gap - 12.).max(110.);
+        self.txt(
+            main_x,
+            56.,
+            title_w,
+            if stacked { 22. } else { 26. },
+            1,
+            TEXT,
+            crate::language::msg(crate::language::Msg::NavLibrary),
+        );
+        self.button_gated(
+            Register,
+            area(w - 24. - rel_w - gap - reg_w, 56., reg_w, 34.),
+            crate::language::msg(crate::language::Msg::ViewAddExistingMigrate210),
+            0,
+            &app.gate_state(Register),
+        );
+        self.button_gated(
+            Reload,
+            area(w - 24. - rel_w, 56., rel_w, 34.),
+            crate::language::msg(crate::language::Msg::LibraryRefresh),
+            0,
+            &app.gate_state(Reload),
+        );
+
+        let search_w = if stacked {
+            (main_w - 110.).max(260.)
+        } else {
+            (main_w * 0.48).clamp(260., 400.)
+        };
+        self.search(&mut app.query, main_x, 102., search_w);
+        let hits = app.hits();
+        self.txt(
+            main_x + search_w + 14.,
+            111.,
+            (main_w - search_w - 14.).max(80.),
+            13.,
+            1,
+            DIM,
+            &crate::language::format(
+                crate::language::Msg::LibraryCount,
+                &[("n", &hits.len().to_string())],
+            ),
+        );
+
+        let split_top = 152.;
+        let split_bottom = h - 66.;
+        let split_h = (split_bottom - split_top).max(260.);
+        let (list_b, detail_b) = if stacked {
+            let lh = (split_h * 0.37).clamp(108., 136.);
+            (
+                area(main_x, split_top, main_w, lh),
+                area(main_x, split_top + lh + 10., main_w, (split_h - lh - 10.).max(168.)),
+            )
+        } else {
+            let lw = (main_w * 0.50).clamp(340., 540.);
+            (
+                area(main_x, split_top, lw, split_h),
+                area(main_x + lw + 16., split_top, (main_w - lw - 16.).max(260.), split_h),
+            )
+        };
+
+        // Equal-height aligned table inside list_b.
+        let col_id_w = 34.;
+        let col_ver_w = 88.;
+        let col_stat_w = 78.;
+        let col_name_w = (list_b.w - col_id_w - col_ver_w - col_stat_w - 16.).max(90.);
+        let col_id_x = list_b.x + 6.;
+        let col_name_x = col_id_x + col_id_w;
+        let col_ver_x = col_name_x + col_name_w + 4.;
+        let col_stat_x = col_ver_x + col_ver_w + 4.;
+
+        self.txt(col_id_x, list_b.y, col_id_w, 12., 1, DIM, "#");
+        self.txt(col_name_x, list_b.y, col_name_w, 12., 1, DIM, crate::language::msg(crate::language::Msg::ViewColumnName));
+        self.txt(col_ver_x, list_b.y, col_ver_w, 12., 1, DIM, crate::language::msg(crate::language::Msg::ViewColumnVersion));
+        self.txt(col_stat_x, list_b.y, col_stat_w, 12., 1, DIM, crate::language::msg(crate::language::Msg::ViewStatus));
+        self.line(list_b.x, list_b.y + 20., list_b.w, LINE);
+
+        let rows_top = list_b.y + 24.;
+        let row_h = if stacked { 32. } else { 42. };
+        let rows_h = (list_b.bottom() - rows_top - 22.).max(row_h);
+        let cap = (rows_h / row_h).floor().max(1.) as usize;
+        let mut rw = RowWindow::new(hits.len(), cap, app.list_scroll);
+        if let Some(pos) = hits.iter().position(|i| Some(*i) == app.selected) {
+            rw.reveal(pos);
+        }
+        app.list_scroll = rw.first();
+        let vis = rw.visible();
+
+        for (slot, idx) in vis.clone().enumerate() {
+            let id = hits[idx];
+            let r = app.rows.iter().find(|r| r.id == id).unwrap();
+            let y = rows_top + slot as f32 * row_h;
+            let b = area(list_b.x, y, list_b.w, row_h - 3.);
+            if app.selected == Some(id) || self.hot(b) {
+                self.shape(b, 7., if app.selected == Some(id) { SEL } else { CARD }, 0.);
+            }
+            if app.selected == Some(id) {
+                self.block(list_b.x, y + 6., 3., (row_h - 15.).max(14.), 1., LILAC);
+            }
+            let ty = if stacked { y + 5. } else { y + 10. };
+            self.txt(col_id_x, ty, col_id_w - 4., 13., 0, DIM, &r.id.to_string());
+            let name_txt = if r.pinned {
+                format!("★ {}", r.name)
+            } else {
+                r.name.clone()
+            };
+            self.txt(col_name_x, ty - 1., col_name_w, 14., 1, TEXT, &name_txt);
+            self.txt(col_ver_x, ty, col_ver_w, 13., 0, SOFT, &r.version.to_string());
+            let (st_label, st_col) = if r.problem.is_some() {
+                (crate::language::msg(crate::language::Msg::ViewStatusError), GOLD)
+            } else if r.update {
+                (crate::language::msg(crate::language::Msg::ViewStatusUpdate), MINT)
+            } else {
+                (crate::language::msg(crate::language::Msg::ViewStatusOk), DIM)
+            };
+            self.txt(col_stat_x, ty, col_stat_w, 12., 1, st_col, st_label);
+            self.hit(Row(id), b);
+        }
+
+        if app.rows.is_empty() {
+            self.txt(list_b.x + 6., rows_top + 12., list_b.w - 12., 16., 1, TEXT, crate::language::msg(crate::language::Msg::ViewYourLibraryIsEmpty));
+            self.txt(list_b.x + 6., rows_top + 44., list_b.w - 12., 13., 0, SOFT, crate::language::msg(crate::language::Msg::ViewAddAnExistingAppFolderOr));
+            self.txt(list_b.x + 6., rows_top + 68., list_b.w - 12., 13., 0, SOFT, crate::language::msg(crate::language::Msg::ViewInstallAnAppFromTheCatalog));
+            self.button_gated(
+                Catalog,
+                area(list_b.x + 6., rows_top + 104., 180., 38.),
+                crate::language::msg(crate::language::Msg::ViewCatalog),
+                0,
+                &app.gate_state(Catalog),
+            );
+        } else if hits.is_empty() {
+            self.txt(list_b.x + 6., rows_top + 12., list_b.w - 12., 15., 1, TEXT, crate::language::msg(crate::language::Msg::ViewNoMatches));
+            self.button_gated(
+                Clear,
+                area(list_b.x + 6., rows_top + 50., 180., 36.),
+                crate::language::msg(crate::language::Msg::ViewClearSearch),
+                0,
+                &app.gate_state(Clear),
+            );
+        }
+
+        if !hits.is_empty() {
+            let fy = list_b.bottom() - 20.;
+            if hits.len() > cap {
+                self.button(Turn(false), area(list_b.x, fy - 2., 28., 22.), "‹", 0);
+                self.button(Turn(true), area(list_b.x + 32., fy - 2., 28., 22.), "›", 0);
+                self.txt(
+                    list_b.x + 68.,
+                    fy + 1.,
+                    160.,
+                    12.,
+                    0,
+                    LILAC,
+                    &format!("{}–{} / {}", vis.start + 1, vis.end, hits.len()),
+                );
+            } else {
+                self.dot(list_b.x + 8., fy + 8., 3.2, MINT);
+                self.txt(
+                    list_b.x + 18.,
+                    fy + 1.,
+                    (list_b.w - 22.).max(80.),
+                    12.,
+                    0,
+                    DIM,
+                    crate::language::msg(crate::language::Msg::ViewUpdateAvailableFavorite),
+                );
+            }
+        }
+
+        // Right/bottom detail card.
+        self.shape(detail_b, 14., CARD, 0.);
+        let dx = detail_b.x + 18.;
+        let dw = (detail_b.w - 36.).max(200.);
+        let Some(r) = app.row() else {
+            self.txt(dx, detail_b.y + 24., dw, 19., 1, TEXT, crate::language::msg(crate::language::Msg::ViewSelectAnInstallation));
+            if detail_b.h >= 240. {
+                self.orbit(dx, detail_b.y + 108., dw, &app.rows[..app.rows.len().min(7)], None);
+            }
+            self.txt(
+                dx,
+                detail_b.y + if detail_b.h >= 240. { 184. } else { 64. },
+                dw,
+                14.,
+                0,
+                DIM,
+                if app.rows.is_empty() {
+                    crate::language::msg(crate::language::Msg::ViewAddAnAppToSeeIts)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewSelectAStarToSwitchInstallations)
+                },
+            );
+            return;
+        };
+
+        // Compact horizontal layout when stacked vertically at narrow viewport sizes.
+        if detail_b.h < 280. {
+            let mut dy = detail_b.y + 12.;
+            let pbtn_w = 108.;
+            let head_w = (dw - pbtn_w * 2. - 14.).max(100.);
+            self.txt(dx, dy, head_w, 12., 0, LILAC, app.shelf.title(&r.product));
+            self.txt(dx, dy + 15., head_w, 17., 1, TEXT, &r.name);
+            let px = dx + dw - pbtn_w * 2. - 6.;
+            self.button_gated(
+                PathInfo(r.id),
+                area(px, dy + 8., pbtn_w, 26.),
+                if app.show_full_path {
+                    crate::language::msg(crate::language::Msg::ViewHidePath)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewShowPath)
+                },
+                0,
+                &app.gate_state(PathInfo(r.id)),
+            );
+            self.button_gated(
+                CopyPath(r.id),
+                area(px + pbtn_w + 6., dy + 8., pbtn_w, 26.),
+                crate::language::msg(crate::language::Msg::ViewCopyPath),
+                0,
+                &app.gate_state(CopyPath(r.id)),
+            );
+            dy += 42.;
+
+            let full_path = display(&r.path);
+            if app.show_full_path {
+                let mut canvas = self.canvas(0);
+                let lines: Vec<_> = canvas
+                    .prepare(&full_path, 12., 16., Mode::Wrap(dw))
+                    .map(|t| t.plan().lines().take(2).map(|l| l.bytes()).collect())
+                    .unwrap_or_default();
+                drop(canvas);
+                if lines.is_empty() {
+                    self.txt(dx, dy, dw, 12., 0, SOFT, &full_path);
+                    dy += 18.;
+                } else {
+                    for range in lines {
+                        self.txt(dx, dy, dw, 12., 0, SOFT, &full_path[range]);
+                        dy += 16.;
+                    }
+                    dy += 2.;
+                }
+            } else {
+                self.txt(dx, dy, dw, 12., 0, SOFT, &full_path);
+                dy += 22.;
+            }
+            self.line(dx, dy, dw, LINE);
+            dy += 8.;
+
+            let btn_y = detail_b.bottom() - 46.;
+            if let Some(problem) = &r.problem {
+                self.txt(dx, dy, dw, 13., 1, GOLD, crate::language::msg(crate::language::Msg::ViewInstallationUnavailable));
+                self.txt(dx, dy + 18., dw, 12., 0, SOFT, problem);
+                let bw = (dw - 8.) * 0.5;
+                self.button_gated(
+                    Register,
+                    area(dx, btn_y, bw, 34.),
+                    crate::language::msg(crate::language::Msg::ViewLocateFolder),
+                    0,
+                    &app.gate_state(Register),
+                );
+                self.button_gated(
+                    Forget(r.id),
+                    area(dx + bw + 8., btn_y, bw, 34.),
+                    crate::language::msg(crate::language::Msg::ViewRemove),
+                    0,
+                    &app.gate_state(Forget(r.id)),
+                );
+                return;
+            }
+            let half = dw * 0.5;
+            self.txt(dx, dy, 66., 12., 0, DIM, crate::language::msg(crate::language::Msg::LibraryCurrent));
+            self.txt(dx + 68., dy - 1., (half - 74.).max(60.), 14., 1, TEXT, &r.version.to_string());
+            let fs_state = app.feed_state_for(&r.product);
+            let cand = app.candidate();
+            self.txt(dx + half, dy, 66., 12., 0, DIM, crate::language::msg(crate::language::Msg::ViewAvailable));
+            self.txt(
+                dx + half + 68.,
+                dy - 1.,
+                (half - 70.).max(60.),
+                14.,
+                1,
+                tone_color(fs_state.tone(cand.is_some())),
+                &cand.map_or_else(|| app.status_for(&r.product).into(), |o| o.version.to_string()),
+            );
+
+            let gap = 6.;
+            let w_launch = (dw * 0.21).floor();
+            let w_check = (dw * 0.23).floor();
+            let w_pin = (dw * 0.33).floor();
+            let w_rem = dw - w_launch - w_check - w_pin - gap * 3.;
+            let mut bx = dx;
+            self.button_gated(
+                Launch(r.id),
+                area(bx, btn_y, w_launch, 34.),
+                if LaunchMode::for_product(&r.product) == LaunchMode::Application {
+                    crate::language::msg(crate::language::Msg::ViewLaunch)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings)
+                },
+                if LaunchMode::for_product(&r.product) == LaunchMode::Application { GOLD } else { 0 },
+                &app.gate_state(Launch(r.id)),
+            );
+            bx += w_launch + gap;
+            self.button_gated(
+                Review(r.id),
+                area(bx, btn_y, w_check, 34.),
+                crate::language::msg(crate::language::Msg::LibraryCheck),
+                0,
+                &app.gate_state(Review(r.id)),
+            );
+            bx += w_check + gap;
+            self.button_gated(
+                Pin(r.id),
+                area(bx, btn_y, w_pin, 34.),
+                if r.pinned {
+                    crate::language::msg(crate::language::Msg::ViewUnfavorite)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewFavorite)
+                },
+                0,
+                &app.gate_state(Pin(r.id)),
+            );
+            bx += w_pin + gap;
+            self.button_gated(
+                Forget(r.id),
+                area(bx, btn_y, w_rem, 34.),
+                crate::language::msg(crate::language::Msg::ViewRemove),
+                0,
+                &app.gate_state(Forget(r.id)),
+            );
+            return;
+        }
+
+        let mut dy = detail_b.y + 16.;
+        let d_icon = app.shelf.icon(&r.product);
+        self.icon(dx, dy, 40., d_icon);
+        let title_x = if d_icon.is_some() { dx + 52. } else { dx };
+        self.txt(title_x, dy, dw - (title_x - dx), 13., 0, LILAC, app.shelf.title(&r.product));
+        self.txt(title_x, dy + 20., dw - (title_x - dx), 19., 1, TEXT, &r.name);
+        dy += 52.;
+
+        let full_path = display(&r.path);
+        if app.show_full_path {
+            let mut canvas = self.canvas(0);
+            let lines: Vec<_> = canvas
+                .prepare(&full_path, 13., 19., Mode::Wrap(dw))
+                .map(|t| t.plan().lines().take(4).map(|l| l.bytes()).collect())
+                .unwrap_or_default();
+            drop(canvas);
+            if lines.is_empty() {
+                self.txt(dx, dy, dw, 13., 0, SOFT, &full_path);
+                dy += 22.;
+            } else {
+                for range in lines {
+                    self.txt(dx, dy, dw, 13., 0, SOFT, &full_path[range]);
+                    dy += 19.;
+                }
+                dy += 4.;
+            }
+        } else {
+            self.txt(dx, dy, dw, 13., 0, SOFT, &full_path);
+            dy += 24.;
+        }
+
+        // Inline path toggle + copy + open folder (replaces pseudo-modal PathInfo view).
+        let avail_w = dw - 12.;
+        let w_show = (avail_w * 0.32).floor();
+        let w_copy = (avail_w * 0.24).floor();
+        let w_open = avail_w - w_show - w_copy;
+        self.button_gated(
+            PathInfo(r.id),
+            area(dx, dy, w_show, 26.),
+            if app.show_full_path {
+                crate::language::msg(crate::language::Msg::ViewHidePath)
+            } else {
+                crate::language::msg(crate::language::Msg::ViewShowPath)
+            },
+            0,
+            &app.gate_state(PathInfo(r.id)),
+        );
+        self.button_gated(
+            CopyPath(r.id),
+            area(dx + w_show + 6., dy, w_copy, 26.),
+            crate::language::msg(crate::language::Msg::ViewCopyShort),
+            0,
+            &app.gate_state(CopyPath(r.id)),
+        );
+        self.button_gated(
+            OpenFolder(r.id),
+            area(dx + w_show + w_copy + 12., dy, w_open, 26.),
+            crate::language::msg(crate::language::Msg::ViewOpenFolder),
+            0,
+            &app.gate_state(OpenFolder(r.id)),
+        );
+        dy += 38.;
+
+        let footer_y = detail_b.bottom() - 40.;
+        if !app.show_full_path && detail_b.h >= 370. && footer_y - dy >= 220. {
+            let first = app.rows.iter().position(|v| v.id == r.id).unwrap_or(0) / 7 * 7;
+            self.orbit(
+                dx,
+                dy + 12.,
+                dw,
+                &app.rows[first..(first + 7).min(app.rows.len())],
+                app.selected,
+            );
+            dy += 74.;
+        }
+
+        if let Some(problem) = &r.problem {
+            self.line(dx, dy, dw, LINE);
+            dy += 12.;
+            self.txt(dx, dy, dw, 15., 1, GOLD, crate::language::msg(crate::language::Msg::ViewInstallationUnavailable));
+            self.txt(dx, dy + 28., dw, 13., 0, SOFT, problem);
+            self.button_gated(
+                Register,
+                area(dx, footer_y - 50., dw, 38.),
+                crate::language::msg(crate::language::Msg::ViewLocateFolder),
+                0,
+                &app.gate_state(Register),
+            );
+            self.button_gated(
+                Forget(r.id),
+                area(dx, footer_y, dw, 28.),
+                crate::language::msg(crate::language::Msg::ViewRemove),
+                0,
+                &app.gate_state(Forget(r.id)),
+            );
+            return;
+        }
+
+        self.line(dx, dy, dw, LINE);
+        dy += 12.;
+        self.txt(dx, dy, 92., 13., 0, DIM, crate::language::msg(crate::language::Msg::LibraryCurrent));
+        self.txt(dx + 96., dy - 2., (dw - 96.).max(80.), 16., 1, TEXT, &r.version.to_string());
+        dy += 28.;
+        let fs_state = app.feed_state_for(&r.product);
+        let cand = app.candidate();
+        self.txt(dx, dy, 92., 13., 0, DIM, crate::language::msg(crate::language::Msg::ViewAvailable));
+        self.txt(
+            dx + 96.,
+            dy - 2.,
+            (dw - 96.).max(80.),
+            16.,
+            1,
+            tone_color(fs_state.tone(cand.is_some())),
+            &cand.map_or_else(|| app.status_for(&r.product).into(), |o| o.version.to_string()),
+        );
+
+        let sec_y = footer_y - 46.;
+        let pri_y = sec_y - 48.;
+        self.button_gated(
+            Launch(r.id),
+            area(dx, pri_y, dw, 40.),
+            if LaunchMode::for_product(&r.product) == LaunchMode::Application {
+                crate::language::msg(crate::language::Msg::ViewLaunch)
+            } else {
+                crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings)
+            },
+            if LaunchMode::for_product(&r.product) == LaunchMode::Application { GOLD } else { 0 },
+            &app.gate_state(Launch(r.id)),
+        );
+        let half = (dw - 8.) * 0.5;
+        self.button_gated(
+            Review(r.id),
+            area(dx, sec_y, half, 38.),
+            crate::language::msg(crate::language::Msg::LibraryCheck),
+            0,
+            &app.gate_state(Review(r.id)),
+        );
+        self.button_gated(
+            Pin(r.id),
+            area(dx + half + 8., sec_y, half, 38.),
+            if r.pinned {
+                crate::language::msg(crate::language::Msg::ViewUnfavorite)
+            } else {
+                crate::language::msg(crate::language::Msg::ViewFavorite)
+            },
+            0,
+            &app.gate_state(Pin(r.id)),
+        );
+        self.button_gated(
+            Forget(r.id),
+            area(dx, footer_y, dw, 28.),
+            crate::language::msg(crate::language::Msg::ViewRemove),
+            0,
+            &app.gate_state(Forget(r.id)),
+        );
+    }
+
+    fn plan(&mut self, a: &App) {
+        let (w, h) = (self.w, self.h);
+        let cw = (w - 80.).min(940.).max(660.);
+        let cx = ((w - cw) * 0.5).max(24.);
+        let compact = h < 600.;
+
+        self.brand(cx, if compact { 16. } else { 24. }, false);
+        self.txt(
+            cx + 158.,
+            if compact { 22. } else { 30. },
+            cw - 490.,
+            15.,
+            1,
+            SOFT,
+            if a.bundled.is_some() {
+                crate::language::msg(crate::language::Msg::ViewCurrentInstallation)
+            } else {
+                crate::language::msg(crate::language::Msg::NavLibrary)
+            },
+        );
+        self.button(
+            Language,
+            area(cx + cw - 332., if compact { 14. } else { 22. }, 128., 32.),
+            language::label(),
+            0,
+        );
+        self.txt(
+            cx + cw - 190.,
+            if compact { 22. } else { 30. },
+            190.,
+            13.,
+            1,
+            GOLD,
+            if !cfg!(feature = "rehearsal") {
+                "GitHub Releases  ·  x64"
+            } else {
+                crate::language::msg(crate::language::Msg::ViewTestWindows)
+            },
+        );
+        let rule_y = if compact { 58. } else { 74. };
+        self.line(cx, rule_y, cw, LINE);
+
+        let title_y = if compact { 70. } else { 92. };
+        self.txt(
+            cx,
+            title_y,
+            (cw - 460.).max(180.),
+            25.,
+            1,
+            TEXT,
+            if a.done {
+                crate::language::msg(crate::language::Msg::ViewUpdateComplete)
+            } else if a.busy {
+                crate::language::msg(crate::language::Msg::ViewUpdating)
+            } else {
+                crate::language::msg(crate::language::Msg::PlanTitle)
+            },
+        );
+        let id = a.row().map_or("", |r| r.product.as_str());
+        let icon = a.shelf.icon(id);
+        let left = if icon.is_some() { cx + 76. } else { cx };
+        let prod_y = if compact { 118. } else { 146. };
+        self.icon(cx, prod_y + 4., 56., icon);
+        self.txt(left, prod_y, cw - (left - cx) - 270., 24., 2, TEXT, a.shelf.title(id));
+
+        if let Some(r) = a.row() {
+            let path_y = if compact { 150. } else { 184. };
+            let ch_y = if compact { 68. } else { 90. };
+            let pv_y = if compact { 144. } else { 178. };
+            let card_y = if compact { 188. } else { 232. };
+            let card_h = if compact { 98. } else { 118. };
+            let label_y = card_y + if compact { 14. } else { 18. };
+            let ver_y = card_y + if compact { 44. } else { 50. };
+            let arc_y = card_y + if compact { 66. } else { 80. };
+            let info_y = if compact { 300. } else { 372. };
+            let sub_y = if compact { 326. } else { 404. };
+            let act_y = (h - 140.).clamp(354., (h - 140.).max(354.));
+
+            self.txt(left, path_y, cw - (left - cx) - 270., 14., 0, LILAC, &display(&r.path));
+            let ch_x = cx + cw - 456.;
+            for (c, off_x, bw, t) in [
+                (Channel::Stable, 0., 88., crate::language::msg(crate::language::Msg::ViewStable)),
+                (Channel::Preview, 94., 170., crate::language::msg(crate::language::Msg::PlanIncludePreviews)),
+                (Channel::Manual, 270., 112., crate::language::msg(crate::language::Msg::ViewManual)),
+            ] {
+                self.button_gated(
+                    SetChannel(c),
+                    area(ch_x + off_x, ch_y, bw, 36.),
+                    t,
+                    if r.channel == c { LILAC } else { 0 },
+                    &a.gate_state(SetChannel(c)),
+                );
+            }
+            self.button_gated(
+                Reload,
+                area(cx + cw - 68., ch_y, 68., 36.),
+                crate::language::msg(crate::language::Msg::ViewRetry),
+                0,
+                &a.gate_state(Reload),
+            );
+            let pv_x = cx + cw - 252.;
+            self.button_gated(PickVersion(false), area(pv_x, pv_y, 44., 34.), "‹", 0, &a.gate_state(PickVersion(false)));
+            self.button_gated(
+                Recommended,
+                area(pv_x + 50., pv_y, 152., 34.),
+                if a.manual.is_some() {
+                    crate::language::msg(crate::language::Msg::ViewUseSuggested)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewSuggested)
+                },
+                0,
+                &a.gate_state(Recommended),
+            );
+            self.button_gated(PickVersion(true), area(pv_x + 208., pv_y, 44., 34.), "›", 0, &a.gate_state(PickVersion(true)));
+
+            self.block(cx, card_y, cw, card_h, 14., CARD);
+            let next = a.candidate();
+            self.txt(cx + 28., label_y, 240., 14., 0, SOFT, crate::language::msg(crate::language::Msg::ViewInstalledVersion));
+            self.txt(cx + 28., ver_y, 260., 26., 1, TEXT, &r.version.to_string());
+            let rx = cx + cw - 270.;
+            self.txt(
+                rx,
+                label_y,
+                245.,
+                14.,
+                0,
+                SOFT,
+                if next.is_some() {
+                    crate::language::msg(crate::language::Msg::ViewTargetVersion)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewReleaseStatus)
+                },
+            );
+            self.txt(
+                rx,
+                ver_y,
+                245.,
+                26.,
+                1,
+                tone_color(a.feed_state_for(&r.product).tone(next.is_some())),
+                &next.map_or_else(|| a.status_for(&r.product).into(), |o| o.version.to_string()),
+            );
+
+            let arc_x = cx + 270.;
+            let arc_w = (rx - 20. - arc_x).max(120.);
+            for k in 0..arc_w as usize {
+                let t = k as f32 / arc_w;
+                self.dot(arc_x + k as f32, arc_y - 28. * (t * std::f32::consts::PI).sin(), 0.9, mix(0x705a8f, GOLD, t));
+            }
+            self.dot(arc_x, arc_y, 4.5, LILAC);
+            self.star(arc_x + arc_w, arc_y, 9., GOLD);
+
+            if let Some(o) = next {
+                let older = o.version < r.version;
+                self.txt(
+                    cx,
+                    info_y,
+                    cw,
+                    15.,
+                    1,
+                    GOLD,
+                    &format!(
+                        "{}   /   {:.1} MB   ·   {}",
+                        if o.prerelease {
+                            crate::language::msg(crate::language::Msg::ViewPreRelease)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewStable)
+                        },
+                        o.megabytes(),
+                        if older {
+                            crate::language::msg(crate::language::Msg::ViewDowngradeSettingsMayBeIncompatible)
+                        } else if a.manual.is_some() {
+                            crate::language::msg(crate::language::Msg::ViewThisChoiceAppliesOnlyOnce)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewReviewTheChangesBeforeApplying)
+                        }
+                    ),
+                );
+                let managed = LaunchMode::for_product(id) == LaunchMode::AgentLink;
+                let restart = !managed && a.origin.as_ref().is_some_and(|p| p.running());
+                self.txt(
+                    cx,
+                    sub_y,
+                    cw,
+                    14.,
+                    0,
+                    SOFT,
+                    if managed {
+                        crate::language::msg(crate::language::Msg::ViewPauseIntakeAndStopTheService)
+                    } else if restart {
+                        if id == portable::PRODUCT {
+                            crate::language::msg(crate::language::Msg::ViewCloseTheGameUnpmWillAsk)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewUnpmWillAskTheAppTo)
+                        }
+                    } else if id == portable::PRODUCT {
+                        crate::language::msg(crate::language::Msg::ViewCloseTheGameAndThisCopy)
+                    } else {
+                        crate::language::msg(crate::language::Msg::ViewCloseTheAppOnlyTheSelected)
+                    },
+                );
+
+                let accept_gate = a.gate_state(Accept(r.id));
+                let action = area(cx + cw - 278., act_y, 278., 50.);
+                let text = if older && restart {
+                    crate::language::msg(crate::language::Msg::ViewDowngradeAndRestart)
+                } else if older {
+                    crate::language::msg(crate::language::Msg::ViewDowngrade)
+                } else if restart {
+                    crate::language::msg(crate::language::Msg::PlanUpdateRestart)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewUpdateThisCopy)
+                };
+                if !a.busy {
+                    let b = area(cx, act_y + 6., 385., 36.);
+                    self.shape(
+                        area(cx + 1., act_y + 13., 21., 21.),
+                        5.,
+                        if a.ack { GOLD } else { LILAC },
+                        if a.ack { 0. } else { 1.5 },
+                    );
+                    if a.ack {
+                        self.center(area(cx + 1., act_y + 13., 21., 21.), 15., BG, "✓")
+                    }
+                    self.txt(
+                        cx + 32.,
+                        act_y + 12.,
+                        340.,
+                        15.,
+                        1,
+                        if self.hot(b) { GOLD } else { TEXT },
+                        if older {
+                            crate::language::msg(crate::language::Msg::ViewIUnderstandTheDowngrade)
+                        } else if o.prerelease {
+                            crate::language::msg(crate::language::Msg::ViewUseThisPreRelease)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewUseThisStableRelease)
+                        },
+                    );
+                    self.hit(Ack, b);
+                }
+                self.button_gated(Accept(r.id), action, text, GOLD, &accept_gate);
+                if let Some(reason) = accept_gate.reason() {
+                    self.txt(cx, act_y + 52., cw - 290., 13., 0, DIM, reason);
+                }
+            } else {
+                self.txt(
+                    cx,
+                    info_y + 6.,
+                    cw - 290.,
+                    16.,
+                    0,
+                    SOFT,
+                    if let Some(error) = &r.problem {
+                        error.as_str()
+                    } else if a.fetching {
+                        crate::language::msg(crate::language::Msg::ViewCheckingReleases)
+                    } else if a.feed_error.is_some() {
+                        crate::language::msg(crate::language::Msg::ViewCouldNotRetrieveReleases)
+                    } else if a.feed_id != r.product {
+                        crate::language::msg(crate::language::Msg::ManagerUnverified)
+                    } else if a.offers.is_empty() {
+                        crate::language::msg(crate::language::Msg::ViewNoUnpmPackageIsAvailableYet)
+                    } else if r.channel == Channel::Manual {
+                        crate::language::msg(crate::language::Msg::ViewManualModeUseTheArrowsTo)
+                    } else {
+                        crate::language::msg(crate::language::Msg::ViewNoNewerReleaseOnThisChannel)
+                    },
+                );
+                if !a.done
+                    && a.origin.is_none()
+                    && r.problem.is_none()
+                    && LaunchMode::for_product(&r.product) == LaunchMode::Application
+                {
+                    self.button_gated(
+                        Launch(r.id),
+                        area(cx + cw - 274., act_y, 274., 48.),
+                        crate::language::msg(crate::language::Msg::PlanLaunch),
+                        GOLD,
+                        &a.gate_state(Launch(r.id)),
+                    );
+                }
+            }
+        }
+
+        self.line(cx, h - 66., cw, LINE);
+        self.button_gated(
+            Back,
+            area(cx, h - 54., 168., 44.),
+            if a.bundled.is_some() {
+                crate::language::msg(crate::language::Msg::ViewClose)
+            } else {
+                crate::language::msg(crate::language::Msg::PlanBack)
+            },
+            0,
+            &a.gate_state(Back),
+        );
+    }
+}
+
+pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
+    let mut fonts = app.fonts.take().unwrap();
+    let (w, h) = (app.win_w, app.win_h);
+    let mut p = Sheet {
+        data: buf,
+        stride,
+        w,
+        h,
+        z: app.scale,
+        off: app.offset,
+        fonts: &mut fonts,
+        buttons: vec![],
+        mouse: app.pos,
+        focus: app.focus,
+        down: app.pressed,
+    };
+
+    if let Some(task) = &app.pending {
+        let cw = (w - 80.).min(940.).max(640.);
+        let cx = ((w - cw) * 0.5).max(24.);
+        let (title, action, help, v) = match &task.intent {
+            Intent::New(o) => (
+                crate::language::msg(crate::language::Msg::ViewConfirmInstallLocation),
+                crate::language::msg(crate::language::Msg::ViewInstall),
+                if o.prerelease {
+                    crate::language::msg(crate::language::Msg::ViewInstallThisPreviewAndIncludeFuture)
+                } else if app.install_channel == Channel::Preview {
+                    crate::language::msg(crate::language::Msg::ViewInstallStableAndIncludeFuturePre)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewInstallStableInANewFolder)
+                },
+                &o.version,
+            ),
+            Intent::Migrate(o) => (
+                crate::language::msg(crate::language::Msg::ViewUpdateUnvet210In),
+                crate::language::msg(crate::language::Msg::ViewBackUpAndMigrate),
+                if o.prerelease {
+                    crate::language::msg(crate::language::Msg::ViewPreviewCloseUnvetAndTheGame)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewStableCloseUnvetAndTheGame)
+                },
+                &o.version,
+            ),
+            Intent::Register(m) => (
+                crate::language::msg(crate::language::Msg::ViewAddPortableInstallation),
+                crate::language::msg(crate::language::Msg::ViewVerifyAndAdd),
+                crate::language::msg(crate::language::Msg::ViewChooseATrustedFolderUnpmChecks),
+                &m.version,
+            ),
+            Intent::Forget(e) => (
+                crate::language::msg(crate::language::Msg::ViewRemoveFromLibrary),
+                crate::language::msg(crate::language::Msg::ViewRemove),
+                crate::language::msg(crate::language::Msg::ViewOnlyTheLibraryEntryWillBe),
+                &e.version,
+            ),
+        };
+        p.brand(cx, 24., false);
+        p.txt(cx + 160., 31., cw - 180., 15., 1, LILAC, crate::language::msg(crate::language::Msg::ViewWorkshopWindowsX64));
+        p.line(cx, 74., cw, LINE);
+        let id = match &task.intent {
+            Intent::New(o) | Intent::Migrate(o) => &o.policy.id,
+            Intent::Register(m) => &m.id,
+            Intent::Forget(e) => &e.product,
+        };
+        p.icon(cx + 12., 104., 56., app.shelf.icon(id));
+        p.txt(cx + 88., 98., cw - 100., 26., 1, TEXT, title);
+        p.txt(cx + 88., 138., cw - 100., 16., 1, GOLD, &format!("{}   /   {v}", app.shelf.title(id)));
+        let card_h = (h - 290.).clamp(180., 260.);
+        p.block(cx, 188., cw, card_h, 14., CARD);
+        let is_new = matches!(task.intent, Intent::New(_));
+        p.txt(
+            cx + 24.,
+            206.,
+            if is_new { cw - 230. } else { cw - 48. },
+            14.,
+            1,
+            LILAC,
+            crate::language::msg(crate::language::Msg::ViewTargetFolder),
+        );
+        if is_new {
+            p.button(
+                ChangeFolder,
+                area(cx + cw - 196., 198., 172., 30.),
+                crate::language::msg(crate::language::Msg::ViewChangeFolder),
+                0,
+            );
+        }
+        let path = display(&task.path);
+        let mut canvas = p.canvas(0);
+        let lines = canvas
+            .prepare(&path, 14., 23., Mode::Wrap(cw - 48.))
+            .map(|text| text.plan().lines().map(|line| line.bytes()).collect::<Vec<_>>());
+        drop(canvas);
+        let Ok(lines) = lines else {
+            p.txt(cx + 24., 236., cw - 48., 15., 1, GOLD, crate::language::msg(crate::language::Msg::ViewCannotDisplayThisPathChooseThe));
+            p.button(Cancel, area(cx, h - 68., 184., 46.), crate::language::msg(crate::language::Msg::ViewBackEsc), 0);
+            app.regions = p.buttons;
+            app.fonts = Some(fonts);
+            return;
+        };
+        let per_page = ((card_h - 54.) / 23.).floor().max(3.) as usize;
+        for (i, line) in lines.iter().skip(task.page * per_page).take(per_page).enumerate() {
+            p.txt(cx + 24., 236. + i as f32 * 23., cw - 48., 14., 0, TEXT, &path[line.clone()]);
+        }
+        p.txt(cx + 4., 188. + card_h + 18., cw - 8., 15., 0, SOFT, help);
+        p.button(Cancel, area(cx, h - 68., 184., 46.), crate::language::msg(crate::language::Msg::ViewBackEsc), 0);
+        let pages = lines.len().div_ceil(per_page);
+        if pages > 1 {
+            p.txt(cx + 210., h - 56., 100., 15., 1, SOFT, &format!("{} / {}", task.page + 1, pages));
+            if task.page > 0 {
+                p.button(PathPage(task.page - 1), area(cx + cw - 480., h - 68., 160., 46.), crate::language::msg(crate::language::Msg::ViewPrevious), 0);
+            }
+        }
+        if task.page + 1 < pages {
+            p.button(PathPage(task.page + 1), area(cx + cw - 294., h - 68., 294., 46.), crate::language::msg(crate::language::Msg::ViewMoreOfPath), LILAC);
+        } else {
+            p.button(Confirm, area(cx + cw - 294., h - 68., 294., 46.), action, GOLD);
+        }
+    } else if app.photo {
+        let b = p.area(28., 20., w - 56., h - 98.);
+        if let Some(m) = app.shelf.shot(app.catalog_id()) {
+            media::image(&mut p.canvas(0), b, m, app.scale);
+        }
+        p.txt(32., h - 60., w - 250., 19., 1, TEXT, app.shelf.title(app.catalog_id()));
+        p.button(Photo, area(w - 208., h - 68., 180., 44.), crate::language::msg(crate::language::Msg::ViewCloseEsc), 0);
+    } else if app.details {
+        p.txt(44., 40., w - 88., 26., 1, GOLD, crate::language::msg(crate::language::Msg::ViewDetails));
+        let full = app.details_text();
+        let wrap_w = (w - 88.).max(320.);
+        let max_lines = ((h - 178.) / 23.).floor().max(6.) as usize;
+        let mut row_i = 0usize;
+        for para in full.split('\n') {
+            if row_i >= max_lines {
+                break;
+            }
+            if para.is_empty() {
+                row_i += 1;
+                continue;
+            }
+            let sanitized: String = para
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let mut canvas = p.canvas(0);
+            let ranges = canvas
+                .prepare(&sanitized, 14., 23., Mode::Wrap(wrap_w))
+                .map(|prepared| {
+                    prepared
+                        .plan()
+                        .lines()
+                        .take(max_lines - row_i)
+                        .map(|l| l.bytes())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            drop(canvas);
+            if ranges.is_empty() {
+                p.txt(44., 88. + row_i as f32 * 23., wrap_w + 8., 14., 0, TEXT, &sanitized);
+                row_i += 1;
+            } else {
+                for range in ranges {
+                    p.txt(44., 88. + row_i as f32 * 23., wrap_w + 8., 14., 0, TEXT, &sanitized[range]);
+                    row_i += 1;
+                }
+            }
+        }
+        p.button(Copy, area(44., h - 68., 218., 44.), crate::language::msg(crate::language::Msg::ViewCopyAll), LILAC);
+        p.button(Details, area(w - 228., h - 68., 184., 44.), crate::language::msg(crate::language::Msg::ViewBackEsc), 0);
+    } else {
+        if app.page != Page::Update {
+            p.menu(app);
+        }
+        match app.page {
+            Page::Catalog => p.catalog(app),
+            Page::Library => p.library(app),
+            Page::Update => p.plan(app),
+        }
+        let (bar_text, bar_is_warn) = if !app.notice.is_empty() {
+            (app.notice.clone(), false)
+        } else if let Some(error) = &app.feed_error {
+            (
+                crate::language::format(
+                    crate::language::Msg::ReleaseFetchError,
+                    &[("error", &error.to_string())],
+                ),
+                true,
+            )
+        } else if app.page == Page::Catalog && !app.shelf.message().is_empty() {
+            (app.shelf.message().to_owned(), true)
+        } else {
+            (String::new(), false)
+        };
+        let (bx, by, bw, bh) = if app.page == Page::Update {
+            let cw = (w - 80.).min(940.).max(660.);
+            let cx = ((w - cw) * 0.5).max(24.);
+            (cx + 184., h - 54., cw - 184., 44.)
+        } else {
+            (244., h - 54., (w - 244. - 24.).max(400.), 44.)
+        };
+        if !bar_text.is_empty() || !app.history.is_empty() {
+            p.block(bx, by, bw, bh, 8., CARD);
+            if !bar_text.is_empty() {
+                p.txt(
+                    bx + 12.,
+                    by + 12.,
+                    (bw - 122.).max(80.),
+                    14.,
+                    0,
+                    if bar_is_warn { GOLD } else { SOFT },
+                    &bar_text,
+                );
+            }
+            p.button_gated(
+                Details,
+                area(bx + bw - 98., by + 6., 88., bh - 12.),
+                if app.notice.is_empty() {
+                    crate::language::msg(crate::language::Msg::ViewHistoryButton)
+                } else {
+                    crate::language::msg(crate::language::Msg::ViewMoreDetails)
+                },
+                0,
+                &app.gate_state(Details),
+            );
+        }
+    }
+
+    if app.busy {
+        p.buttons.clear()
+    }
+    app.regions = p.buttons;
+    app.fonts = Some(fonts);
+}

@@ -1,0 +1,253 @@
+//! Per-user discovery cache. Product bindings survive disappearance from search.
+use crate::{
+    catalog::{self, Entry, Media},
+    portable::{self, PRODUCT, REPO},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub id: String,
+    pub repo: String,
+    pub executable: String,
+    pub files: Vec<String>,
+}
+impl Policy {
+    pub fn for_id(id: &str) -> Result<Self> {
+        ensure!(
+            id != "un-packagemanager",
+            crate::language::msg(crate::language::Msg::DiagnosticUnpmHasADedicatedUpdatePath)
+        );
+        if id == PRODUCT {
+            return Ok(Self {
+                id: id.into(),
+                repo: REPO.into(),
+                executable: "unvet-desktop.exe".into(),
+                files: portable::product_files(false)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            });
+        }
+        ensure!(
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidProduct)
+        );
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+            .join("UNPackageManager/catalog-v1");
+        ensure!(
+            dir.is_absolute(),
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidCatalogPath)
+        );
+        let e: Entry =
+            serde_json::from_slice(&read(&dir.join(format!("binding-{id}.json")), 1 << 20)?)?;
+        ensure!(
+            e.product.id == id,
+            crate::language::msg(crate::language::Msg::StoreProductRegistrationMismatch)
+        );
+        policy(&e)
+    }
+    pub fn files(&self, web: bool) -> Vec<&str> {
+        if self.id == PRODUCT && web {
+            portable::product_files(true).to_vec()
+        } else {
+            self.files.iter().map(String::as_str).collect()
+        }
+    }
+}
+fn policy(e: &Entry) -> Result<Policy> {
+    let p = &e.product;
+    p.validate()?;
+    p.check_origin(&e.repo)?;
+    ensure!(
+        e.repository_id != 0 && catalog::repo_ok(&e.repo),
+        crate::language::msg(crate::language::Msg::DiagnosticInvalidRepository)
+    );
+    let spec = p.platform.windows.as_ref().context(crate::language::msg(
+        crate::language::Msg::DiagnosticNoWindowsPackage,
+    ))?;
+    let mut files = spec.files.clone();
+    files.sort();
+    let result = Policy {
+        id: p.id.clone(),
+        repo: e.repo.clone(),
+        executable: spec.executable.clone(),
+        files,
+    };
+    if p.id == PRODUCT || e.repo == REPO {
+        let mut fixed = Policy::for_id(PRODUCT)?;
+        fixed.files.sort();
+        ensure!(
+            result == fixed,
+            crate::language::msg(crate::language::Msg::StoreUnvetReleaseRequirementsChanged)
+        );
+    }
+    Ok(result)
+}
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(
+        portable::regular(path)?,
+        crate::language::msg(crate::language::Msg::DiagnosticMissingFile)
+    );
+    let mut b = vec![];
+    fs::File::open(path)?.take(limit + 1).read_to_end(&mut b)?;
+    ensure!(
+        b.len() as u64 <= limit,
+        crate::language::msg(crate::language::Msg::DiagnosticFileTooLarge)
+    );
+    Ok(b)
+}
+fn save(path: &Path, data: &[u8]) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    f.write_all(data)?;
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    Ok(())
+}
+pub struct Store {
+    dir: PathBuf,
+    #[cfg(not(feature = "rehearsal"))]
+    agent: ureq::Agent,
+}
+impl Store {
+    pub fn open(base: &Path) -> Result<Self> {
+        let dir = base.join("catalog-v1");
+        fs::create_dir_all(&dir)?;
+        ensure!(
+            dir.is_absolute() && portable::directory(&dir)?,
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidCache)
+        );
+        Ok(Self {
+            dir,
+            #[cfg(not(feature = "rehearsal"))]
+            agent: ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(15)))
+                .build()
+                .into(),
+        })
+    }
+    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>> {
+        #[cfg(feature = "rehearsal")]
+        {
+            let root = self.dir.parent().unwrap().parent().unwrap();
+            ensure!(
+                root.join("atelier-v1.trial").is_file(),
+                "isolation required"
+            );
+            if url.starts_with("https://api.github.com/search/") {
+                return read(&root.join("catalog/search.json"), max);
+            }
+            let path = url
+                .strip_prefix("https://raw.githubusercontent.com/usagi/")
+                .context("trial url")?;
+            return read(&root.join("catalog").join(path), max);
+        }
+        #[cfg(not(feature = "rehearsal"))]
+        {
+            let mut r = self
+                .agent
+                .get(url)
+                .header("User-Agent", "UNPackageManager")
+                .call()?;
+            ensure!(r.status() == 200, "catalog HTTP {}", r.status());
+            Ok(r.body_mut().with_config().limit(max).read_to_vec()?)
+        }
+    }
+    fn index(&self) -> PathBuf {
+        self.dir.join("index.json")
+    }
+    pub fn cached(&self) -> Result<Vec<Entry>> {
+        let entries: Vec<Entry> = serde_json::from_slice(&read(&self.index(), 16 << 20)?)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for e in &entries {
+            let binding: Entry = serde_json::from_slice(&read(
+                &self.dir.join(format!("binding-{}.json", policy(e)?.id)),
+                1 << 20,
+            )?)?;
+            ensure!(
+                ids.insert(&e.product.id)
+                    && e.repository_id == binding.repository_id
+                    && policy(e)? == policy(&binding)?,
+                crate::language::msg(crate::language::Msg::StoreProductRegistrationChanged)
+            );
+        }
+        Ok(entries)
+    }
+    pub fn fresh(&self) -> bool {
+        self.index()
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d < Duration::from_secs(86400))
+    }
+    pub fn refresh(&self) -> Result<Vec<Entry>> {
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join("refresh.lock"))?;
+        lock.try_lock().context(crate::language::msg(
+            crate::language::Msg::StoreAnotherUnpmInstanceIsUpdating,
+        ))?;
+        let mut entries = catalog::discover(|url, m| self.get(url, m))?;
+        entries.retain(|e| e.product.platform.windows.is_some());
+        let bytes = serde_json::to_vec(&entries)?;
+        ensure!(
+            bytes.len() <= 16 << 20,
+            crate::language::msg(crate::language::Msg::DiagnosticCatalogTooLarge)
+        );
+        let mut additions = Vec::new();
+        for e in &entries {
+            let p = policy(e)?;
+            let path = self.dir.join(format!("binding-{}.json", p.id));
+            if portable::regular(&path)? {
+                let old: Entry = serde_json::from_slice(&read(&path, 1 << 20)?)?;
+                ensure!(
+                    old.repository_id == e.repository_id && policy(&old)? == p,
+                    crate::language::msg(
+                        crate::language::Msg::StoreReleaseRequirementsForTheRegisteredProduct
+                    )
+                );
+            } else {
+                additions.push((path, serde_json::to_vec(e)?));
+            }
+        }
+        for (path, data) in additions {
+            save(&path, &data)?;
+        }
+        save(&self.index(), &bytes)?;
+        Ok(entries)
+    }
+    pub fn image(&self, e: &Entry, m: &Media) -> Result<Vec<u8>> {
+        let path = self.dir.join(format!("{}.png", m.sha256));
+        if let Ok(b) = read(&path, catalog::MAX_IMAGE)
+            && m.verify(&b).is_ok()
+        {
+            return Ok(b);
+        }
+        let b = self.get(
+            &format!(
+                "https://raw.githubusercontent.com/{}/HEAD/{}",
+                e.repo, m.path
+            ),
+            catalog::MAX_IMAGE,
+        )?;
+        m.verify(&b)?;
+        save(&path, &b)?;
+        Ok(b)
+    }
+}

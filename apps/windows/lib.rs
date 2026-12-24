@@ -1,0 +1,19 @@
+//! Window-independent UNVET packaging and update operations.
+#[path = "channels.rs"]
+pub mod channels;
+#[path = "package_io.rs"]
+pub mod portable;
+
+pub mod legacy;
+
+pub mod catalog;
+pub mod self_update;
+pub mod store;
+
+#[cfg(windows)]
+pub mod supervisor;
+
+pub mod language;
+
+#[path = "../linux/remote_ssh.rs"]
+pub mod remote_ssh;

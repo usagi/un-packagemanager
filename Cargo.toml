@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/un-packagemanager", "crates/unpm-build", "crates/core"]
+resolver = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+

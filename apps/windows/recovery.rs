@@ -1,0 +1,469 @@
+//! A durable per-placement journal, also discoverable from standalone UNPM.
+use super::*;
+use std::io::Write;
+
+fn default_id() -> String {
+    PRODUCT.into()
+}
+const PLAN: &str = "plan-v2.json";
+const BACKUP: &str = ".unpm-backup-2.1.0";
+type Files = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    #[serde(default = "default_id")]
+    product: String,
+    root: PathBuf,
+    before: Files,
+    after: Files,
+    keep_manager: bool,
+}
+
+fn home() -> Result<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?);
+    ensure!(
+        path.is_absolute(),
+        crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryRecordLocation)
+    );
+    Ok(path.join("UNPackageManager/recovery-v2"))
+}
+fn checked(root: &Path) -> Result<PathBuf> {
+    ensure!(
+        root.is_absolute() && root.file_name().is_some(),
+        crate::language::msg(crate::language::Msg::RecoveryInvalidAppFolder)
+    );
+    for p in root.ancestors() {
+        ensure!(
+            directory(p)?,
+            crate::language::msg(crate::language::Msg::RecoveryAppFolderMissing)
+        );
+    }
+    Ok(root.canonicalize()?)
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn ticket(bytes: &[u8]) -> Result<PathBuf> {
+    Ok(home()?.join(format!("{}.json", digest(bytes))))
+}
+
+fn read_plan(path: &Path) -> Result<(Vec<u8>, Plan)> {
+    ensure!(
+        regular(path)? && path.metadata()?.len() <= 65536,
+        crate::language::msg(crate::language::Msg::RecoveryCheckTheRecoveryRecord)
+    );
+    let data = fs::read(path)?;
+    let p: Plan = serde_json::from_slice(&data)?;
+    let policy = Policy::for_id(&p.product)?;
+    ensure!(!p.legacy() || p.product == PRODUCT, "invalid migration");
+    for (files, legacy) in [(&p.before, p.legacy()), (&p.after, false)] {
+        let web = files.contains_key(WEB_DLL);
+        let names = policy.files(web);
+        ensure!(
+            files.len() == names.len() + if legacy { 0 } else { 2 }
+                && names.iter().all(|n| files.contains_key(*n))
+                && (if legacy {
+                    web
+                } else {
+                    files.contains_key(META) && files.contains_key(MANAGER)
+                })
+                && files
+                    .values()
+                    .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
+        );
+    }
+    ensure!(
+        !p.keep_manager || (!p.legacy() && p.before[MANAGER] == p.after[MANAGER]),
+        crate::language::msg(crate::language::Msg::RecoveryInvalidUnpmRecoveryData)
+    );
+    Ok((data, p))
+}
+
+fn durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = File::create_new(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[allow(unexpected_cfgs)]
+fn pause(point: &str) {
+    #[cfg(feature = "rehearsal")]
+    if std::env::var("UNPM_PAUSE_AT").as_deref() == Ok(point) {
+        println!("PAUSED {point}");
+        std::io::stdout().flush().expect("pause");
+        loop {
+            std::thread::park();
+        }
+    }
+    let _ = point;
+}
+
+fn matches_file(path: &Path, h: &str) -> Result<bool> {
+    if !regular(path)? {
+        return Ok(false);
+    }
+    ensure!(
+        hash(path)? == h,
+        crate::language::format(
+            crate::language::Msg::PreservedFile,
+            &[("path", &path.display().to_string())]
+        )
+    );
+    Ok(true)
+}
+fn verify_set(dir: &Path, files: &Files) -> Result<()> {
+    ensure!(
+        directory(dir)?,
+        crate::language::msg(crate::language::Msg::RecoveryRecoveryDestinationMissing)
+    );
+    for (n, h) in files {
+        ensure!(
+            matches_file(&dir.join(n), h)?,
+            crate::language::format(
+                crate::language::Msg::MissingRecovery,
+                &[("name", &n.to_string())]
+            )
+        );
+    }
+    Ok(())
+}
+fn inspect_dir(dir: &Path, files: &Files) -> Result<()> {
+    ensure!(
+        directory(dir)?,
+        crate::language::msg(crate::language::Msg::RecoveryBackupFolderMissing)
+    );
+    for f in fs::read_dir(dir)? {
+        let f = f?;
+        let name = f.file_name();
+        let h = name
+            .to_str()
+            .and_then(|n| files.get(n))
+            .context(crate::language::msg(
+                crate::language::Msg::RecoveryUnknownBackupDataPreserved,
+            ))?;
+        ensure!(
+            matches_file(&f.path(), h)?,
+            crate::language::msg(crate::language::Msg::RecoveryBackupFileMissing)
+        );
+    }
+    Ok(())
+}
+fn metadata(files: &mut Files, dir: &Path) -> Result<()> {
+    files.insert(META.into(), hash(&dir.join(META))?);
+    Ok(())
+}
+
+impl Plan {
+    fn legacy(&self) -> bool {
+        !self.before.contains_key(META)
+    }
+    fn skip(&self, n: &str) -> bool {
+        self.keep_manager && n == MANAGER
+    }
+
+    // Validate the whole move set before touching a possibly interrupted placement.
+    fn rollback(&self, old: &Path, new: &Path) -> Result<()> {
+        let mut undo = Vec::new();
+        let mut restore = Vec::new();
+        let policy = Policy::for_id(&self.product)?;
+        for name in policy.files(true).into_iter().chain([MANAGER, META]) {
+            let dst = self.root.join(name);
+            let saved = old.join(name);
+            let staged = new.join(name);
+            if self.skip(name) {
+                ensure!(
+                    !regular(&saved)?
+                        && !regular(&staged)?
+                        && matches_file(&dst, &self.before[name])?,
+                    crate::language::msg(crate::language::Msg::RecoveryUnpmHasChanged)
+                );
+                continue;
+            }
+            let backed = regular(&saved)?;
+            if backed {
+                restore.push(name);
+            }
+            if self.before.contains_key(name) && !backed {
+                ensure!(
+                    matches_file(&dst, &self.before[name])?,
+                    crate::language::format(
+                        crate::language::Msg::MissingOriginal,
+                        &[("name", &name.to_string())]
+                    )
+                );
+            } else if regular(&dst)? {
+                let h = self.after.get(name).context(crate::language::msg(
+                    crate::language::Msg::RecoveryUnmanagedFilePreserved,
+                ))?;
+                ensure!(
+                    !regular(&staged)? && matches_file(&dst, h)?,
+                    crate::language::format(
+                        crate::language::Msg::DestinationExists,
+                        &[("name", &name.to_string())]
+                    )
+                );
+                undo.push(name);
+            }
+        }
+        for name in undo {
+            move_new(&self.root.join(name), &new.join(name))?;
+        }
+        for (i, name) in restore.into_iter().enumerate() {
+            move_new(&old.join(name), &self.root.join(name))?;
+            pause(&format!("restore:{}", i + 1));
+        }
+        verify_set(&self.root, &self.before)
+    }
+}
+
+pub(crate) fn run(
+    root: &Path,
+    mut before: Files,
+    next: &Manifest,
+    stage: tempfile::TempDir,
+    after: impl Fn(usize) -> Result<()>,
+) -> Result<()> {
+    let root = checked(root)?;
+    let tx = root.join(PENDING);
+    let new = stage.path().join("new");
+    let mut after_files = next.files.clone();
+    metadata(&mut after_files, &new)?;
+    if before.contains_key(MANAGER) {
+        metadata(&mut before, &root)?;
+    }
+    let policy = Policy::for_id(&next.id)?;
+    let plan = Plan {
+        product: next.id.clone(),
+        keep_manager: before.get(MANAGER) == after_files.get(MANAGER),
+        before,
+        after: after_files,
+        root,
+    };
+    let root = &plan.root;
+    verify_set(root, &plan.before)?;
+    File::options()
+        .write(true)
+        .open(new.join(META))?
+        .sync_all()?;
+    if plan.keep_manager {
+        fs::remove_file(new.join(MANAGER))?;
+    }
+    fs::create_dir(stage.path().join("old"))?;
+    let bytes = serde_json::to_vec(&plan)?;
+    durable(&stage.path().join(PLAN), &bytes)?;
+    durable(&stage.path().join("ready"), digest(&bytes).as_bytes())?;
+    let dir = home()?;
+    fs::create_dir_all(&dir)?;
+    ensure!(
+        directory(&dir)?,
+        crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryRecordLocation)
+    );
+    let path = ticket(&bytes)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    if regular(&path)? {
+        ensure!(
+            fs::read(&path)? == bytes,
+            crate::language::msg(crate::language::Msg::RecoveryRecoveryRecordMismatch)
+        );
+    } else {
+        move_new(tmp.path(), &path)?;
+    }
+    move_new(stage.path(), &tx)?;
+    let _ = stage.keep();
+    let result = (|| -> Result<()> {
+        pause("prepared");
+        let old = tx.join("old");
+        let new = tx.join("new");
+        for (i, n) in plan.before.keys().filter(|n| !plan.skip(n)).enumerate() {
+            move_new(&root.join(n), &old.join(n)).with_context(|| {
+                crate::language::format(
+                    crate::language::Msg::BackupFailed,
+                    &[("name", &n.to_string())],
+                )
+            })?;
+            pause(&format!("old:{}", i + 1));
+        }
+        inspect_dir(&old, &plan.before)?;
+        after(0)?;
+        for (i, n) in policy
+            .files(plan.after.contains_key(WEB_DLL))
+            .iter()
+            .copied()
+            .chain([MANAGER, META])
+            .filter(|n| !plan.skip(n))
+            .enumerate()
+        {
+            move_new(&new.join(n), &root.join(n))?;
+            pause(&format!("new:{}", i + 1));
+            after(i + 1)?;
+        }
+        verify_set(root, &plan.after)?;
+        ensure!(
+            plan.product != PRODUCT
+                || plan.after.contains_key(WEB_DLL)
+                || !regular(&root.join(WEB_DLL))?,
+            crate::language::msg(crate::language::Msg::RecoveryUnmanagedDllDetected)
+        );
+        pause("installed");
+        move_new(&tx.join("ready"), &tx.join("committed"))?;
+        pause("committed");
+        Ok(())
+    })();
+    if let Err(e) = finish(root) {
+        bail!(crate::language::format(
+            crate::language::Msg::RecoveryNeeded,
+            &[("error", &format!("{:#}", e))]
+        ));
+    }
+    if plan.legacy() {
+        result.context(crate::language::msg(
+            crate::language::Msg::RecoveryRestored210,
+        ))
+    } else {
+        result
+    }
+}
+
+pub(super) fn finish(root: &Path) -> Result<()> {
+    let tx = root.join(PENDING);
+    if !directory(&tx)? {
+        return Ok(());
+    }
+    let (bytes, p) = read_plan(&tx.join(PLAN))?;
+    ensure!(
+        p.root == checked(root)?,
+        crate::language::msg(crate::language::Msg::RecoveryRecoveryRecordPointsToADifferent)
+    );
+    let path = ticket(&bytes)?;
+    ensure!(
+        regular(&path)? && fs::read(&path)? == bytes,
+        crate::language::msg(crate::language::Msg::RecoveryRecoveryRecordDoesNotMatchThis)
+    );
+    let old = tx.join("old");
+    let new = tx.join("new");
+    let backup = root.join(BACKUP);
+    let committed = regular(&tx.join("committed"))?;
+    ensure!(
+        committed != regular(&tx.join("ready"))?,
+        crate::language::msg(crate::language::Msg::RecoveryCommitStatusUnknown)
+    );
+    let marker = tx.join(if committed { "committed" } else { "ready" });
+    ensure!(
+        fs::read(&marker)? == digest(&bytes).as_bytes(),
+        crate::language::msg(crate::language::Msg::RecoveryInvalidCommitRecord)
+    );
+    for item in fs::read_dir(&tx)? {
+        ensure!(
+            matches!(
+                item?.file_name().to_str(),
+                Some(PLAN | "new" | "old" | "committed" | "ready")
+            ),
+            crate::language::msg(crate::language::Msg::RecoveryUnrecognizedRecoveryDataPreserved)
+        );
+    }
+    inspect_dir(&new, &p.after)?;
+    if committed {
+        verify_set(root, &p.after)?;
+        ensure!(
+            p.product != PRODUCT || p.after.contains_key(WEB_DLL) || !regular(&root.join(WEB_DLL))?,
+            crate::language::msg(crate::language::Msg::RecoveryUnmanagedDllDetected)
+        );
+        if p.legacy() {
+            if directory(&old)? {
+                inspect_dir(&old, &p.before)?;
+                verify_set(&old, &p.before)?;
+                move_new(&old, &backup)?;
+                pause("backup");
+            }
+            verify_set(&backup, &p.before)?;
+        } else {
+            inspect_dir(&old, &p.before)?;
+        }
+    } else {
+        inspect_dir(&old, &p.before)?;
+        p.rollback(&old, &new)?;
+    }
+    pause("verified");
+    // Detaching a verified transaction closes the launch barrier. Never recurse
+    // into untrusted entries during cleanup, even after a successful commit.
+    let trash = tempfile::tempdir_in(root)?.keep();
+    let done = trash.join("done");
+    move_new(&tx, &done)?;
+    let _ = fs::remove_file(path);
+    for (dir, files) in [("new", &p.after), ("old", &p.before)] {
+        let dir = done.join(dir);
+        if directory(&dir).unwrap_or(false) {
+            for (name, expected) in files {
+                let f = dir.join(name);
+                if matches_file(&f, expected).unwrap_or(false) {
+                    let _ = fs::remove_file(f);
+                }
+            }
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    for (n, expected) in [
+        (PLAN, bytes),
+        (
+            if committed { "committed" } else { "ready" },
+            digest(&serde_json::to_vec(&p)?).into_bytes(),
+        ),
+    ] {
+        let f = done.join(n);
+        if fs::read(&f).is_ok_and(|v| v == expected) {
+            let _ = fs::remove_file(f);
+        }
+    }
+    let _ = fs::remove_dir(done);
+    let _ = fs::remove_dir(trash);
+    Ok(())
+}
+
+pub fn discover() -> Result<Vec<(PathBuf, Result<()>)>> {
+    let dir = home()?;
+    let mut results = Vec::new();
+    if !directory(&dir)? {
+        return Ok(results);
+    }
+    for item in fs::read_dir(dir)? {
+        let file = item?.path();
+        if file.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let mut target = file.clone();
+        let result = (|| -> Result<()> {
+            let (bytes, p) = read_plan(&file)?;
+            ensure!(
+                file == ticket(&bytes)?,
+                crate::language::msg(crate::language::Msg::RecoveryRecoveryRecordHashMismatch)
+            );
+            target = p.root.clone();
+            ensure!(
+                checked(&p.root)? == p.root,
+                crate::language::msg(crate::language::Msg::RecoveryAppFolderChanged)
+            );
+            let _guard = lock(&p.root)?;
+            let tx = p.root.join(PENDING);
+            if !directory(&tx)? {
+                // Interrupted before publication or after detaching the journal.
+                if verify_set(&p.root, &p.before).is_err() {
+                    verify_set(&p.root, &p.after)?;
+                }
+                fs::remove_file(&file)?;
+                return Ok(());
+            }
+            ensure!(
+                regular(&tx.join(PLAN))? && fs::read(tx.join(PLAN))? == bytes,
+                crate::language::msg(crate::language::Msg::RecoveryTheActiveUpdatePlanDiffers)
+            );
+            finish(&p.root)
+        })();
+        results.push((target, result));
+    }
+    Ok(results)
+}

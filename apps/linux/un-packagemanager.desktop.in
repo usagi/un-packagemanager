@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=UNPackageManager
+Icon=un-packagemanager
+StartupWMClass=un-packagemanager
+Exec="@PM@" gui "@ROOT@" "@STATE@" "@ACTOR@" "@OPERATOR@"
+Terminal=false
+Categories=Utility;

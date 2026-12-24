@@ -1,0 +1,44 @@
+schema = 3
+id = "un-packagemanager"
+name = "UNPackageManager"
+summary = { ja = "U.N. シリーズのアプリをまとめて管理", en = "Manage U.N. applications." }
+description = { ja = "このユーザーの UNPM を更新します。各アプリに同梱されたファイルはそのまま残り、次回の起動から新しい管理画面を使えます。", en = "Update the shared manager for this user. Bundled launchers remain intact." }
+
+[platform.windows-x86_64]
+package-schema = 1
+directory = "UNPackageManager"
+executable = "un-packagemanager.exe"
+files = ["un-packagemanager.exe", "UNPM-NOTICES.md"]
+
+[platform.linux-x86_64]
+package-schema = 1
+directory = "UNPackageManager"
+launch = "manager"
+executables = ["un-packagemanager"]
+files = ["un-packagemanager", "UNPM-NOTICES.md", "RUST-COPYRIGHT.html", "un-packagemanager.desktop.in", "un-packagemanager.png"]
+
+[[media]]
+role = "icon"
+path = "apps/windows/un-packagemanager.png"
+sha256 = "eb6e91d9bc09e51843b9791a864e132f3d7a2045d43d21fe1245ca0d29a743e8"
+credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
+license = "MIT"
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+
+[[media]]
+role = "cover"
+path = "docs/1.0.0/cover.png"
+sha256 = "07d894d9204e594ee5f044d6a04f9801755acdc1ee1e55a37699a1ab19f31289"
+credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
+license = "MIT"
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "UNPackageManager。使いたい版を、使いたい場所で。月夜の森の上をうさぎの小包が巡る。", en = "UNPackageManager. A parcel with rabbit ears orbits above a moonlit forest." }
+
+[[media]]
+role = "cover"
+path = "docs/1.0.0/cover-en.png"
+sha256 = "b31e20f14529718cf10414ee977911e162e24d3d3f6a02b10917c77202e7985a"
+credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
+license = "MIT"
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "UNPackageManager。使いたい版を、使いたい場所で。月夜の森の上をうさぎの小包が巡る。", en = "UNPackageManager. A parcel with rabbit ears orbits above a moonlit forest." }

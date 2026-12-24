@@ -1,0 +1,633 @@
+//! Read-only catalog boundary. Never installs or executes catalog contents.
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub const FILE: &str = "unpm-catalog.toml";
+pub const MAX_DOC: u64 = 64 * 1024;
+pub const MAX_IMAGE: u64 = 8 << 20;
+
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Product {
+    schema: u32,
+    pub id: String,
+    pub name: String,
+    homepage: Option<String>,
+    pub summary: Text,
+    pub description: Text,
+    #[serde(default)]
+    pub media: Vec<Media>,
+    pub platform: Platforms,
+    #[serde(default, skip_serializing, rename = "extensions")]
+    _extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Text {
+    pub ja: String,
+    pub en: String,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Media {
+    pub role: String,
+    pub path: String,
+    pub sha256: String,
+    credit: String,
+    license: String,
+    usage: Vec<String>,
+    alt: Option<Text>,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Platforms {
+    #[serde(rename = "windows-x86_64", skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Package>,
+    #[serde(rename = "linux-x86_64", skip_serializing_if = "Option::is_none")]
+    pub linux: Option<LinuxPackage>,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LinuxPackage {
+    package_schema: u32,
+    pub directory: String,
+    pub files: Vec<String>,
+    pub executables: Vec<String>,
+    pub launch: String,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Package {
+    package_schema: u32,
+    pub directory: String,
+    pub executable: String,
+    pub files: Vec<String>,
+}
+
+fn text(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= max
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+fn component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        && !matches!(
+            s.split('.').next().unwrap().to_ascii_uppercase().as_str(),
+            "CON"
+                | "AUX"
+                | "PRN"
+                | "NUL"
+                | "COM0"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT0"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+/// A remote catalog cannot grant permission to launch or supervise a service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    Application,
+    AgentLink,
+}
+impl LaunchMode {
+    pub fn for_product(id: &str) -> Self {
+        match id {
+            "un-agent-link" => Self::AgentLink,
+            _ => Self::Application,
+        }
+    }
+}
+
+#[test]
+fn service_launch_is_product_scoped() {
+    assert_eq!(
+        LaunchMode::for_product("un-agent-link"),
+        LaunchMode::AgentLink
+    );
+    assert_eq!(LaunchMode::for_product("unvet"), LaunchMode::Application);
+}
+
+pub fn repo_ok(repo: &str) -> bool {
+    repo.strip_prefix("usagi/").is_some_and(component)
+}
+impl Text {
+    fn valid(&self, max: usize) -> bool {
+        text(&self.ja, max) && text(&self.en, max)
+    }
+}
+#[derive(Deserialize)]
+struct Header {
+    schema: u32,
+}
+fn version(bytes: &[u8]) -> Result<u32> {
+    ensure!(
+        bytes.len() <= MAX_DOC as usize,
+        crate::language::msg(crate::language::Msg::DiagnosticOversizeCatalog)
+    );
+    Ok(toml::from_str::<Header>(std::str::from_utf8(bytes)?)?.schema)
+}
+impl Product {
+    pub fn check_origin(&self, repo: &str) -> Result<()> {
+        ensure!(
+            (self.schema == 3) == (repo == "usagi/un-packagemanager"),
+            crate::language::msg(crate::language::Msg::DiagnosticReservedManagerRepository)
+        );
+        Ok(())
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let schema = version(bytes)?;
+        ensure!(
+            matches!(schema, 1..=3),
+            "unsupported catalog schema {schema}"
+        );
+        Self::decode(bytes)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let p: Self = toml::from_str(std::str::from_utf8(bytes)?)?;
+        p.validate()?;
+        Ok(p)
+    }
+    pub fn validate(&self) -> Result<()> {
+        let p = self;
+        ensure!(
+            matches!(p.schema, 1..=3)
+                && p.id.len() <= 64
+                && p.id.starts_with(|c: char| c.is_ascii_lowercase())
+                && p.id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidSchemaOrId)
+        );
+        ensure!(
+            text(&p.name, 100) && p.summary.valid(140) && p.description.valid(2048),
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidProductText)
+        );
+        if let Some(url) = &p.homepage {
+            let uri = url.parse::<ureq::http::Uri>()?;
+            ensure!(
+                uri.scheme_str() == Some("https") && uri.host().is_some() && !url.contains('@'),
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidHomepage)
+            );
+        }
+        ensure!(
+            (p.schema == 3) == (p.id == "un-packagemanager"),
+            crate::language::msg(crate::language::Msg::DiagnosticReservedManagerId)
+        );
+        if p.schema == 3 {
+            let win = p.platform.windows.as_ref().context(crate::language::msg(
+                crate::language::Msg::DiagnosticWindowsManagerRequired,
+            ))?;
+            let linux = p.platform.linux.as_ref().context(crate::language::msg(
+                crate::language::Msg::DiagnosticLinuxManagerRequired,
+            ))?;
+            ensure!(
+                win.package_schema == 1
+                    && win.executable == "un-packagemanager.exe"
+                    && win.directory == "UNPackageManager"
+                    && win.files == ["un-packagemanager.exe", "UNPM-NOTICES.md"]
+                    && linux.package_schema == 1
+                    && linux.launch == "manager"
+                    && linux.directory == win.directory
+                    && linux.executables == ["un-packagemanager"]
+                    && linux.files
+                        == [
+                            "un-packagemanager",
+                            "UNPM-NOTICES.md",
+                            "RUST-COPYRIGHT.html",
+                            "un-packagemanager.desktop.in",
+                            "un-packagemanager.png"
+                        ],
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidManagerContract)
+            );
+        } else {
+            ensure!(
+                matches!(
+                    (
+                        p.schema,
+                        p.platform.windows.is_some(),
+                        p.platform.linux.is_some()
+                    ),
+                    (1, true, false) | (2, _, true)
+                ),
+                "catalog/platform mismatch"
+            );
+            if let Some(pkg) = &p.platform.windows {
+                ensure!(
+                    pkg.package_schema == 2
+                        && component(&pkg.directory)
+                        && pkg.files.len() <= 128
+                        && pkg.files.contains(&pkg.executable)
+                        && pkg.executable.ends_with(".exe"),
+                    crate::language::msg(
+                        crate::language::Msg::DiagnosticInvalidPackageOrEntryPoint
+                    )
+                );
+                let mut names =
+                    BTreeSet::from(["un-packagemanager.exe".into(), "un-package.json".into()]);
+                for f in &pkg.files {
+                    ensure!(
+                        component(f) && names.insert(f.to_ascii_lowercase()),
+                        "invalid or duplicate filename {f}"
+                    );
+                }
+            }
+            if let Some(pkg) = &p.platform.linux {
+                ensure!(
+                    pkg.package_schema == 1
+                        && pkg.launch == "managed"
+                        && component(&pkg.directory)
+                        && (1..=128).contains(&pkg.files.len())
+                        && !pkg.executables.is_empty(),
+                    crate::language::msg(crate::language::Msg::DiagnosticInvalidLinuxPackage)
+                );
+                let mut names = BTreeSet::new();
+                for n in &pkg.files {
+                    ensure!(
+                        component(n)
+                            && n.len() <= 100
+                            && !matches!(n.as_str(), "un-package.json" | "un-packagemanager")
+                            && names.insert(n),
+                        crate::language::msg(crate::language::Msg::DiagnosticInvalidLinuxFile)
+                    );
+                }
+                for n in &pkg.executables {
+                    ensure!(
+                        names.remove(n),
+                        crate::language::msg(
+                            crate::language::Msg::DiagnosticUnknownOrRepeatedExecutable
+                        )
+                    );
+                }
+            }
+        }
+        ensure!(
+            p.media.len() <= 12 && p.media.iter().filter(|m| m.role == "icon").count() <= 1,
+            crate::language::msg(crate::language::Msg::DiagnosticInvalidMediaCount)
+        );
+        for m in &p.media {
+            ensure!(
+                matches!(m.role.as_str(), "icon" | "screenshot" | "cover")
+                    && m.path.len() <= 256
+                    && m.path.ends_with(".png")
+                    && m.path.split('/').all(component),
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidMediaPathOrRole)
+            );
+            ensure!(
+                hex::decode(&m.sha256)?.len() == 32 && m.sha256 == m.sha256.to_ascii_lowercase(),
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidImageDigest)
+            );
+            ensure!(
+                text(&m.credit, 512)
+                    && text(&m.license, 2048)
+                    && m.alt.as_ref().is_none_or(|t| t.valid(256)),
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidMediaDescription)
+            );
+            ensure!(
+                m.usage.iter().any(|s| s == "unpm-cache-display-resize")
+                    && m.usage.iter().all(|s| matches!(
+                        s.as_str(),
+                        "unpm-cache-display-resize" | "official-web-republish-resize"
+                    )),
+                crate::language::msg(
+                    crate::language::Msg::DiagnosticMissingOrUnknownMediaPermission
+                )
+            );
+        }
+        Ok(())
+    }
+}
+impl Media {
+    pub fn verify(&self, b: &[u8]) -> Result<()> {
+        ensure!(
+            b.len() <= MAX_IMAGE as usize
+                && b.len() >= 24
+                && b.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                && hex::encode(Sha256::digest(b)) == self.sha256,
+            "invalid image {}",
+            self.path
+        );
+        for &chunk in b[16..24].as_chunks::<4>().0 {
+            ensure!(
+                (1..=4096).contains(&u32::from_be_bytes(chunk)),
+                crate::language::msg(crate::language::Msg::DiagnosticImageDimensions)
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Page {
+    total_count: usize,
+    incomplete_results: bool,
+    items: Vec<Repo>,
+}
+#[derive(Deserialize)]
+struct Repo {
+    id: u64,
+    owner: Owner,
+    full_name: String,
+    fork: bool,
+    archived: bool,
+    private: bool,
+    topics: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Owner {
+    id: u64,
+    login: String,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+pub struct Entry {
+    pub repo: String,
+    pub repository_id: u64,
+    pub product: Product,
+}
+pub fn discover(mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<Vec<Entry>> {
+    let mut repos = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut count = None;
+    for page in 1..=10 {
+        let url = format!(
+            "https://api.github.com/search/repositories?q=user%3Ausagi%20topic%3Aunpm%20fork%3Afalse%20archived%3Afalse&per_page=100&page={page}"
+        );
+        let result: Page = serde_json::from_slice(&get(&url, 4 << 20)?)?;
+        ensure!(
+            !result.incomplete_results
+                && result.total_count <= 1000
+                && *count.get_or_insert(result.total_count) == result.total_count,
+            crate::language::msg(crate::language::Msg::DiagnosticIncompleteOrChangingSearch)
+        );
+        for r in result.items {
+            ensure!(
+                r.owner.id == 115972
+                    && r.owner.login == "usagi"
+                    && repo_ok(&r.full_name)
+                    && !r.fork
+                    && !r.archived
+                    && !r.private
+                    && r.topics.iter().any(|t| t == "unpm")
+                    && ids.insert(r.id),
+                crate::language::msg(crate::language::Msg::DiagnosticInvalidOrDuplicateRepository)
+            );
+            repos.push(r);
+        }
+        if repos.len() == result.total_count {
+            break;
+        }
+    }
+    ensure!(
+        Some(repos.len()) == count,
+        crate::language::msg(crate::language::Msg::DiagnosticIncompleteResults)
+    );
+    let mut products = BTreeSet::new();
+    let mut entries = Vec::new();
+    for r in repos {
+        let repo = r.full_name;
+        let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{FILE}");
+        let bytes = get(&url, MAX_DOC).with_context(|| repo.clone())?;
+        let schema = version(&bytes).with_context(|| repo.clone())?;
+        if schema > 3 {
+            eprintln!("{repo}: unsupported catalog schema {schema}");
+            continue;
+        }
+        let product = Product::decode(&bytes).with_context(|| repo.clone())?;
+        product.check_origin(&repo)?;
+        ensure!(
+            products.insert(product.id.clone()),
+            "duplicate product ID {}",
+            product.id
+        );
+        entries.push(Entry {
+            repo,
+            repository_id: r.id,
+            product,
+        });
+    }
+    entries.sort_by(|a, b| a.product.id.cmp(&b.product.id));
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    const DOC: &str = r#"schema=1
+id="demo"
+name="Demo"
+summary={ja="短文",en="Short"}
+description={ja="説明",en="Long"}
+[platform.windows-x86_64]
+package-schema=2
+directory="Demo"
+executable="demo.exe"
+files=["demo.exe","LICENSE"]
+"#;
+    #[test]
+    fn linux_catalog() {
+        let text = DOC.replace("schema=1", "schema=2");
+        let (base, _) = text.split_once("[platform.").unwrap();
+        let linux = r#"[platform.linux-x86_64]
+package-schema=1
+directory="Demo"
+launch="managed"
+files=["daemon","LICENSE"]
+executables=["daemon"]
+"#;
+        let one = format!("{base}{linux}");
+        let dual = format!("{text}{linux}");
+        assert!(Product::parse(dual.as_bytes()).is_ok());
+        assert!(
+            Product::parse(one.as_bytes())
+                .unwrap()
+                .platform
+                .windows
+                .is_none()
+        );
+        for bad in [
+            one.replace("managed", "shell"),
+            one.replace("daemon", "../app"),
+            one.replace("schema=2", "schema=1"),
+            one.replace("LICENSE", "daemon"),
+            one.replace("executables=[", "executables=[\"daemon\","),
+        ] {
+            assert!(Product::parse(bad.as_bytes()).is_err());
+        }
+        let entries = discover(|url, _| {
+            Ok(if url.contains("/search/") {
+                serde_json::to_vec(&page(2))?
+            } else if url.contains("demo1/") {
+                DOC.as_bytes().to_vec()
+            } else {
+                one.replace("id=\"demo\"", "id=\"other\"").into_bytes()
+            })
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.product.platform.windows.is_some())
+                .count(),
+            1
+        );
+    }
+    fn page(n: u64) -> serde_json::Value {
+        let items:Vec<_>=(1..=n).map(|i|json!({"owner":{"id":115972,"login":"usagi"},"id":i,"full_name":format!("usagi/demo{i}"),"fork":false,"archived":false,"private":false,"topics":["unpm"]})).collect();
+        json!({"total_count":n,"incomplete_results":false,"items":items})
+    }
+    #[test]
+    fn versions() {
+        assert!(Product::parse(DOC.as_bytes()).is_ok());
+        assert!(
+            Product::parse(format!("{DOC}\n[extensions.web]\ncategory='tool'").as_bytes()).is_ok()
+        );
+        for s in [
+            "",
+            "schema=0",
+            "schema=2",
+            "schema='1'",
+            "schema=1\nrepo='usagi/elsewhere'",
+            "schema=1\nversion='1.0.0'",
+        ] {
+            assert!(
+                Product::parse(DOC.replacen("schema=1", s, 1).as_bytes()).is_err(),
+                "{s}"
+            );
+        }
+        assert!(Product::parse(&vec![0; MAX_DOC as usize + 1]).is_err());
+    }
+    #[test]
+    fn boundaries() {
+        for change in [
+            "../secret",
+            "dir/file",
+            "A:demo",
+            "aux.exe",
+            "DEMO.EXE",
+            "un-package.json",
+            "un-packagemanager.exe",
+        ] {
+            assert!(
+                Product::parse(DOC.replace("LICENSE", change).as_bytes()).is_err(),
+                "{change}"
+            );
+        }
+        for change in [
+            "package-schema=1",
+            "package-schema=3",
+            "package-schema=2\ncommand='cmd'",
+        ] {
+            assert!(Product::parse(DOC.replace("package-schema=2", change).as_bytes()).is_err());
+        }
+        assert!(
+            Product::parse(
+                DOC.replace("executable=\"demo.exe\"", "executable=\"other.exe\"")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(!repo_ok("usagi/../other"));
+    }
+    #[test]
+    fn manager_origin_and_reserved_names() {
+        let doc = include_str!("../../unpm-catalog.toml");
+        let p = Product::parse(doc.as_bytes()).unwrap();
+        assert!(p.check_origin("usagi/un-packagemanager").is_ok());
+        assert!(p.check_origin("usagi/other").is_err());
+        assert!(Product::parse(doc.replace("schema = 3", "schema = 2").as_bytes()).is_err());
+        assert!(Product::parse(doc.replace("UNPM-NOTICES.md", "other").as_bytes()).is_err());
+        assert!(
+            Product::parse(DOC.as_bytes())
+                .unwrap()
+                .check_origin("usagi/un-packagemanager")
+                .is_err()
+        );
+    }
+    #[test]
+    fn discovery() {
+        let mut requests = 0;
+        let found = discover(|url, _| {
+            requests += 1;
+            if url.contains("/search/") {
+                return Ok(serde_json::to_vec(&page(3))?);
+            }
+            ensure!(
+                url.starts_with("https://raw.githubusercontent.com/usagi/")
+                    && url.ends_with("/HEAD/unpm-catalog.toml"),
+                "wrong origin"
+            );
+            Ok(if url.contains("demo1/") {
+                b"schema=4\nother=10".to_vec()
+            } else if url.contains("demo2/") {
+                DOC.as_bytes().to_vec()
+            } else {
+                DOC.replace("id=\"demo\"", "id=\"another\"").into_bytes()
+            })
+        })
+        .unwrap();
+        assert_eq!(requests, 4);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].repo, "usagi/demo3");
+        assert_eq!(found[1].product.id, "demo");
+    }
+    #[test]
+    fn conflicts() {
+        for (key, val) in [
+            ("archived", json!(true)),
+            ("fork", json!(true)),
+            ("private", json!(true)),
+            ("owner", json!({"id":1,"login":"usagi"})),
+            ("full_name", json!("other/repo")),
+            ("topics", json!([])),
+        ] {
+            let mut data = page(1);
+            data["items"][0][key] = val;
+            assert!(
+                discover(|url, _| {
+                    assert!(url.contains("/search/"));
+                    Ok(serde_json::to_vec(&data)?)
+                })
+                .is_err()
+            );
+        }
+        let mut partial = page(0);
+        partial["incomplete_results"] = json!(true);
+        assert!(discover(|_, _| Ok(serde_json::to_vec(&partial)?)).is_err());
+        assert!(
+            discover(|url, _| if url.contains("/search/") {
+                Ok(serde_json::to_vec(&page(2))?)
+            } else {
+                Ok(DOC.as_bytes().to_vec())
+            })
+            .is_err()
+        );
+    }
+}
