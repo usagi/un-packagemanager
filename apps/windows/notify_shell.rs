@@ -1,4 +1,4 @@
-//! Cross-platform update notification popup hosted on `unuit-shell 3.0.1`.
+//! Cross-platform update notification popup hosted on `unuit-shell 3.1.0`.
 #![forbid(unsafe_code)]
 
 use crate::language::{self, Msg};

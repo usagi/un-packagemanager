@@ -502,47 +502,89 @@ fn parse_notify_args(args: &[String]) -> std::result::Result<(Option<String>, Op
     Ok((want_product, want_root))
 }
 
-fn acquire_notify_lock(paths: &unpm_engine::paths::UserPaths) -> Result<Option<FlockGuard>> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    match paths.state_dir.symlink_metadata() {
+fn ensure_state_dir(state_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match state_dir.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = paths.state_dir.parent() {
+            if let Some(parent) = state_dir.parent() {
                 fs::create_dir_all(parent)?;
             }
             let mut b = fs::DirBuilder::new();
             b.mode(0o700);
-            b.create(&paths.state_dir)?;
-            fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(meta) => {
-            ensure!(
-                meta.is_dir() && !meta.file_type().is_symlink(),
-                "invalid state directory: {}",
-                paths.state_dir.display()
-            );
-            ensure!(
-                meta.uid() == rustix::process::geteuid().as_raw(),
-                "state directory not owned by current user: {}",
-                paths.state_dir.display()
-            );
-            if meta.mode() & 0o077 != 0 {
-                fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700))?;
+            match b.create(state_dir) {
+                Ok(()) => {
+                    fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))?;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
             }
         }
+        Ok(_) => {}
         Err(e) => return Err(e.into()),
     }
-    let lock_path = paths.state_dir.join("notify-v1.lock");
-    let file = fs::OpenOptions::new()
+    let meta = state_dir.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "invalid state directory: {}",
+        state_dir.display()
+    );
+    ensure!(
+        meta.uid() == rustix::process::geteuid().as_raw(),
+        "state directory not owned by current user: {}",
+        state_dir.display()
+    );
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn open_state_lock_file(state_dir: &Path, name: &str) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_state_dir(state_dir)?;
+    let lock_path = state_dir.join(name);
+    Ok(fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .mode(0o600)
-        .open(&lock_path)?;
+        .open(&lock_path)?)
+}
+
+fn acquire_product_notify_lock(state_dir: &Path, product_id: &str) -> Result<Option<FlockGuard>> {
+    let key = &hash(product_id.as_bytes())[..32];
+    let file = open_state_lock_file(state_dir, &format!("notify-v1-product-{key}.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(FlockGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+fn load_notify_cooldown_locked(
+    state_dir: &Path,
+    notify: &unpm_engine::placement::NotifyCooldownStore,
+) -> Result<std::collections::BTreeMap<String, unpm_engine::placement::NotifyRecord>> {
+    let file = open_state_lock_file(state_dir, "notify-v1-store.lock")?;
+    file.lock_shared()?;
+    let _guard = FlockGuard(file);
+    notify.load().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn record_notify_cooldown_locked(
+    state_dir: &Path,
+    notify: &unpm_engine::placement::NotifyCooldownStore,
+    product_id: &str,
+    version: &str,
+    now_secs: u64,
+) -> Result<()> {
+    let file = open_state_lock_file(state_dir, "notify-v1-store.lock")?;
+    file.lock()?;
+    let _guard = FlockGuard(file);
+    notify
+        .record_at(product_id, version, now_secs)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn resolve_review_launcher(paths: &unpm_engine::paths::UserPaths) -> Result<PathBuf> {
@@ -585,12 +627,13 @@ fn present_notify_candidate(
     offer: &store::LinuxOffer,
     hide_on_blur: bool,
 ) -> Result<()> {
-    let Some(nlock) = acquire_notify_lock(paths)? else {
+    let Some(nlock) = acquire_product_notify_lock(&paths.state_dir, product_id)? else {
         return Ok(());
     };
     let target_ver = offer.version.to_string();
     let now = unix_now_secs();
-    let recs = notify.load().unwrap_or_default();
+    let recs = load_notify_cooldown_locked(&paths.state_dir, notify)
+        .context("failed to load notification cooldown state")?;
     if !unpm_engine::placement::NotifyCooldownStore::due_at(&recs, product_id, &target_ver, now) {
         return Ok(());
     }
@@ -616,6 +659,7 @@ fn present_notify_candidate(
         if let Ok(mut fonts) = unuit_ui::software::Fonts::system() {
             let _ = fonts.ensure_color_emoji();
             let notify_cb = unpm_engine::placement::NotifyCooldownStore::new(&paths.state_dir);
+            let state_cb = paths.state_dir.clone();
             let pid_cb = product_id.to_owned();
             let ver_cb = target_ver.clone();
             let copy_fn: Box<dyn Fn(&str) -> std::result::Result<(), ()>> = Box::new(|s: &str| {
@@ -632,7 +676,15 @@ fn present_notify_candidate(
                 desktop_gui::branded_window_attrs(),
                 Some(copy_fn),
                 || {
-                    let _ = notify_cb.record_at(&pid_cb, &ver_cb, unix_now_secs());
+                    if let Err(e) = record_notify_cooldown_locked(
+                        &state_cb,
+                        &notify_cb,
+                        &pid_cb,
+                        &ver_cb,
+                        unix_now_secs(),
+                    ) {
+                        eprintln!("notify cooldown write failed: {e:#}");
+                    }
                 },
             );
             match popup {
@@ -675,8 +727,7 @@ fn present_notify_candidate(
         )
         .context("failed to write update notification to stdout")?;
     }
-    notify
-        .record_at(product_id, &target_ver, now)
+    record_notify_cooldown_locked(&paths.state_dir, notify, product_id, &target_ver, now)
         .context("failed to record notification cooldown")?;
     Ok(())
 }
@@ -1502,5 +1553,44 @@ fn prepare_and_lock_root_handles_permissive_dirs_safely() -> Result<()> {
     let link = tmp.path().join("link_to_fresh");
     std::os::unix::fs::symlink(&fresh, &link)?;
     assert!(prepare_and_lock_root(&link).is_err());
+    Ok(())
+}
+
+#[test]
+fn product_notify_locks_are_independent_and_store_writes_do_not_clobber() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+
+    // Two distinct products can hold popup locks simultaneously; same product blocks.
+    let lock_a1 = acquire_product_notify_lock(&state, "prod-a")?;
+    assert!(lock_a1.is_some());
+    assert!(acquire_product_notify_lock(&state, "prod-a")?.is_none());
+    let lock_b1 = acquire_product_notify_lock(&state, "prod-b")?;
+    assert!(lock_b1.is_some());
+    drop(lock_a1);
+    assert!(acquire_product_notify_lock(&state, "prod-a")?.is_some());
+    drop(lock_b1);
+
+    // Concurrent cooldown store updates preserve both products' records.
+    let store = unpm_engine::placement::NotifyCooldownStore::new(&state);
+    let s1 = state.clone();
+    let s2 = state.clone();
+    let t1 = std::thread::spawn(move || {
+        let st = unpm_engine::placement::NotifyCooldownStore::new(&s1);
+        for i in 0..10u64 {
+            record_notify_cooldown_locked(&s1, &st, "prod-a", &format!("1.0.{i}"), 100 + i).unwrap();
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        let st = unpm_engine::placement::NotifyCooldownStore::new(&s2);
+        for i in 0..10u64 {
+            record_notify_cooldown_locked(&s2, &st, "prod-b", &format!("2.0.{i}"), 200 + i).unwrap();
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let recs = load_notify_cooldown_locked(&state, &store)?;
+    assert_eq!(recs.get("prod-a").map(|r| r.version.as_str()), Some("1.0.9"));
+    assert_eq!(recs.get("prod-b").map(|r| r.version.as_str()), Some("2.0.9"));
     Ok(())
 }

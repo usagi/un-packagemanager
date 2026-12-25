@@ -1790,7 +1790,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unpm-atelier"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1891,9 +1891,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-shell"
-version = "3.0.1"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08e0dd18d50317ae87fb37c346c75872f41c75b4174e32fe706bfee65422371a"
+checksum = "438514b1004c246bf878af9c5b4a940cc353587de9f580f71d75ed73cf3dbd50"
 dependencies = [
  "softbuffer",
  "unuit",

@@ -424,7 +424,10 @@ pub(super) fn finish(root: &Path) -> Result<()> {
     pause("verified");
     // Detaching a verified transaction closes the launch barrier. Never recurse
     // into untrusted entries during cleanup, even after a successful commit.
-    let trash = tempfile::tempdir_in(root)?.keep();
+    let trash = tempfile::Builder::new()
+        .prefix(".unpm-cleanup-")
+        .tempdir_in(root)?
+        .keep();
     let done = trash.join("done");
     move_new(&tx, &done)?;
     let _ = fs::remove_file(path);
@@ -455,6 +458,117 @@ pub(super) fn finish(root: &Path) -> Result<()> {
     let _ = fs::remove_dir(done);
     let _ = fs::remove_dir(trash);
     Ok(())
+}
+
+/// Non-recursively sweeps leftover `.unpm-cleanup-*` directories containing only a
+/// previously running `un-packagemanager.exe` moved aside during a live self-swap.
+/// Validates every directory component against reparse points and verifies the entire
+/// tree contains only recognized leftovers before deleting anything.
+pub(super) fn sweep_stale_cleanup(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".unpm-cleanup-") {
+            continue;
+        }
+        if !directory(&path).unwrap_or(false) {
+            continue;
+        }
+        let Ok(outer_items) = fs::read_dir(&path) else {
+            continue;
+        };
+        let outer_names: Vec<_> = match outer_items.collect::<std::io::Result<Vec<_>>>() {
+            Ok(v) => v.into_iter().map(|e| e.file_name()).collect(),
+            Err(_) => continue,
+        };
+        if outer_names.is_empty() {
+            let _ = fs::remove_dir(&path);
+            continue;
+        }
+        if outer_names.len() != 1 || outer_names[0] != "done" {
+            continue;
+        }
+        let done = path.join("done");
+        if !directory(&done).unwrap_or(false) {
+            continue;
+        }
+        let Ok(done_items) = fs::read_dir(&done) else {
+            continue;
+        };
+        let done_names: Vec<_> = match done_items.collect::<std::io::Result<Vec<_>>>() {
+            Ok(v) => v.into_iter().map(|e| e.file_name()).collect(),
+            Err(_) => continue,
+        };
+        let mut valid = true;
+        let mut manager_files = Vec::new();
+        let mut sub_dirs = Vec::new();
+        for dn in done_names {
+            if dn != "old" && dn != "new" {
+                valid = false;
+                break;
+            }
+            let sub = done.join(&dn);
+            if !directory(&sub).unwrap_or(false) {
+                valid = false;
+                break;
+            }
+            let Ok(sub_items) = fs::read_dir(&sub) else {
+                valid = false;
+                break;
+            };
+            let sub_names: Vec<_> = match sub_items.collect::<std::io::Result<Vec<_>>>() {
+                Ok(v) => v.into_iter().map(|e| e.file_name()).collect(),
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            };
+            match sub_names.as_slice() {
+                [] => {}
+                [only] if only == MANAGER => {
+                    let exe = sub.join(MANAGER);
+                    if !regular(&exe).unwrap_or(false) {
+                        valid = false;
+                        break;
+                    }
+                    manager_files.push(exe);
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+            sub_dirs.push(sub);
+        }
+        if !valid {
+            continue;
+        }
+        for exe in manager_files {
+            let _ = fs::remove_file(exe);
+        }
+        for sub in sub_dirs {
+            let _ = fs::remove_dir(sub);
+        }
+        let _ = fs::remove_dir(&done);
+        let _ = fs::remove_dir(&path);
+    }
+}
+
+pub(super) fn has_stale_cleanup(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(".unpm-cleanup-"))
+    })
 }
 
 pub fn discover() -> Result<Vec<(PathBuf, Result<()>)>> {

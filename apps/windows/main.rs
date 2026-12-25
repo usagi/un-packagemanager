@@ -289,6 +289,9 @@ fn launch(root: &Path) -> Result<()> {
     );
     std::process::Command::new(root.join(manifest.executable()?))
         .current_dir(root)
+        .env_remove("UNPM_LAUNCHER_V1")
+        .env_remove("UNPM_ORIGIN_PID_V1")
+        .env_remove("UNPM_ORIGIN_CREATED_V1")
         .spawn()?;
     Ok(())
 }
@@ -412,6 +415,7 @@ impl App {
             origin: if bundled {
                 let exe_name = Manifest::load(&dir)?.executable()?;
                 handoff_origin
+                    .or_else(manager::origin_hint)
                     .and_then(|(pid, ts)| origin::Origin::verify_handoff(&dir, &exe_name, pid, ts))
                     .or_else(|| origin::Origin::detect(&dir, &exe_name))
                     .map(Arc::new)
@@ -2325,10 +2329,11 @@ fn run_notify_host(base: &Path, hide_on_blur: bool) -> Result<()> {
     if !notify_due(base, &manifest.id, &target_ver) || single_instance::is_running(&main_scope) {
         return Ok(());
     }
-    let origin_guard = manifest
-        .executable()
-        .ok()
-        .and_then(|exe_name| origin::Origin::detect(&dir, &exe_name));
+    let origin_guard = manifest.executable().ok().and_then(|exe_name| {
+        manager::origin_hint()
+            .and_then(|(pid, ts)| origin::Origin::verify_handoff(&dir, &exe_name, pid, ts))
+            .or_else(|| origin::Origin::detect(&dir, &exe_name))
+    });
     let origin_id = origin_guard.as_ref().and_then(origin::Origin::identity);
     let offer = &offers[idx];
     let product_name = un_packagemanager::store::Store::open(base)
@@ -2373,7 +2378,10 @@ fn run_notify_host(base: &Path, hide_on_blur: bool) -> Result<()> {
             verify_bundled_launcher(&dir, &launcher_exe)?;
             drop(instance);
             let mut cmd = std::process::Command::new(launcher_exe);
-            cmd.env_remove("UNPM_LAUNCHER_V1").arg("--review-update");
+            cmd.env_remove("UNPM_LAUNCHER_V1")
+                .env_remove("UNPM_ORIGIN_PID_V1")
+                .env_remove("UNPM_ORIGIN_CREATED_V1")
+                .arg("--review-update");
             if let Some((pid, ts)) = origin_id {
                 cmd.arg("--origin-pid")
                     .arg(pid.to_string())

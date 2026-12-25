@@ -285,7 +285,7 @@ impl NotifyCooldownStore {
         version: &str,
         now_secs: u64,
     ) -> Result<(), EngineError> {
-        let mut records = self.load().unwrap_or_default();
+        let mut records = self.load()?;
         records.insert(
             product.to_owned(),
             NotifyRecord {

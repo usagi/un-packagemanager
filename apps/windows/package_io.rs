@@ -726,7 +726,9 @@ pub(crate) mod recovery;
 pub use recovery::discover as recover_all;
 
 fn recover_locked(root: &Path) -> Result<()> {
-    recovery::finish(root)
+    recovery::finish(root)?;
+    recovery::sweep_stale_cleanup(root);
+    Ok(())
 }
 pub fn recover(root: &Path) -> Result<()> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
@@ -737,6 +739,11 @@ pub fn recover(root: &Path) -> Result<()> {
         return Ok(());
     }
     if !directory(&root.join(PENDING))? {
+        if recovery::has_stale_cleanup(root)
+            && let Ok(_guard) = lock(root)
+        {
+            recovery::sweep_stale_cleanup(root);
+        }
         return Ok(());
     }
     let _guard = lock(root)?;
@@ -854,6 +861,12 @@ pub fn apply_with_shutdown_progress(
     }
     on_progress(TransferProgress::Applying);
     shutdown()?;
+    let keep_manager = expected.files.get(MANAGER) == next.files.get(MANAGER);
+    let is_self_manager = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(root.join(MANAGER).canonicalize().ok())
+        .is_some_and(|(a, b)| a == b);
     let mut check_names: std::collections::BTreeSet<&str> = expected
         .files
         .keys()
@@ -861,6 +874,12 @@ pub fn apply_with_shutdown_progress(
         .map(String::as_str)
         .collect();
     check_names.insert(META);
+    if keep_manager || is_self_manager {
+        // When keeping the identical manager, recovery never touches MANAGER.
+        // When replacing the currently running bundled manager itself, Windows allows
+        // renaming the live image via MoveFileExW while open-for-write fails with sharing violation.
+        check_names.remove(MANAGER);
+    }
     for name in check_names {
         check_write(name)?;
     }
@@ -952,4 +971,43 @@ fn schema3_manifest_supports_min_unpm_executable_and_first_run() {
     assert!(ok_bytes.len() < 65536);
     m.first_run[0].summary_en = "x".repeat(70000);
     assert!(serialize_manifest_bounded(&m).is_err());
+}
+
+#[test]
+fn sweep_stale_cleanup_removes_only_expected_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cleanup = root.join(".unpm-cleanup-abc123");
+    let old_dir = cleanup.join("done").join("old");
+    let new_dir = cleanup.join("done").join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+    fs::write(old_dir.join(MANAGER), b"old-exe").unwrap();
+
+    // Unrelated file & directory must remain untouched.
+    let keep_file = root.join("keep.txt");
+    let keep_dir = root.join("other-dir");
+    fs::write(&keep_file, b"keep").unwrap();
+    fs::create_dir(&keep_dir).unwrap();
+    fs::write(keep_dir.join("inner.txt"), b"keep").unwrap();
+
+    // Cleanup dir containing mixed expected + unexpected files must be preserved entirely.
+    let mixed = root.join(".unpm-cleanup-mixed");
+    fs::create_dir_all(mixed.join("done").join("old")).unwrap();
+    fs::write(mixed.join("done").join("old").join(MANAGER), b"keep-exe").unwrap();
+    fs::write(mixed.join("done").join("old").join("unknown.txt"), b"keep").unwrap();
+
+    // Cleanup dir with stranded manager inside done/new must be swept cleanly.
+    let new_stranded = root.join(".unpm-cleanup-newonly");
+    fs::create_dir_all(new_stranded.join("done").join("new")).unwrap();
+    fs::write(new_stranded.join("done").join("new").join(MANAGER), b"new-exe").unwrap();
+
+    recovery::sweep_stale_cleanup(root);
+
+    assert!(!cleanup.exists(), "expected clean .unpm-cleanup-* (old) to be swept");
+    assert!(!new_stranded.exists(), "expected clean .unpm-cleanup-* (new) to be swept");
+    assert!(keep_file.is_file());
+    assert!(keep_dir.join("inner.txt").is_file());
+    assert!(mixed.join("done").join("old").join(MANAGER).is_file());
+    assert!(mixed.join("done").join("old").join("unknown.txt").is_file());
 }

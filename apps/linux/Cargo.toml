@@ -2,7 +2,7 @@
 
 [package]
 name = "unpm-linux"
-version = "2.6.0"
+version = "2.6.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -35,7 +35,7 @@ toml={version="=1.2.3",default-features=false,features=["parse","serde","std"]}
 
 unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"],optional=true}
 unuit-ui={version="=3.0.1",default-features=false,features=["i18n-toml"]}
-unuit-shell={version="=3.0.1",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji"],optional=true}
+unuit-shell={version="=3.1.0",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji"],optional=true}
 winit={version="=0.30.13",default-features=false,features=["x11","wayland","wayland-dlopen","rwh_06"],optional=true}
 softbuffer={version="=0.4.8",default-features=false,features=["x11","x11-dlopen","wayland","wayland-dlopen"],optional=true}
 

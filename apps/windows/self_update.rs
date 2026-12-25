@@ -20,6 +20,10 @@ const EXE: &str = ID;
 const NOTICE: &str = "UNPM-NOTICES.md";
 const LIMIT: u64 = 64 << 20;
 const ORIGIN: &str = "UNPM_LAUNCHER_V1";
+#[cfg(windows)]
+const ORIGIN_PID_ENV: &str = "UNPM_ORIGIN_PID_V1";
+#[cfg(windows)]
+const ORIGIN_CREATED_ENV: &str = "UNPM_ORIGIN_CREATED_V1";
 pub fn current() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
 }
@@ -301,12 +305,15 @@ pub fn ready() -> Result<Option<Version>> {
         .filter(|v| v > &current()))
 }
 fn probe(exe: &Path, v: &Version) -> Result<()> {
-    let mut child = Command::new(exe)
-        .current_dir(exe.parent().unwrap())
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(exe.parent().unwrap())
         .arg("--self-probe")
         .arg(v.to_string())
-        .env_remove(ORIGIN)
-        .spawn()?;
+        .env_remove(ORIGIN);
+    #[cfg(windows)]
+    cmd.env_remove(ORIGIN_PID_ENV)
+        .env_remove(ORIGIN_CREATED_ENV);
+    let mut child = cmd.spawn()?;
     for _ in 0..200 {
         if let Some(s) = child.try_wait()? {
             ensure!(
@@ -333,6 +340,74 @@ pub fn launcher() -> Result<PathBuf> {
         return Ok(p);
     }
     Ok(exe)
+}
+#[cfg(windows)]
+fn parent_origin_hint() -> Option<(u32, u64)> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+    let created_of = |h| -> Option<u64> {
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        (unsafe { GetProcessTimes(h, &mut start, &mut end, &mut kernel, &mut user) } != 0)
+            .then_some((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+    };
+    let ppid = unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        let mut ok = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while ok != 0 {
+            if entry.th32ProcessID == std::process::id() {
+                found = Some(entry.th32ParentProcessID);
+                break;
+            }
+            ok = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+        found?
+    };
+    if ppid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid);
+        if h.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw_handle(h);
+        let parent_ts = created_of(handle.as_raw_handle())?;
+        let self_ts = created_of(GetCurrentProcess())?;
+        if parent_ts > self_ts {
+            return None;
+        }
+        Some((ppid, parent_ts))
+    }
+}
+#[cfg(windows)]
+pub fn origin_hint() -> Option<(u32, u64)> {
+    let exe = env::current_exe().ok()?;
+    if !exe.canonicalize().ok()?.starts_with(base().ok()?.canonicalize().ok()?) {
+        return None;
+    }
+    let pid: u32 = env::var(ORIGIN_PID_ENV).ok()?.parse().ok()?;
+    let ts: u64 = env::var(ORIGIN_CREATED_ENV).ok()?.parse().ok()?;
+    (pid > 0).then_some((pid, ts))
 }
 pub fn activate(v: &Version) -> Result<()> {
     let d = base()?;
@@ -378,6 +453,15 @@ pub fn restart(args: &[String]) -> Result<()> {
 fn dispatch(path: PathBuf, args: &[String]) -> Result<()> {
     let mut c = Command::new(path);
     c.env(ORIGIN, launcher()?).args(args);
+    #[cfg(windows)]
+    {
+        c.env_remove(ORIGIN_PID_ENV)
+            .env_remove(ORIGIN_CREATED_ENV);
+        if let Some((pid, ts)) = origin_hint().or_else(parent_origin_hint) {
+            c.env(ORIGIN_PID_ENV, pid.to_string())
+                .env(ORIGIN_CREATED_ENV, ts.to_string());
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -824,4 +908,12 @@ fn release_contract() {
     j["prerelease"] = false.into();
     j["assets"][0]["name"] = "another.zip".into();
     assert!(parse(&j).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn parent_origin_hint_returns_live_parent() {
+    let (pid, ts) = parent_origin_hint().expect("current test process should have a parent");
+    assert!(pid > 0);
+    assert!(ts > 0);
 }
