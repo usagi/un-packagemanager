@@ -176,7 +176,7 @@ messages! {
     PlacementDestinationMissing => ("placement.destination_missing", "Destination missing", "導入先がありません"),
     PlacementDuplicateOrInvalidRegistrations => ("placement.duplicate_or_invalid_registrations", "Duplicate or invalid registrations", "登録情報に重複または不正な値があります"),
     PlacementFolderMissingCheckTheConnection => ("placement.folder_missing_check_the_connection", "Folder missing. Check the connection", "フォルダーが見つかりません。接続を確認してください"),
-    PlacementFound210CheckThe => ("placement.found_2_1_0_check_the", "Found 2.1.0. Check the catalog for a migration release", "2.1.0 を確認しました。移行先がありません。カタログで配布状況を確認してください"),
+    PlacementFound210CheckThe => ("placement.found_2_1_0_check_the", "This is UNVET 2.1.0. There is no newer version to move it to yet", "UNVET 2.1.0 です。移せる新しい版は、まだありません"),
     PlacementInstallationChangedDuringVerification => ("placement.installation_changed_during_verification", "Installation changed during verification", "確認中に配置が変更されました"),
     PlacementInstallationChangedRegisterItAgain => ("placement.installation_changed_register_it_again", "Installation changed. Register it again", "配置が変更されています。再登録してください"),
     PlacementInstalledCouldNotCreateTestSettings => ("placement.installed_could_not_create_test_settings", "Installed. Could not create test settings", "導入済み。試験設定の作成に失敗しました"),

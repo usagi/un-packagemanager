@@ -59,6 +59,8 @@ fn open_https_url(url: &str) -> Result<()> {
 struct Os {
     /// The running app that opened this window.
     origin: Option<Arc<origin::Origin>>,
+    /// A UNVET 2.1.0 folder that waits for the list of releases.
+    migrate: Option<PathBuf>,
 }
 type FirstRunJob = Box<dyn FnOnce() -> Result<un_packagemanager::first_run::FirstRunOutcome> + Send>;
 /// A folder can be chosen in a dialog.
@@ -257,7 +259,7 @@ impl App {
             };
         let bundled_root = bundled.then(|| dir.canonicalize()).transpose()?;
         let mut h = Self::with(proxy, Setup {
-            os: Os { origin },
+            os: Os { origin, migrate: None },
             base,
             source,
             fonts,
@@ -424,6 +426,21 @@ impl App {
             self.choose(path, true)?
         }
         Ok(())
+    }
+    fn releases_arrived(&mut self, id: &str) {
+        if id != portable::PRODUCT {
+            return;
+        }
+        if let Some(path) = self.os.migrate.take() {
+            let result = if self.feed_state_for(id) == FeedState::Ready {
+                self.choose(path, true)
+            } else {
+                Err(anyhow::anyhow!(crate::language::msg(crate::language::Msg::HomeOffline)))
+            };
+            if let Err(e) = result {
+                self.record_notice(format!("{e:#}"));
+            }
+        }
     }
     fn install_unpm(&self) -> Result<String> {
         let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;

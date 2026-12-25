@@ -4,7 +4,7 @@
 
 ![UNPackageManager — Your version, in your folder.](docs/1.0.0/cover-en.png)
 
-UNPackageManager (UNPM) installs supported U.N. apps and lets you switch between versions. If you keep several copies of an app in different folders, you can choose which copy to update.
+UNPackageManager (UNPM) adds the apps of the U.N. series and updates them together when new versions arrive. You can also choose a version or return to an earlier one, and keep several copies of an app in separate folders.
 
 New users can start with the [User Manual (3-step quick start, screenshots, FAQ)](docs/manual.en.md) ([日本語](docs/manual.ja.md)).
 
@@ -15,9 +15,9 @@ Under **Assets** on [GitHub Releases](https://github.com/usagi/un-packagemanager
 | System | Download (replace VERSION with the release number) | First step |
 | --- | --- | --- |
 | Windows x64 | `un-packagemanager-VERSION-windows-x86_64.zip` | Extract the ZIP and open `un-packagemanager.exe` |
-| GNU/Linux x86_64 | `un-packagemanager-VERSION-linux-x86_64.tar.gz` | Extract the archive and run `./un-packagemanager --version` in the extracted folder |
+| GNU/Linux x86_64 | `un-packagemanager-VERSION-linux-x86_64.tar.gz` | Extract the archive and run `./un-packagemanager` |
 
-UNPM discovers catalog entries published in each product’s repository. A listed product may have no download that matches your selection. You can discover new products without reinstalling UNPM.
+**More apps** lists what each app’s repository has published. If an app has no version for your system yet, UNPM says so. New apps appear without reinstalling UNPM.
 
 ### Add a translation
 
@@ -26,35 +26,38 @@ Save one UTF-8 TOML file per language in the following directory and restart UNP
 - Windows uses `%LOCALAPPDATA%\UNPackageManager\languages`.
 - GNU/Linux uses `$XDG_CONFIG_HOME/UNPackageManager/languages` or `~/.config/UNPackageManager/languages` if unset.
 
-For example, save this as `fr-FR.toml` and select `fr-FR` with the language button.
+For example, save this as `fr-FR.toml` and select `fr-FR` under **Language**.
 
 ```toml
-nav.library = "Mes applis"
-library.count = "Dossiers %{n}"
+home.nav_apps = "Applications"
+home.update_all = "Tout mettre à jour (%{count})"
 service.start = "Démarrer"
 ```
 
-See the [keys and built-in translations](apps/windows/messages.rs). Keep variable names such as `%{n}` intact. Use `ja-JP.toml` or `en-US.toml` to override built-in translations. Additional languages use English for missing entries. An unknown key or mismatched variable invalidates the entire file. If a dictionary becomes unreadable, UNPM retains your preference and restores it on startup once the dictionary is available again. Provide fonts for your language. Command names, machine-readable output and some technical diagnostics remain unchanged.
+See the [keys and built-in translations](apps/windows/messages.rs). Keep variable names such as `%{count}` intact. Use `ja-JP.toml` or `en-US.toml` to override built-in translations. Additional languages use English for missing entries. An unknown key or mismatched variable invalidates the entire file. If a dictionary becomes unreadable, UNPM retains your preference and restores it on startup once the dictionary is available again. Provide fonts for your language. Command names, machine-readable output and some technical diagnostics remain unchanged.
 
 ## Display language
 
-Use the language button in the Windows or GNU/Linux interface to switch between **System**, **日本語** (Japanese) and **English**. The default, **System**, uses Japanese if your system language is Japanese and English otherwise. If no Japanese font is available, the interface opens in English and the button skips Japanese. UNPM saves the preference per user and shares it across standalone and bundled copies.
+Use **Language** in **Settings** to switch between **Auto**, **日本語** (Japanese) and **English**. The default, **Auto**, uses Japanese if your system language is Japanese and English otherwise. If no Japanese font is available, the interface opens in English and the button skips Japanese. UNPM saves the preference per user and shares it across standalone and bundled copies.
 
-## Windows
+## Use UNPM
 
-| Product catalog | Library |
+| Apps | Versions |
 | --- | --- |
-| [![Checking the stable release of UNPM](docs/1.0.0/catalog-en.png)](docs/1.0.0/catalog-en.png) | [![Live selected from three installations](docs/1.0.0/library-en.png)](docs/1.0.0/library-en.png) |
+| [![Three apps with new versions waiting](docs/manual/home-en.png)](docs/manual/home-en.png) | [![Choosing an earlier version from the list](docs/manual/versions-en.png)](docs/manual/versions-en.png) |
 
-The example shows three copies of one app. Live is for streaming, Studio for production and Portable for travel. Select a star to choose the copy you want to launch or update. Click either screenshot to enlarge it.
+The apps and version numbers shown are examples. Select a picture to enlarge it. Windows and GNU/Linux use the same pages.
 
-Extract the ZIP to a writable folder. Keep `UNPM-NOTICES.md` next to the executable.
+Extract UNPM to a writable folder. Keep `UNPM-NOTICES.md` next to the executable.
 
-- **Install an app.** Choose a product and version in the catalog, then select the parent folder for the installation. UNPM offers stable versions by default. Select **Include previews** to see prereleases.
-- **Manage an existing copy.** Register a supported portable installation in the library. Removing its registration leaves the app files in place.
-- **Update a bundled app.** Open `un-packagemanager.exe` inside the app folder to check for updates to that copy. The standalone and bundled versions share a library for the current Windows user.
+- **Get an app.** Choose it under **More apps** and confirm the folder. UNPM offers stable versions by default. Select **Previews too** to include prereleases.
+- **Update.** **Update all** updates what has arrived, one app after another. An app that fails stays on its previous version and the reason is shown. On Windows the update of an open app waits until you close it. On GNU/Linux the new version is used after you open the app again.
+- **Remove.** By default this only takes the app off the list. Its folder and settings stay.
+- **UNPM inside an app.** Open `un-packagemanager.exe` in the app folder for an update page about that app alone.
 
-You need an internet connection to fetch the initial catalog, check for releases and download packages. Select **Refresh catalog** to discover new products. The standalone app also refreshes the catalog on launch if the last fetch was at least 24 hours ago.
+You need an internet connection to get and update apps. UNPM refreshes the list on launch if the last fetch was at least 24 hours ago. Select **Check again** to do it at once.
+
+## More on Windows
 
 ### Migrate from UNVET 2.1.0
 
@@ -62,7 +65,7 @@ If the catalog offers a compatible U.N. Virtual Eye Tracker (UNVET) release, you
 
 1. Close any game connected to UNVET, then close UNVET.
 2. Open standalone UNPM from a folder outside UNVET.
-3. In **Library**, choose **Add folder…**. Select the folder containing `unvet-desktop.exe`.
+3. In **Settings**, select **Choose** next to **Add from a folder**. Pick the folder containing `unvet-desktop.exe`.
 4. Check the version and folder, then select **Back up and migrate**.
 
 UNPM installs the native version in the same folder only if all ten files from the 2.1.0 distribution match. It backs up those files in `.unpm-backup-2.1.0` and leaves settings and additional data in place. Avoid extracting a new package over the existing installation. If migration fails, UNPM attempts to restore the old files. You cannot switch back to 2.1.0 from the management screen.
@@ -71,7 +74,7 @@ You can return to earlier releases that support UNPM. Switching versions leaves 
 
 ### Update UNPM
 
-On Windows, select UNPackageManager in the standalone catalog. If a newer version is available, choose the option to update and restart. Opening a bundled copy still takes you to the original app. Each product keeps its bundled executable.
+If **Settings** shows a newer version of UNPM, select **Update and restart**. Each app keeps its bundled executable.
 
 When a Windows product downloaded and verified from GitHub includes a newer stable UNPM and its notices, UNPM saves them for shared use. To share a newer version bundled with another trusted app, run `un-packagemanager.exe self-share` in that app's folder. UNPM checks all managed product files. Saving a version does not activate it.
 
@@ -88,20 +91,19 @@ If the shared version fails, run `self-recover` from the original executable to 
 
 ### Recover an interrupted update or migration
 
-Reconnect any external drive at its original location. Launch a recovery-capable UNPM again as the same Windows user. If the bundled executable is missing, use the standalone app. Recovery also covers migrations interrupted before library registration.
+Reconnect any external drive at its original location. Launch a recovery-capable UNPM again as the same Windows user. If the bundled executable is missing, use the standalone app. Recovery also covers migrations interrupted before the app was listed.
 
 For operations started with recovery support, UNPM verifies the old files if interrupted before the commit and the new files if interrupted afterward. You can retry if recovery itself stops. If recovery is pending, avoid launching the app, extracting over it or deleting files. Keep the entire installation folder and the records under `%LOCALAPPDATA%\UNPackageManager\recovery-v2`. Recovery depends on those records and the files themselves.
 
-## GNU/Linux
+## More on GNU/Linux
 
-Use the command line to search the catalog and install a specific version. After setting up UN-AgentLink, use the service interface to check its status, stop it, switch to a downloaded version and resume accepting requests.
+Run `./un-packagemanager` without arguments to open the desktop window. It uses X11 or Wayland and fontconfig. The same can be done with commands such as `install ID`, `check-updates` and `update ID [VERSION]`. UN-AgentLink has its own service interface to check its status, stop it, switch to a downloaded version and resume accepting requests.
 
 ```sh
 PM_VERSION=1.0.0  # Example release
 tar -xzf "un-packagemanager-${PM_VERSION}-linux-x86_64.tar.gz"
 cd "un-packagemanager-${PM_VERSION}-linux-x86_64"
-./un-packagemanager --version
-./un-packagemanager catalog-discover
+./un-packagemanager
 ```
 
 The binary requires glibc 2.39 or later and libgcc_s.so.1. Service management requires a systemd user session. See the [GNU/Linux guide](apps/linux/README.md) for setup and recovery.

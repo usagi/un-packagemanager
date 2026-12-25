@@ -28,7 +28,7 @@ usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
 [[media]]
 role = "cover"
 path = "docs/1.0.0/cover.png"
-sha256 = "07d894d9204e594ee5f044d6a04f9801755acdc1ee1e55a37699a1ab19f31289"
+sha256 = "de04d30fc1e15ae50b1eb22d2caf02d323125e2d1ea0f6173e0984b7e5635171"
 credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
 license = "MIT"
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
@@ -37,7 +37,7 @@ alt = { ja = "UNPackageManager。使いたい版を、使いたい場所で。�
 [[media]]
 role = "cover"
 path = "docs/1.0.0/cover-en.png"
-sha256 = "b31e20f14529718cf10414ee977911e162e24d3d3f6a02b10917c77202e7985a"
+sha256 = "fc1feac6262d9e5562b8881e561617bb32365df7842924eee6eb94f5ae6c8de3"
 credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
 license = "MIT"
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]

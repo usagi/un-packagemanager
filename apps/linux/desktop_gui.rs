@@ -445,6 +445,7 @@ impl App {
     fn register_folder(&mut self) -> Result<()> {
         Ok(())
     }
+    fn releases_arrived(&mut self, _: &str) {}
     fn install_unpm(&self) -> Result<String> {
         let report = crate::self_install::install_self(&self.os.paths, true, true)?;
         Ok(language::format(

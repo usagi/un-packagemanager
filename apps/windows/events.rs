@@ -319,6 +319,15 @@ impl ApplicationHandler<Completion> for App {
                         if let home::Pick::New(_) = self.pick {
                             self.pick = home::Pick::New(self.product);
                         }
+                        // An app is only recognised once its product is known.
+                        if let Err(e) = self.reload() {
+                            self.record_notice(format!("{e:#}"));
+                        }
+                        if self.bundled.is_none()
+                            && let Err(e) = self.refresh_all_library_feeds(false)
+                        {
+                            self.record_notice(format!("{e:#}"));
+                        }
                         self.sync_pick();
                         self.load_icons();
                         if self.on_new() {
@@ -437,6 +446,7 @@ impl ApplicationHandler<Completion> for App {
                 {
                     let _ = self.choose_pick(home::Pick::App(id));
                 }
+                self.releases_arrived(&pid);
                 self.pressed = None;
                 self.regions.clear();
                 if let Some(w) = &self.win {

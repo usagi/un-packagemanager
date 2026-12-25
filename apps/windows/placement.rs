@@ -208,10 +208,24 @@ impl App {
                 Intent::Register(inspect(&path)?)
             } else {
                 un_packagemanager::legacy::check(&path)?;
-                ensure!(
-                    self.catalog_id() == portable::PRODUCT,
-                    crate::language::msg(crate::language::Msg::PlacementSelectAUnvetRelease)
-                );
+                self.product = self
+                    .shelf
+                    .entries
+                    .iter()
+                    .position(|e| e.product.id == portable::PRODUCT)
+                    .context(crate::language::msg(crate::language::Msg::PlacementFound210CheckThe))?;
+                match self.feed_state_for(portable::PRODUCT) {
+                    FeedState::Ready => {}
+                    // Ask again once the releases are known.
+                    state => {
+                        if state != FeedState::Checking {
+                            self.feed_for(portable::PRODUCT.to_owned())?;
+                        }
+                        self.os.migrate = Some(path);
+                        self.record_notice(crate::language::msg(crate::language::Msg::HomeLookingSub));
+                        return Ok(());
+                    }
+                }
                 Intent::Migrate(
                     self.install_offer()
                         .context(crate::language::msg(
