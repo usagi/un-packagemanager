@@ -53,6 +53,7 @@
 !/crates/unpm-build/src/gate/spdx.rs
 !/crates/unpm-build/src/lib.rs
 !/crates/unpm-build/src/linux.rs
+!/crates/unpm-build/src/members.rs
 !/crates/unpm-build/src/package.rs
 !/crates/unpm-build/src/versioning.rs
 !/crates/unpm-engine/Cargo.toml

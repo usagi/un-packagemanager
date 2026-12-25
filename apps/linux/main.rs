@@ -22,6 +22,7 @@ const FILES: [&str; 5] = [
 const META: &str = "un-package.json";
 const MARK: &str = ".unpm-transaction";
 const NEXT: &str = ".unpm-next";
+/// For UN-AgentLink, whose archives are read into memory.
 const MAX: u64 = 128 << 20;
 
 fn folder(v: &str) -> Result<String> {
@@ -153,7 +154,7 @@ fn record(dir: &Path, v: &str, digest: &str) -> Result<Value> {
     )
 }
 const ARCHIVE: &str = ".unpm-source.tar.gz";
-const MAX_RECORD: u64 = 64 << 10;
+const MAX_RECORD: u64 = unpm_build::members::MAX_META;
 fn check(root: &Path, v: &str) -> Result<String> {
     inspect_record(root, v, true)
 }
@@ -1097,10 +1098,10 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             )
             .context("no stable Linux release available")?;
             let offer = &offers[idx];
-            let bytes = src.download_offer_bytes(offer, None, |_, _| {})?;
+            let package = src.download_offer(offer, None, |_, _| {})?;
             let plock = prepare_and_lock_root(&root)?;
             let was_installed = backend::inspect_any(&root, false).is_ok();
-            src.stage_offer_bytes(&root, offer, &bytes)?;
+            src.stage_offer(&root, offer, package)?;
             backend::activate_spec(&spec, &root, &offer.version.to_string())?;
             let (_, state) = backend::inspect_any(&root, false)?;
             let pid = library.register(
@@ -1214,9 +1215,9 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                     .context("no update available")?;
                 &offers[idx]
             };
-            let bytes = src.download_offer_bytes(offer, None, |_, _| {})?;
+            let package = src.download_offer(offer, None, |_, _| {})?;
             let plock = lock_exclusive(real_dir(&row.root)?, "placement is busy")?;
-            src.stage_offer_bytes(&row.root, offer, &bytes)?;
+            src.stage_offer(&row.root, offer, package)?;
             backend::activate_spec(&spec, &row.root, &offer.version.to_string())?;
             let (_, state) = backend::inspect_any(&row.root, false)?;
             library.register(

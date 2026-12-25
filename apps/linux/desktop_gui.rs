@@ -287,7 +287,7 @@ fn place(
 ) -> Result<u32> {
     unpm_engine::first_run::check_min_unpm(offer.min_unpm.as_ref(), &manager::current())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let bytes = source.download_offer_bytes(offer, Some(cancel), |done, total| {
+    let package = source.download_offer(offer, Some(cancel), |done, total| {
         tell(portable::TransferProgress::Downloading { done, total })
     })?;
     tell(portable::TransferProgress::Applying);
@@ -295,7 +295,7 @@ fn place(
     if let Some(r) = expected {
         validate(r)?;
     }
-    source.stage_offer_bytes(root, offer, &bytes)?;
+    source.stage_offer(root, offer, package)?;
     backend::activate_spec(&offer.spec, root, &offer.version.to_string())?;
     let (_, st) = backend::inspect_any(root, false)?;
     ensure!(st.version == offer.version, language::msg(language::Msg::ManagerInstalledVersionMismatch));

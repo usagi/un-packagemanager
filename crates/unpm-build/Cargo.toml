@@ -1,12 +1,12 @@
 [package]
 name = "unpm-build"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/usagi/un-packagemanager"
 documentation = "https://docs.rs/unpm-build"
 readme = "README.md"
-include = ["/Cargo.toml", "/README.md", "/LICENSE", "/src/lib.rs", "/src/package.rs", "/src/linux.rs", "/src/versioning.rs", "/src/gate/mod.rs", "/src/gate/date.rs", "/src/gate/spdx.rs", "/src/gate/cargo.rs", "/src/gate/npm.rs", "/src/bin/unpm-gate.rs", "/examples/release.rs"]
+include = ["/Cargo.toml", "/README.md", "/LICENSE", "/src/lib.rs", "/src/members.rs", "/src/package.rs", "/src/linux.rs", "/src/versioning.rs", "/src/gate/mod.rs", "/src/gate/date.rs", "/src/gate/spdx.rs", "/src/gate/cargo.rs", "/src/gate/npm.rs", "/src/bin/unpm-gate.rs", "/examples/release.rs"]
 description = "UN series version planning and deterministic portable package creation"
 categories = ["development-tools::build-utils"]
 

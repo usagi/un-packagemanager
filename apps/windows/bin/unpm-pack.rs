@@ -149,7 +149,7 @@ fn main() -> Result<()> {
         id: PRODUCT,
         repository: REPO,
         target: TARGET,
-        files: product_files(stage.join(WEB_DLL).try_exists()?),
+        files: &FILES,
         version,
         manager: unpm_build::Manager {
             exe: &manager,

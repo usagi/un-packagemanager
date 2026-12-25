@@ -6,6 +6,8 @@ fn default_id() -> String {
     PRODUCT.into()
 }
 const PLAN: &str = "plan-v2.json";
+/// A plan lists the files of two versions.
+const MAX_PLAN: u64 = 2 * MAX_META + 65536;
 const BACKUP: &str = ".unpm-backup-2.1.0";
 type Files = BTreeMap<String, String>;
 
@@ -48,56 +50,30 @@ fn ticket(bytes: &[u8]) -> Result<PathBuf> {
     Ok(home()?.join(format!("{}.json", digest(bytes))))
 }
 
-fn safe_member_name(n: &str) -> bool {
-    !n.is_empty()
-        && n != "."
-        && n != ".."
-        && !n.contains(['/', '\\', ':', '\0'])
-        && !n.chars().any(char::is_control)
-}
-
 fn read_plan(path: &Path) -> Result<(Vec<u8>, Plan)> {
     ensure!(
-        regular(path)? && path.metadata()?.len() <= 65536,
+        regular(path)? && path.metadata()?.len() <= MAX_PLAN,
         crate::language::msg(crate::language::Msg::RecoveryCheckTheRecoveryRecord)
     );
     let data = fs::read(path)?;
     let p: Plan = serde_json::from_slice(&data)?;
     ensure!(!p.legacy() || p.product == PRODUCT, "invalid migration");
-    if p.product == PRODUCT {
-        let policy = Policy::for_id(&p.product)?;
-        for (files, legacy) in [(&p.before, p.legacy()), (&p.after, false)] {
-            let web = files.contains_key(WEB_DLL);
-            let names = policy.files(web);
-            ensure!(
-                files.len() == names.len() + if legacy { 0 } else { 2 }
-                    && names.iter().all(|n| files.contains_key(*n))
-                    && (if legacy {
-                        web
-                    } else {
-                        files.contains_key(META) && files.contains_key(MANAGER)
-                    })
-                    && files
-                        .values()
-                        .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-                crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
-            );
-        }
-    } else {
-        // For non-UNVET products, validate directly from the durable plan so updates
-        // that add/remove files or follow a catalog change always remain recoverable.
-        for files in [&p.before, &p.after] {
-            ensure!(
-                !files.is_empty()
-                    && files.contains_key(META)
-                    && files.contains_key(MANAGER)
-                    && files.keys().all(|k| safe_member_name(k))
-                    && files
-                        .values()
-                        .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-                crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
-            );
-        }
+    let digests =
+        |files: &Files| files.values().all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Validate directly from the durable plan, so updates that add or remove files
+    // or follow a catalog change always remain recoverable.
+    for (files, legacy) in [(&p.before, p.legacy()), (&p.after, false)] {
+        let known = if legacy {
+            *files == crate::legacy::old_files()
+        } else {
+            files.contains_key(META)
+                && files.contains_key(MANAGER)
+                && members::check_names(files.keys().map(String::as_str), true).is_ok()
+        };
+        ensure!(
+            known && digests(files),
+            crate::language::msg(crate::language::Msg::RecoveryInvalidRecoveryFileList)
+        );
     }
     ensure!(
         !p.keep_manager || (!p.legacy() && p.before[MANAGER] == p.after[MANAGER]),
@@ -126,12 +102,12 @@ fn pause(point: &str) {
     let _ = point;
 }
 
-fn matches_file(path: &Path, h: &str) -> Result<bool> {
-    if !regular(path)? {
+fn matches_file(base: &Path, name: &str, h: &str) -> Result<bool> {
+    let Some(path) = member_file(base, name)? else {
         return Ok(false);
-    }
+    };
     ensure!(
-        hash(path)? == h,
+        hash(&path)? == h,
         crate::language::format(
             crate::language::Msg::PreservedFile,
             &[("path", &path.display().to_string())]
@@ -146,7 +122,7 @@ fn verify_set(dir: &Path, files: &Files) -> Result<()> {
     );
     for (n, h) in files {
         ensure!(
-            matches_file(&dir.join(n), h)?,
+            matches_file(dir, n, h)?,
             crate::language::format(
                 crate::language::Msg::MissingRecovery,
                 &[("name", &n.to_string())]
@@ -160,17 +136,18 @@ fn inspect_dir(dir: &Path, files: &Files) -> Result<()> {
         directory(dir)?,
         crate::language::msg(crate::language::Msg::RecoveryBackupFolderMissing)
     );
-    for f in fs::read_dir(dir)? {
-        let f = f?;
-        let name = f.file_name();
-        let h = name
-            .to_str()
-            .and_then(|n| files.get(n))
-            .context(crate::language::msg(
-                crate::language::Msg::RecoveryUnknownBackupDataPreserved,
-            ))?;
+    let unknown = || crate::language::msg(crate::language::Msg::RecoveryUnknownBackupDataPreserved);
+    for name in members::list(dir).with_context(unknown)? {
+        if name.ends_with('/') {
+            ensure!(
+                files.keys().any(|n| n.starts_with(&name)) && directory(&at(dir, name.trim_end_matches('/')))?,
+                unknown()
+            );
+            continue;
+        }
+        let h = files.get(&name).with_context(unknown)?;
         ensure!(
-            matches_file(&f.path(), h)?,
+            matches_file(dir, &name, h)?,
             crate::language::msg(crate::language::Msg::RecoveryBackupFileMissing)
         );
     }
@@ -200,33 +177,30 @@ impl Plan {
             .map(String::as_str)
             .collect();
         for name in all_names {
-            let dst = self.root.join(name);
-            let saved = old.join(name);
-            let staged = new.join(name);
+            let installed = member_file(&self.root, name)?.is_some();
+            let backed = member_file(old, name)?.is_some();
+            let staged = member_file(new, name)?.is_some();
             if self.skip(name) {
                 ensure!(
-                    !regular(&saved)?
-                        && !regular(&staged)?
-                        && matches_file(&dst, &self.before[name])?,
+                    !backed && !staged && matches_file(&self.root, name, &self.before[name])?,
                     crate::language::msg(crate::language::Msg::RecoveryUnpmHasChanged)
                 );
                 continue;
             }
-            let backed = regular(&saved)?;
             if backed {
                 restore.push(name);
             }
             if self.before.contains_key(name) && !backed {
                 ensure!(
-                    matches_file(&dst, &self.before[name])?,
+                    matches_file(&self.root, name, &self.before[name])?,
                     crate::language::format(
                         crate::language::Msg::MissingOriginal,
                         &[("name", &name.to_string())]
                     )
                 );
-            } else if regular(&dst)? {
-                if regular(&staged)? {
-                    // F-03: newly added file was never moved out of staging, so `dst` is a pre-existing
+            } else if installed {
+                if staged {
+                    // F-03: newly added file was never moved out of staging, so this is a pre-existing
                     // foreign file colliding with the update. Preserve it while restoring `before`.
                     continue;
                 }
@@ -234,7 +208,7 @@ impl Plan {
                     crate::language::Msg::RecoveryUnmanagedFilePreserved,
                 ))?;
                 ensure!(
-                    matches_file(&dst, h)?,
+                    matches_file(&self.root, name, h)?,
                     crate::language::format(
                         crate::language::Msg::DestinationExists,
                         &[("name", &name.to_string())]
@@ -244,10 +218,14 @@ impl Plan {
             }
         }
         for name in undo {
-            move_new(&self.root.join(name), &new.join(name))?;
+            make_parents(new, name)?;
+            move_new(&at(&self.root, name), &at(new, name))?;
         }
+        // A new folder may stand where an old file belongs.
+        prune(&self.root, self.after.keys(), &self.before);
         for (i, name) in restore.into_iter().enumerate() {
-            move_new(&old.join(name), &self.root.join(name))?;
+            make_parents(&self.root, name)?;
+            move_new(&at(old, name), &at(&self.root, name))?;
             pause(&format!("restore:{}", i + 1));
         }
         verify_set(&self.root, &self.before)
@@ -314,7 +292,8 @@ pub(crate) fn run(
         let old = tx.join("old");
         let new = tx.join("new");
         for (i, n) in plan.before.keys().filter(|n| !plan.skip(n)).enumerate() {
-            move_new(&root.join(n), &old.join(n)).with_context(|| {
+            make_parents(&old, n)?;
+            move_new(&at(root, n), &at(&old, n)).with_context(|| {
                 crate::language::format(
                     crate::language::Msg::BackupFailed,
                     &[("name", &n.to_string())],
@@ -323,6 +302,8 @@ pub(crate) fn run(
             pause(&format!("old:{}", i + 1));
         }
         inspect_dir(&old, &plan.before)?;
+        // A new file may stand where an old folder was.
+        prune(root, plan.before.keys(), &plan.after);
         after(0)?;
         for (i, n) in plan
             .after
@@ -331,7 +312,8 @@ pub(crate) fn run(
             .filter(|n| !plan.skip(n))
             .enumerate()
         {
-            move_new(&new.join(n), &root.join(n))?;
+            make_parents(root, n)?;
+            move_new(&at(&new, n), &at(root, n))?;
             pause(&format!("new:{}", i + 1));
             after(i + 1)?;
         }
@@ -402,6 +384,7 @@ pub(super) fn finish(root: &Path) -> Result<()> {
     inspect_dir(&new, &p.after)?;
     if committed {
         verify_set(root, &p.after)?;
+        prune(root, p.before.keys(), &p.after);
         ensure!(
             p.product != PRODUCT || p.after.contains_key(WEB_DLL) || !regular(&root.join(WEB_DLL))?,
             crate::language::msg(crate::language::Msg::RecoveryUnmanagedDllDetected)
@@ -435,11 +418,11 @@ pub(super) fn finish(root: &Path) -> Result<()> {
         let dir = done.join(dir);
         if directory(&dir).unwrap_or(false) {
             for (name, expected) in files {
-                let f = dir.join(name);
-                if matches_file(&f, expected).unwrap_or(false) {
-                    let _ = fs::remove_file(f);
+                if matches_file(&dir, name, expected).unwrap_or(false) {
+                    let _ = fs::remove_file(at(&dir, name));
                 }
             }
+            prune(&dir, files.keys(), &Files::new());
             let _ = fs::remove_dir(dir);
         }
     }

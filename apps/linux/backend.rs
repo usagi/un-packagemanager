@@ -3,6 +3,7 @@
 use super::*;
 use crate::catalog_data::{LaunchMode, Product};
 use std::process::{Command, Stdio};
+use unpm_build::members::{self, MAX_BYTES};
 use unpm_engine::{
     backend::{DeploymentBackend, ProcessRunner, SelfInstall, ShellIntegration},
     error::{EngineError, ErrorCode},
@@ -130,7 +131,10 @@ fn record_spec_inner(
             "{} {n}",
             crate::language::msg(crate::language::Msg::ManagerWrongPermissions)
         );
-        files[n] = json!(hash(&bounded(&p, MAX)?));
+        for parent in members::parents(n) {
+            real_dir(&dir.join(parent))?;
+        }
+        files[n] = json!(hash_file(open_regular(&p)?)?);
         file_names.insert(n.clone());
     }
     let mut out = json!({
@@ -226,17 +230,70 @@ pub fn load_first_run_info(root: &Path) -> Result<LinuxFirstRunInfo> {
     })
 }
 
+/// Hash everything from `r` while writing it to `w`.
+fn copy_hashed(r: &mut dyn Read, w: &mut dyn Write) -> Result<String> {
+    let mut digest = Sha256::new();
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex::encode(digest.finalize()));
+        }
+        digest.update(&buf[..n]);
+        w.write_all(&buf[..n])?;
+    }
+}
+fn hash_file(mut f: File) -> Result<String> {
+    copy_hashed(&mut f, &mut std::io::sink())
+}
+/// [`bounded`] for files too large to keep in memory.
+fn open_regular(p: &Path) -> Result<File> {
+    let m = p.symlink_metadata()?;
+    ensure!(
+        m.is_file() && m.len() <= MAX_BYTES && m.nlink() == 1,
+        "{}: {}",
+        crate::language::msg(crate::language::Msg::ManagerInvalidFile),
+        p.display()
+    );
+    Ok(File::open(p)?)
+}
+/// Counts what is still missing from a member.
+struct CountDown<'a>(&'a mut dyn Read, &'a mut u64);
+impl Read for CountDown<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        *self.1 = self.1.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+fn create_from(p: &Path, r: &mut dyn Read, mode: u32) -> Result<String> {
+    let mut f = File::create_new(p)?;
+    let digest = copy_hashed(r, &mut f)?;
+    f.set_permissions(fs::Permissions::from_mode(mode))?;
+    f.sync_all()?;
+    Ok(digest)
+}
+fn make_parents(dir: &Path, name: &str) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    for parent in members::parents(name) {
+        let p = dir.join(parent);
+        if !exists(&p)? {
+            fs::DirBuilder::new().mode(0o700).create(&p)?;
+        }
+        real_dir(&p)?;
+    }
+    Ok(())
+}
+
 pub fn members_spec(
     spec: &LinuxSpec,
-    bytes: &[u8],
+    archive: File,
     name: &str,
-    mut consume: impl FnMut(&str, &[u8]) -> Result<()>,
+    mut consume: impl FnMut(&str, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
-    if spec.is_legacy_agent_link() {
-        return members(bytes, name, consume);
-    }
-    let mut tar = tar::Archive::new(flate2::bufread::GzDecoder::new(bytes).take(MAX + 1));
-    let mut left = MAX;
+    let archive = std::io::BufReader::new(archive);
+    let mut tar = tar::Archive::new(flate2::bufread::GzDecoder::new(archive).take(MAX_BYTES + 1));
+    let mut left = MAX_BYTES;
     for e in tar.entries()?.raw(true) {
         let mut e = e?;
         let n = spec
@@ -254,13 +311,12 @@ pub fn members_spec(
             crate::language::msg(crate::language::Msg::ManagerInvalidEntry)
         );
         left -= e.size();
-        let mut b = Vec::new();
-        e.read_to_end(&mut b)?;
+        let mut short = e.size();
+        consume(n, &mut CountDown(&mut e, &mut short))?;
         ensure!(
-            b.len() as u64 == e.size(),
+            short == 0,
             crate::language::msg(crate::language::Msg::ManagerShortMember)
         );
-        consume(n, &b)?;
     }
     let mut tail = tar.into_inner();
     let mut buf = [0; 8192];
@@ -275,7 +331,7 @@ pub fn members_spec(
         );
     }
     ensure!(
-        tail.limit() > 0 && tail.into_inner().into_inner().is_empty(),
+        tail.limit() > 0 && tail.into_inner().into_inner().read(&mut buf)? == 0,
         crate::language::msg(crate::language::Msg::ManagerArchiveTooLargeOrTrailingStream)
     );
     Ok(())
@@ -305,24 +361,34 @@ pub fn stage_spec(
     digest: &str,
     compat: Option<bool>,
 ) -> Result<()> {
+    ensure!(
+        path.file_name() == Some(spec.archive_filename(v)?.as_ref()),
+        crate::language::msg(crate::language::Msg::ManagerWrongFilename)
+    );
+    stage_file(spec, root, v, open_regular(path)?, digest, compat)
+}
+
+/// Unpack an archive whose release name was checked by the caller.
+pub fn stage_file(
+    spec: &LinuxSpec,
+    root: &Path,
+    v: &str,
+    mut archive: File,
+    digest: &str,
+    compat: Option<bool>,
+) -> Result<()> {
     if spec.is_legacy_agent_link() {
         if already_staged(spec, root, v, digest)? {
             return Ok(());
         }
-        return stage(root, v, path, digest, compat);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(spec.archive_filename(v)?);
+        create_from(&path, &mut archive, 0o600)?;
+        return stage(root, v, &path, digest, compat);
     }
     fs::create_dir_all(root)?;
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let name = spec.folder(v)?;
-    let bytes = bounded(path, MAX)?;
-    ensure!(
-        hash(&bytes) == digest,
-        crate::language::msg(crate::language::Msg::ManagerArchiveSha256Mismatch)
-    );
-    ensure!(
-        path.file_name() == Some(format!("{name}-linux-x86_64.tar.gz").as_ref()),
-        crate::language::msg(crate::language::Msg::ManagerWrongFilename)
-    );
     let target_dir = root.join(&name);
     if already_staged(spec, root, v, digest)? {
         return Ok(());
@@ -332,10 +398,20 @@ pub fn stage_spec(
         .tempdir_in(root)?;
     let dir = temp.path();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    members_spec(spec, &bytes, &name, |n, data| {
-        create(&dir.join(n), data, spec.file_mode(n))
+    // Unpack only the private copy whose digest was checked.
+    let copy = dir.join(ARCHIVE);
+    ensure!(
+        create_from(&copy, &mut archive, 0o600)? == digest,
+        crate::language::msg(crate::language::Msg::ManagerArchiveSha256Mismatch)
+    );
+    members_spec(spec, open_regular(&copy)?, &name, |n, data| {
+        make_parents(dir, n)?;
+        create_from(&dir.join(n), data, spec.file_mode(n)).map(|_| ())
     })?;
-    create(&dir.join(ARCHIVE), &bytes, 0o600)?;
+    let folders: std::collections::BTreeSet<_> = spec.files.iter().flat_map(|n| members::parents(n)).collect();
+    for folder in folders {
+        real_dir(&dir.join(folder))?.sync_all()?;
+    }
     let m = record_spec(spec, dir, v, digest)?;
     let m_bytes = serde_json::to_vec(&m)?;
     // FR-13: reject oversized combined local manifest before finalizing stage.
@@ -364,18 +440,18 @@ pub fn inspect_spec(spec: &LinuxSpec, root: &Path, v: &str, verify_archive: bool
         crate::language::msg(crate::language::Msg::ManagerInvalidRecord)
     );
     if verify_archive {
-        let bytes = bounded(&dir.join(ARCHIVE), MAX)?;
+        let archive = dir.join(ARCHIVE);
         ensure!(
-            m["archive"] == hash(&bytes),
+            m["archive"] == hash_file(open_regular(&archive)?)?,
             crate::language::msg(crate::language::Msg::ManagerStoredArchiveMismatch)
         );
         let mut files = json!({});
-        members_spec(spec, &bytes, &name, |n, data| {
+        members_spec(spec, open_regular(&archive)?, &name, |n, data| {
             ensure!(
                 files.get(n).is_none(),
                 crate::language::msg(crate::language::Msg::ManagerDuplicateMember)
             );
-            files[n] = json!(hash(data));
+            files[n] = json!(copy_hashed(data, &mut std::io::sink())?);
             Ok(())
         })?;
         ensure!(
@@ -402,11 +478,10 @@ pub fn inspect_spec(spec: &LinuxSpec, root: &Path, v: &str, verify_archive: bool
         "{}: {v}",
         crate::language::msg(crate::language::Msg::ManagerInstalledFilesDiffer)
     );
-    for e in fs::read_dir(&dir)? {
-        let e = e?;
-        let n = e.file_name();
+    let known = members::expected_list(spec.files.iter().map(String::as_str));
+    for n in members::list(&dir)? {
         ensure!(
-            n == MARK || n == META || n == ARCHIVE || spec.files.iter().any(|s| n == s.as_str()),
+            [MARK, META, ARCHIVE].contains(&n.as_str()) || known.contains(&n),
             "{} {n:?}",
             crate::language::msg(crate::language::Msg::ManagerUnexpectedEntry)
         );
@@ -429,6 +504,7 @@ pub fn spec_from_manifest(m: &Value, directory: &str) -> Result<LinuxSpec> {
         .as_object()
         .context(crate::language::msg(crate::language::Msg::ManagerInvalidRecord))?;
     let files: Vec<String> = files_obj.keys().cloned().collect();
+    members::check_names(files.iter().map(String::as_str), false).map_err(anyhow::Error::msg)?;
     let executables: Vec<String> = m["executables"]
         .as_array()
         .context(crate::language::msg(crate::language::Msg::ManagerInvalidRecord))?
@@ -1026,5 +1102,42 @@ fn a_version_that_is_still_in_place_can_be_used_again() -> Result<()> {
         assert!(stage_spec(&spec, &root, "1.0.3", &other, &other_sha, None).is_err());
         inspect_spec(&spec, &root, "1.0.3", true)?;
     }
+    Ok(())
+}
+
+#[test]
+fn folders_are_unpacked_checked_and_kept_apart() -> Result<()> {
+    let spec = LinuxSpec {
+        id: "demo".into(),
+        directory: "Demo".into(),
+        files: vec!["demo".into(), "libstdc++.so.6".into(), "models/ja/voice.onnx".into()],
+        executables: vec!["demo".into()],
+        launch: "demo".into(),
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Demo");
+    for v in ["1.0.0", "1.1.0"] {
+        let (gz, digest) = build_test_tar_gz(&spec, v, v.as_bytes())?;
+        let path = tmp.path().join(spec.archive_filename(v)?);
+        create(&path, &gz, 0o600)?;
+        stage_spec(&spec, &root, v, &path, &digest, None)?;
+        activate_spec(&spec, &root, v)?;
+    }
+    inspect_spec(&spec, &root, "1.0.0", true)?;
+    let models = root.join("demo-1.1.0/models");
+    assert_eq!(models.metadata()?.mode() & 0o777, 0o700);
+    assert_eq!(inspect_any(&root, true)?.0.files.len(), 3);
+    // Nothing unlisted, linked, or missing passes, however deep it is.
+    let extra = models.join("ja/extra");
+    fs::write(&extra, b"x")?;
+    assert!(inspect_spec(&spec, &root, "1.1.0", false).is_err());
+    fs::remove_file(&extra)?;
+    fs::create_dir(models.join("empty"))?;
+    assert!(inspect_spec(&spec, &root, "1.1.0", false).is_err());
+    fs::remove_dir(models.join("empty"))?;
+    inspect_spec(&spec, &root, "1.1.0", false)?;
+    fs::rename(&models, tmp.path().join("moved"))?;
+    symlink(tmp.path().join("moved"), &models)?;
+    assert!(inspect_spec(&spec, &root, "1.1.0", false).is_err());
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "un-packagemanager"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Application integration with a bundled UN Package Manager"
 license = "MIT"

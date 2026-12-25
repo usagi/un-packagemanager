@@ -46,6 +46,10 @@ const OLD: [(&str, &str); 10] = [
         "da4d2c6d24c38e5a58410d02044f1b31b7ecd74c95772c2b27be4e2ae0bcaf1e",
     ),
 ];
+/// UNVET 2.1.0, the only version that was installed without UNPM.
+pub(crate) fn old_files() -> std::collections::BTreeMap<String, String> {
+    OLD.into_iter().map(|(n, h)| (n.into(), h.into())).collect()
+}
 const BACKUP: &str = ".unpm-backup-2.1.0";
 
 fn verify_old(dir: &Path) -> Result<()> {
@@ -137,10 +141,6 @@ fn execute(
                 )
             })?;
     }
-    let before = OLD
-        .into_iter()
-        .map(|(n, h)| (n.to_string(), h.to_string()))
-        .collect();
-    recovery::run(root, before, &next, stage, after)?;
+    recovery::run(root, old_files(), &next, stage, after)?;
     Ok(next)
 }

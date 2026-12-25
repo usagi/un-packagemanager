@@ -12,7 +12,7 @@ const MANAGER: &str = if cfg!(windows) {
 } else {
     "un-packagemanager"
 };
-const MAX_META: u64 = 64 * 1024;
+const MAX_META: u64 = 1 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Discovery {
@@ -144,7 +144,7 @@ fn discover(dir: &Path, product: &str, verify: bool) -> io::Result<Option<Discov
     let manifest: serde_json::Value = serde_json::from_slice(&data)
         .map_err(|_| invalid("unexpected UNPM product or schema"))?;
 
-    if manifest["schema"] == 2 {
+    if manifest["schema"] == 2 || manifest["schema"] == 3 {
         let manager = dir.join(MANAGER);
         match manager.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -349,6 +349,12 @@ fn local_only() -> io::Result<()> {
     )?;
     assert!(discover(dir, "another", true).is_err());
     assert_eq!(discover(dir, "unvet", true)?, Some(Discovery::Bundled(exe.clone())));
+    let text = fs::read_to_string(&meta)?;
+    fs::write(&meta, text.replace("\"schema\":2", "\"schema\":3"))?;
+    assert_eq!(discover(dir, "unvet", true)?, Some(Discovery::Bundled(exe.clone())));
+    fs::write(&meta, text.replace("\"schema\":2", "\"schema\":4"))?;
+    assert!(discover(dir, "unvet", true).is_err());
+    fs::write(&meta, text)?;
     fs::write(exe, b"changed")?;
     assert!(discover(dir, "unvet", true).is_err());
     fs::write(meta, "{}")?;

@@ -70,9 +70,9 @@ fn read_verified_target(
         .files
         .get(&action.target)
         .context("first-run target missing from verified manifest")?;
-    let target_path = root.join(&action.target);
+    let target_path = portable::at(root, &action.target);
     ensure!(
-        portable::regular(&target_path)?,
+        portable::member_file(root, &action.target)?.is_some(),
         "first-run target is missing or not a regular file: {}",
         target_path.display()
     );

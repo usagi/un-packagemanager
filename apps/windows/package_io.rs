@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Cursor, Read},
+    io::{BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use unpm_build::members::{self, MAX_BYTES as LIMIT, MAX_META};
 
 pub const META: &str = "un-package.json";
 pub const MANAGER: &str = "un-packagemanager.exe";
@@ -18,8 +19,9 @@ pub const PRODUCT: &str = "unvet";
 pub const REPO: &str = "usagi/un-virtual-eye-tracker";
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
 pub const WEB_DLL: &str = "unvet_desktop_lib.dll";
-pub const FILES: [&str; 10] = [
-    "unvet-desktop.exe",
+/// What `unpm-pack` puts into the UNVET package.
+pub const FILES: [&str; 9] = [
+    "unvet.exe",
     "unvet-cli.exe",
     "NPClient.dll",
     "NPClient64.dll",
@@ -28,16 +30,7 @@ pub const FILES: [&str; 10] = [
     "LICENSE",
     "README.md",
     "THIRD_PARTY_NOTICES.md",
-    WEB_DLL,
 ];
-pub fn product_files(web: bool) -> &'static [&'static str] {
-    if web {
-        &FILES
-    } else {
-        &FILES[..FILES.len() - 1]
-    }
-}
-const LIMIT: u64 = 128 * 1024 * 1024;
 const PENDING: &str = ".unpm-transaction";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,16 +98,74 @@ pub(crate) fn regular(p: &Path) -> Result<bool> {
     }
     Ok(true)
 }
-fn safe_flat_member(k: &str) -> bool {
-    !k.is_empty()
-        && k.len() <= 128
-        && !k.starts_with('.')
-        && !k.ends_with('.')
-        && !k.contains('/')
-        && !k.contains('\\')
-        && !k.contains("..")
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+/// Where `name` from a file list belongs below `base`.
+pub fn at(base: &Path, name: &str) -> PathBuf {
+    name.split('/').fold(base.to_owned(), |p, part| p.join(part))
+}
+/// The regular file `name` below `base`, if there is one. A link or junction on the way is an error.
+pub(crate) fn member_file(base: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let real_folder = |p: &Path| -> Result<bool> {
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() => Ok(false),
+            _ => directory(p),
+        }
+    };
+    for dir in members::parents(name) {
+        if !real_folder(&at(base, dir))? {
+            return Ok(None);
+        }
+    }
+    let path = at(base, name);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        directory(&path)?;
+        return Ok(None);
+    }
+    Ok(regular(&path)?.then_some(path))
+}
+/// Create the folders that `name` needs below `base`.
+pub(crate) fn make_parents(base: &Path, name: &str) -> Result<()> {
+    for dir in members::parents(name) {
+        let dir = at(base, dir);
+        if !directory(&dir)? {
+            fs::create_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+/// Remove the folders of `gone` that are empty now and that `kept` does not need.
+pub(crate) fn prune<'a>(
+    base: &Path,
+    gone: impl Iterator<Item = &'a String>,
+    kept: &BTreeMap<String, String>,
+) {
+    let kept: std::collections::BTreeSet<_> = kept.keys().flat_map(|n| members::parents(n)).collect();
+    let dirs: std::collections::BTreeSet<_> =
+        gone.flat_map(|n| members::parents(n)).filter(|d| !kept.contains(d)).collect();
+    for dir in dirs.into_iter().rev() {
+        let real = members::parents(dir)
+            .chain([dir])
+            .all(|d| directory(&at(base, d)).unwrap_or(false));
+        if real {
+            let _ = fs::remove_dir(at(base, dir));
+        }
+    }
+}
+/// A file outside `old` that a newly added `name` would replace or need to move.
+fn blocked_by(root: &Path, name: &str, old: &BTreeMap<String, String>) -> Result<Option<String>> {
+    for dir in members::parents(name) {
+        if !old.contains_key(dir) && member_file(root, dir)?.is_some() {
+            return Ok(Some(dir.into()));
+        }
+    }
+    if member_file(root, name)?.is_some() {
+        return Ok(Some(name.into()));
+    }
+    let path = at(root, name);
+    if path.is_dir() {
+        let inside = members::list(&path)?.into_iter().map(|n| format!("{name}/{n}"));
+        return Ok(inside.filter(|n| !n.ends_with('/')).find(|n| !old.contains_key(n)));
+    }
+    Ok(None)
 }
 
 fn validate_manifest_fields(m: &Manifest, policy: &Policy) -> Result<()> {
@@ -135,28 +186,21 @@ fn validate_manifest_fields(m: &Manifest, policy: &Policy) -> Result<()> {
     let req_exec = m.executable.as_deref().unwrap_or(&policy.executable);
     ensure!(
         req_exec.to_ascii_lowercase().ends_with(".exe")
+            && !req_exec.contains('/')
             && !req_exec.eq_ignore_ascii_case(MANAGER)
             && m.files.contains_key(req_exec),
         crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
     );
-    if m.id == PRODUCT {
-        let files = policy.files(m.files.contains_key(WEB_DLL));
-        ensure!(
-            m.files.len() == files.len() + 1
-                && files
-                    .into_iter()
-                    .chain([MANAGER])
-                    .all(|n| m.files.contains_key(n)),
-            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
-        );
-    } else {
-        ensure!(
-            (2..=129).contains(&m.files.len())
-                && m.files.contains_key(MANAGER)
-                && m.files.keys().all(|k| safe_flat_member(k)),
-            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
-        );
-    }
+    let names = m.files.keys().map(String::as_str);
+    members::check_names(names.clone().chain([META]), true)
+        .map_err(anyhow::Error::msg)
+        .context(crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList))?;
+    // Schema 2 promises that every UNPM can read the package.
+    let extended = names.clone().any(|n| n.contains(['/', '+']));
+    ensure!(
+        m.files.contains_key(MANAGER) && !(extended && m.schema == 2),
+        crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+    );
     if m.schema == 3 && !m.first_run.is_empty() {
         let managed: std::collections::BTreeSet<String> = m.files.keys().cloned().collect();
         unpm_engine::first_run::validate_actions(
@@ -176,7 +220,7 @@ impl Manifest {
     pub fn load_with_base(root: &Path, base: Option<&Path>) -> Result<Self> {
         let path = root.join(META);
         ensure!(
-            regular(&path)? && path.metadata()?.len() < 65536,
+            regular(&path)? && path.metadata()?.len() < MAX_META,
             crate::language::msg(crate::language::Msg::PackageIoCheckTheManifest)
         );
         let m: Self = serde_json::from_slice(&fs::read(path)?)?;
@@ -202,9 +246,9 @@ impl Manifest {
     }
     pub fn verify(&self, root: &Path) -> Result<()> {
         for (n, h) in &self.files {
-            let p = root.join(n);
+            let p = member_file(root, n)?;
             ensure!(
-                regular(&p)? && hash(&p)? == *h,
+                p.map(|p| hash(&p)).transpose()?.as_ref() == Some(h),
                 crate::language::format(
                     crate::language::Msg::FileChanged,
                     &[("name", &n.to_string())]
@@ -300,12 +344,13 @@ impl Release {
         })
     }
 }
-fn http_agent(body_timeout_secs: u64, global_timeout_secs: Option<u64>) -> ureq::Agent {
+/// `stall_secs` limits each wait for more data, not the whole download.
+fn http_agent(stall_secs: u64, global_timeout_secs: Option<u64>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(body_timeout_secs)))
+        .timeout_per_read(Some(Duration::from_secs(stall_secs)))
         .timeout_global(global_timeout_secs.map(Duration::from_secs))
         .build()
         .into()
@@ -333,13 +378,11 @@ fn fetch(url: &str, limit: u64) -> Result<Vec<u8>> {
 }
 fn fetch_with_progress(
     url: &str,
-    limit: u64,
+    offer: &Offer,
+    out: &mut File,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<Vec<u8>> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(DownloadCancelled.into());
-    }
+) -> Result<()> {
     let agent = http_agent(30, None);
     let mut resp = agent
         .get(url)
@@ -351,11 +394,21 @@ fn fetch_with_progress(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     check_status(resp.status().as_u16(), ra.as_deref())?;
-    let mut reader = resp.body_mut().as_reader().take(limit + 1);
-    let mut out = Vec::with_capacity(limit.min(8 << 20) as usize);
-    let mut buf = [0u8; 65536];
-    let mut last_reported = 0u64;
-    on_progress(0, limit);
+    receive(resp.body_mut().as_reader(), offer, out, cancel, on_progress)
+}
+/// Write the package to `out` and check its size and SHA-256 on the way.
+fn receive(
+    reader: impl Read,
+    offer: &Offer,
+    out: &mut File,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let mut reader = reader.take(offer.size + 1);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut digest = Sha256::new();
+    let mut done = 0u64;
+    on_progress(0, offer.size);
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DownloadCancelled.into());
@@ -364,17 +417,19 @@ fn fetch_with_progress(
         if n == 0 {
             break;
         }
-        if (out.len() as u64).saturating_add(n as u64) > limit {
+        done += n as u64;
+        if done > offer.size {
             bail!("download exceeded expected size");
         }
-        out.extend_from_slice(&buf[..n]);
-        let done = out.len() as u64;
-        if done.saturating_sub(last_reported) >= 65536 || done == limit {
-            last_reported = done;
-            on_progress(done, limit);
-        }
+        digest.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        on_progress(done, offer.size);
     }
-    Ok(out)
+    ensure!(
+        done == offer.size && digest.finalize()[..] == offer.digest,
+        crate::language::msg(crate::language::Msg::PackageIoZipSizeOrSha256Mismatch)
+    );
+    Ok(())
 }
 impl Source {
     pub fn offers(&self) -> Result<Vec<Offer>> {
@@ -415,32 +470,32 @@ impl Source {
         );
         Ok(out)
     }
-    fn bytes_with_progress(
+    /// Fetch the checked package into a file in `dir` that disappears when it is closed.
+    fn fetch_package(
         &self,
         offer: &Offer,
+        dir: &Path,
         cancel: Option<&AtomicBool>,
         on_progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<Vec<u8>> {
+    ) -> Result<File> {
         ensure!(
             offer.policy == Policy::for_id(&offer.policy.id)?,
             crate::language::msg(crate::language::Msg::PackageIoProductDefinitionChanged)
         );
         let repo = &offer.policy.repo;
         let name = format!("{}-{}-windows-x86_64.zip", offer.policy.id, offer.version);
-        let limit = offer.size;
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DownloadCancelled.into());
         }
+        let mut out = tempfile::tempfile_in(dir)?;
         match self {
             Self::Directory(dir) => {
                 let path = dir.join(name);
                 ensure!(
-                    regular(&path)? && path.metadata()?.len() <= limit,
+                    regular(&path)? && path.metadata()?.len() <= offer.size,
                     crate::language::msg(crate::language::Msg::PackageIoPackageMissingOrTooLarge)
                 );
-                let data = fs::read(path)?;
-                on_progress(data.len() as u64, limit);
-                Ok(data)
+                receive(File::open(path)?, offer, &mut out, cancel, on_progress)?;
             }
             Self::Github => {
                 ensure!(
@@ -453,12 +508,15 @@ impl Source {
                         "https://github.com/{repo}/releases/download/{}/{name}",
                         offer.tag
                     ),
-                    limit,
+                    offer,
+                    &mut out,
                     cancel,
                     on_progress,
-                )
+                )?;
             }
         }
+        out.rewind()?;
+        Ok(out)
     }
     fn unpack_with_progress(
         &self,
@@ -481,7 +539,7 @@ impl Source {
             next.manager = old.manager.clone();
             next.files
                 .insert(MANAGER.into(), old.files[MANAGER].clone());
-            // R2-17: serialize compactly and enforce the same < 65536 B limit as Manifest::load().
+            // R2-17: serialize compactly and enforce the same limit as Manifest::load().
             let bytes = serialize_manifest_bounded(&next)?;
             fs::write(stage.join(META), bytes)?;
         }
@@ -497,19 +555,17 @@ impl Source {
         cancel: Option<&AtomicBool>,
         on_progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<Manifest> {
-        let bytes = self.bytes_with_progress(offer, cancel, &mut |done, total| {
+        // Beside the new files, so that one drive has to hold both.
+        let beside = stage.parent().unwrap_or(stage);
+        let package = self.fetch_package(offer, beside, cancel, &mut |done, total| {
             on_progress(TransferProgress::Downloading { done, total });
         })?;
         on_progress(TransferProgress::Verifying);
-        ensure!(
-            bytes.len() as u64 == offer.size && Sha256::digest(&bytes)[..] == offer.digest,
-            crate::language::msg(crate::language::Msg::PackageIoZipSizeOrSha256Mismatch)
-        );
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(DownloadCancelled.into());
         }
         on_progress(TransferProgress::Extracting);
-        let m = Self::extract_for(&bytes, &offer.version, stage, &offer.policy)?;
+        let m = Self::extract_for(BufReader::new(package), &offer.version, stage, &offer.policy, cancel)?;
         #[cfg(windows)]
         if matches!(self, Self::Github)
             && m.manager > crate::self_update::current()
@@ -519,41 +575,26 @@ impl Source {
         }
         Ok(m)
     }
-    pub fn extract(bytes: &[u8], version: &Version, stage: &Path) -> Result<Manifest> {
-        Self::extract_for(bytes, version, stage, &Policy::for_id(PRODUCT)?)
-    }
     fn extract_for(
-        bytes: &[u8],
+        package: impl Read + Seek,
         version: &Version,
         stage: &Path,
         policy: &Policy,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Manifest> {
-        ensure!(bytes.len() as u64 <= LIMIT, "ZIP too large");
-        let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut zip = zip::ZipArchive::new(package)?;
         let prefix = format!("{}-{version}/", policy.id);
-        let extract_names: Vec<String> = if policy.id == PRODUCT {
-            let files = policy.files(zip.file_names().any(|n| n == format!("{prefix}{WEB_DLL}")));
-            ensure!(
-                zip.len() == files.len() + 2,
-                crate::language::msg(crate::language::Msg::PackageIoIncorrectFileCount)
-            );
-            files
-                .iter()
-                .copied()
-                .chain([MANAGER, META])
-                .map(str::to_owned)
-                .collect()
-        } else {
-            // M-22: for non-UNVET products, read and validate the release's own manifest first
+        let extract_names: Vec<String> = {
+            // M-22: read and validate the release's own manifest first
             // so legitimate version-to-version file set changes and executables work seamlessly.
             let meta_bytes = {
                 let entry = zip.by_name(&format!("{prefix}{META}"))?;
                 ensure!(
-                    entry.is_file() && !entry.is_symlink() && entry.size() < 65536,
+                    entry.is_file() && !entry.is_symlink() && entry.size() < MAX_META,
                     crate::language::msg(crate::language::Msg::PackageIoCheckTheManifest)
                 );
                 let mut buf = Vec::new();
-                entry.take(65536).read_to_end(&mut buf)?;
+                entry.take(MAX_META).read_to_end(&mut buf)?;
                 buf
             };
             let parsed: Manifest = serde_json::from_slice(&meta_bytes)?;
@@ -577,13 +618,17 @@ impl Source {
         };
         let mut remaining = LIMIT;
         for name in &extract_names {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(DownloadCancelled.into());
+            }
             let entry = zip.by_name(&format!("{prefix}{name}"))?;
             ensure!(
                 entry.is_file() && !entry.is_symlink() && entry.size() <= remaining,
                 crate::language::msg(crate::language::Msg::PackageIoInvalidUncompressedZipSize)
             );
             let size = entry.size();
-            let mut file = File::create_new(stage.join(name))?;
+            make_parents(stage, name)?;
+            let mut file = File::create_new(at(stage, name))?;
             ensure!(
                 std::io::copy(&mut entry.take(size + 1), &mut file)? == size,
                 crate::language::msg(crate::language::Msg::PackageIoExtractionFailed)
@@ -826,15 +871,14 @@ pub fn apply_with_shutdown_progress(
     // A game may hold either NPClient DLL independently of the app.
     let clients = ["NPClient.dll", "NPClient64.dll"];
     let check_write = |name: &str| -> Result<()> {
-        let target = root.join(name);
-        if !regular(&target)? {
+        let Some(target) = member_file(root, name)? else {
             // Newly added file in incoming release: verify parent directory is writable.
             ensure!(
                 directory(root)?,
                 crate::language::msg(crate::language::Msg::PackageIoInvalidUpdateFolder)
             );
             return Ok(());
-        }
+        };
         File::options()
             .write(true)
             .open(&target)
@@ -858,10 +902,12 @@ pub fn apply_with_shutdown_progress(
     }
     // F-03: fail closed BEFORE shutdown/backup if any newly added file collides with an existing file.
     for name in next.files.keys() {
-        if !expected.files.contains_key(name) && regular(&root.join(name))? {
+        if !expected.files.contains_key(name)
+            && let Some(found) = blocked_by(root, name, &expected.files)?
+        {
             anyhow::bail!(crate::language::format(
                 crate::language::Msg::DestinationExists,
-                &[("name", &name.to_string())]
+                &[("name", &found)]
             ));
         }
     }
@@ -913,8 +959,8 @@ fn sanitize_release_body_and_date() {
 pub(crate) fn serialize_manifest_bounded(manifest: &Manifest) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(manifest)?;
     ensure!(
-        bytes.len() < 65536,
-        "serialized manifest exceeds 65536-byte limit ({} bytes)",
+        (bytes.len() as u64) < MAX_META,
+        "serialized manifest exceeds {MAX_META}-byte limit ({} bytes)",
         bytes.len()
     );
     let reparsed: Manifest = serde_json::from_slice(&bytes)?;
@@ -971,11 +1017,11 @@ fn schema3_manifest_supports_min_unpm_executable_and_first_run() {
     m.schema = 2;
     assert!(validate_manifest_fields(&m, &policy).is_err());
 
-    // R2-17: compact bounded serialization succeeds when small, rejects >= 65536 B.
+    // R2-17: compact bounded serialization succeeds when small, rejects the limit.
     m.schema = 3;
     let ok_bytes = serialize_manifest_bounded(&m).unwrap();
     assert!(ok_bytes.len() < 65536);
-    m.first_run[0].summary_en = "x".repeat(70000);
+    m.first_run[0].summary_en = "x".repeat(MAX_META as usize);
     assert!(serialize_manifest_bounded(&m).is_err());
 }
 

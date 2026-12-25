@@ -15,7 +15,7 @@ pub fn in_use(root: &Path, m: &Manifest) -> bool {
         .any(|n| {
             std::fs::OpenOptions::new()
                 .write(true)
-                .open(root.join(n))
+                .open(portable::at(root, n))
                 .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
         })
 }
@@ -45,7 +45,7 @@ pub fn discover(apps: &Path, known: &[&Path]) -> Vec<Found> {
                 version: semver::Version,
             }
             let meta = path.join(portable::META);
-            if meta.symlink_metadata().ok()?.len() >= 65536 {
+            if meta.symlink_metadata().ok()?.len() >= unpm_build::members::MAX_META {
                 return None;
             }
             let head: Head = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;

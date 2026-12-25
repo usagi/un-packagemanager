@@ -4,7 +4,7 @@
 
 Windows x64 向け UNVET の配布ファイルは `unvet-VERSION-windows-x86_64.zip`。展開先の `unvet-VERSION/` 直下に、製品ファイル、`un-packagemanager.exe`、`un-package.json` を置く。ユーザー設定は含めない。
 
-[unpm-build](crates/unpm-build/README.md) の `Package::build` は schema 2 の管理情報を作成する。製品 ID、リポジトリ、ターゲット、製品と UNPM のバージョン、管理対象ファイル名と SHA-256 の対応を記録する。梱包には対象環境の UNPM 実行ファイルと、その版および信頼済みの SHA-256 が別途必要になる。
+[unpm-build](crates/unpm-build/README.md) の `Package::build` は管理情報を作成する。通常は schema 2。フォルダー、`+` を含む名前、展開後128 MiB または128件を超える内容を使うと schema 3 になり、必要な UNPM として 2.7.0 を記録する。この場合は 2.7.0 以降の UNPM を同梱する。ZIP と展開後の合計はそれぞれ 2 GiB まで。製品 ID、リポジトリ、ターゲット、製品と UNPM のバージョン、管理対象ファイル名と SHA-256 の対応を記録する。梱包には対象環境の UNPM 実行ファイルと、その版および信頼済みの SHA-256 が別途必要になる。
 
 採番と更新候補の選択は [バージョニング規約 v1](VERSIONING.md) に従う。
 
@@ -33,6 +33,8 @@ Windows x64 向け UNVET の配布ファイルは `unvet-VERSION-windows-x86_64.
 同一 UNPM 版では単独版と同梱版で同じ EXE を使う。単独版は `un-packagemanager.exe` と `UNPM-NOTICES.md` の両方を SHA-256 で固定し、MIT と依存先の表示を含める。UNVET では同じ権利表示を `THIRD_PARTY_NOTICES.md` に統合する。
 
 ## 更新と移行の中断
+
+更新で不要になったファイルを片づけた後、空になったフォルダーだけを消す。利用者のファイルが残るフォルダーは消さない。新しいファイルの場所に管理対象外のファイルがあるときや、途中のフォルダーがリンクのときは、更新を始めずに止める。
 
 Windows 版で更新対象の直下に `.unpm-transaction` が存在する間は、同梱先アプリは起動を中止し、単独版 UNPM での復旧を案内する。存在の確認に失敗した場合も同様とする。設定の書き込みやデバイスの初期化より前に確認する。`.unpm.lock` や `.unpm-backup-2.1.0` は処理の完了後も残るため、起動可否の判定には使わない。
 

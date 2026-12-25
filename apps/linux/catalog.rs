@@ -70,7 +70,7 @@ fn typed(p: &Product, v: &str, run: impl FnOnce(LinuxPackage) -> Result<()>) -> 
 fn compatible(p: &Product) -> Result<backend::LinuxSpec> {
     backend::LinuxSpec::from_product(p)
 }
-fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result<()> {
+fn place(root: &Path, p: &Product, v: &str, archive: File, digest: &str) -> Result<()> {
     let spec = compatible(p)?;
     ensure!(
         root.is_absolute(),
@@ -83,10 +83,6 @@ fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result
     ensure!(
         !exists(&root.join(MARK))? && !exists(&root.join(service::INTENT))?,
         crate::language::msg(crate::language::Msg::DiagnosticMaintenanceInProgress)
-    );
-    ensure!(
-        path.file_name() == Some(spec.archive_filename(v)?.as_ref()),
-        crate::language::msg(crate::language::Msg::DiagnosticWrongFilename)
     );
     let compat = if spec.is_legacy_agent_link() {
         Some(
@@ -103,7 +99,7 @@ fn place(root: &Path, p: &Product, v: &str, path: &Path, digest: &str) -> Result
     } else {
         None
     };
-    backend::stage_spec(&spec, root, v, path, digest, compat)
+    backend::stage_file(&spec, root, v, archive, digest, compat)
 }
 fn release(doc: &Value, v: &Version, name: &str) -> Result<(u64, String)> {
     ensure!(
@@ -130,7 +126,7 @@ fn release(doc: &Value, v: &Version, name: &str) -> Result<(u64, String)> {
     ensure!(
         matches.next().is_none()
             && asset["state"] == "uploaded"
-            && (1..=MAX).contains(&size)
+            && (1..=unpm_build::members::MAX_BYTES).contains(&size)
             && hex::decode(digest)?.len() == 32,
         crate::language::msg(crate::language::Msg::DiagnosticInvalidReleaseAsset)
     );
@@ -162,21 +158,15 @@ fn fetch(root: &Path, repo: &str, id: &str, v: &str) -> Result<()> {
     )?;
     let release_doc = serde_json::from_slice(&doc)?;
     let (size, digest) = release(&release_doc, &ver, &filename)?;
-    let bytes = get(
+    let package = crate::store::http_download(
         &format!("https://github.com/{repo}/releases/download/{v}/{filename}"),
         size,
-        5,
+        &digest,
+        None,
+        |_, _| {},
     )?;
-    ensure!(
-        bytes.len() as u64 == size && hash(&bytes) == digest,
-        crate::language::msg(crate::language::Msg::DiagnosticReleaseAssetMismatch)
-    );
     real_dir(root)?;
-    let d = tempfile::tempdir()?;
-    let path = d.path().join(filename);
-    create(&path, &bytes, 0o600)?;
-    drop(bytes);
-    place(root, &e.product, v, &path, &digest)
+    place(root, &e.product, v, package, &digest)
 }
 
 pub fn dispatch(args: &[String]) -> Result<()> {
@@ -208,7 +198,12 @@ pub fn dispatch(args: &[String]) -> Result<()> {
             Ok(())
         })?,
         ["catalog-stage", root, doc, v, file, sha] => {
-            place(Path::new(root), &local(doc)?, v, Path::new(file), sha)?
+            let (p, file) = (local(doc)?, Path::new(file));
+            ensure!(
+                file.file_name() == Some(compatible(&p)?.archive_filename(v)?.as_ref()),
+                crate::language::msg(crate::language::Msg::DiagnosticWrongFilename)
+            );
+            place(Path::new(root), &p, v, File::open(file)?, sha)?
         }
         ["catalog-fetch", root, repo, id, v] => fetch(Path::new(root), repo, id, v)?,
         _ => bail!(

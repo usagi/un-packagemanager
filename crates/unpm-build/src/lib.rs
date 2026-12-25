@@ -1,4 +1,5 @@
 //! Version planning and offline UNPM packaging for xtasks and release examples.
+pub mod members;
 pub mod versioning;
 pub use semver::Version;
 #[cfg(feature = "package")]

@@ -80,7 +80,7 @@ fn parse_release_offer(doc: ReleaseDoc, repo: &str, spec: &LinuxSpec) -> Option<
     let asset_name = spec.archive_filename(&version.to_string()).ok()?;
     let mut assets = doc.assets.into_iter().filter(|a| a.name == asset_name);
     let asset = assets.next()?;
-    if assets.next().is_some() || asset.state != "uploaded" || !(1..=MAX).contains(&asset.size) {
+    if assets.next().is_some() || asset.state != "uploaded" || !(1..=unpm_build::members::MAX_BYTES).contains(&asset.size) {
         return None;
     }
     let digest: [u8; 32] = hex::decode(asset.digest?.strip_prefix("sha256:")?)
@@ -101,13 +101,14 @@ fn parse_release_offer(doc: ReleaseDoc, repo: &str, spec: &LinuxSpec) -> Option<
     })
 }
 
-fn http_agent(body_timeout_secs: u64, global_timeout_secs: Option<u64>, redirects: u32) -> ureq::Agent {
+/// `stall_secs` limits each wait for more data, not the whole download.
+fn http_agent(stall_secs: u64, global_timeout_secs: Option<u64>, redirects: u32) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(redirects)
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(body_timeout_secs)))
+        .timeout_per_read(Some(Duration::from_secs(stall_secs)))
         .timeout_global(global_timeout_secs.map(Duration::from_secs))
         .build()
         .into()
@@ -132,17 +133,15 @@ pub fn http_get(url: &str, limit: u64, redirects: u32) -> Result<Vec<u8>> {
         .read_to_vec()?)
 }
 
-fn http_get_progress(
+/// Fetch a release file and check its size and SHA-256 on the way.
+pub fn http_download(
     url: &str,
-    limit: u64,
-    redirects: u32,
+    size: u64,
+    digest: &str,
     cancel: Option<&AtomicBool>,
-    mut on_progress: impl FnMut(u64, u64),
-) -> Result<Vec<u8>> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(EngineError::new(ErrorCode::Cancelled, "download cancelled").into());
-    }
-    let agent = http_agent(30, None, redirects);
+    on_progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    let agent = http_agent(30, None, 5);
     let mut resp = agent
         .get(url)
         .header("User-Agent", "UNPackageManager")
@@ -153,9 +152,25 @@ fn http_get_progress(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     check_http_status(resp.status().as_u16(), ra.as_deref())?;
-    let mut reader = resp.body_mut().as_reader().take(limit + 1);
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
+    receive(resp.body_mut().as_reader(), size, digest, cancel, on_progress)
+}
+
+/// The result is a nameless file in the cache folder: `/tmp` may be kept in memory.
+fn receive(
+    reader: impl Read,
+    size: u64,
+    digest: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<File> {
+    use std::io::Seek;
+    let dir = UserPaths::from_env()?.cache_dir;
+    fs::create_dir_all(&dir)?;
+    let mut out = tempfile::tempfile_in(dir)?;
+    let mut reader = reader.take(size + 1);
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut done = 0;
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(EngineError::new(ErrorCode::Cancelled, "download cancelled").into());
@@ -164,10 +179,17 @@ fn http_get_progress(
         if n == 0 {
             break;
         }
-        ensure!((out.len() + n) as u64 <= limit, "response exceeds expected size");
-        out.extend_from_slice(&chunk[..n]);
-        on_progress(out.len() as u64, limit);
+        done += n as u64;
+        ensure!(done <= size, "response exceeds expected size");
+        hash.update(&chunk[..n]);
+        out.write_all(&chunk[..n])?;
+        on_progress(done, size);
     }
+    ensure!(
+        done == size && hex::encode(hash.finalize()) == digest,
+        crate::language::msg(crate::language::Msg::DiagnosticReleaseAssetMismatch)
+    );
+    out.rewind()?;
     Ok(out)
 }
 
@@ -229,68 +251,38 @@ impl LinuxSource {
         Ok(out)
     }
 
-    #[allow(dead_code)]
-    pub fn download_and_stage(
+    /// Fetch the release into a checked file that disappears when it is closed.
+    pub fn download_offer(
         &self,
-        root: &Path,
         offer: &LinuxOffer,
         cancel: Option<&AtomicBool>,
         on_progress: impl FnMut(u64, u64),
-    ) -> Result<()> {
-        let bytes = self.download_offer_bytes(offer, cancel, on_progress)?;
-        self.stage_offer_bytes(root, offer, &bytes)
-    }
-
-    pub fn download_offer_bytes(
-        &self,
-        offer: &LinuxOffer,
-        cancel: Option<&AtomicBool>,
-        mut on_progress: impl FnMut(u64, u64),
-    ) -> Result<Vec<u8>> {
+    ) -> Result<File> {
         let name = offer.spec.archive_filename(&offer.version.to_string())?;
-        let bytes = match self {
+        let digest = offer.sha256();
+        match self {
             #[cfg(feature = "rehearsal")]
-            Self::Directory(dir) => {
-                let b = bounded(&dir.join(&name), offer.size)?;
-                on_progress(b.len() as u64, offer.size);
-                b
-            }
-            Self::Github => http_get_progress(
+            Self::Directory(dir) => receive(File::open(dir.join(&name))?, offer.size, &digest, cancel, on_progress),
+            Self::Github => http_download(
                 &format!(
                     "https://github.com/{}/releases/download/{}/{name}",
                     offer.repo, offer.tag
                 ),
                 offer.size,
-                5,
+                &digest,
                 cancel,
-                &mut on_progress,
-            )?,
-        };
-        let expected = offer.sha256();
-        ensure!(
-            bytes.len() as u64 == offer.size && hash(&bytes) == expected,
-            crate::language::msg(crate::language::Msg::DiagnosticReleaseAssetMismatch)
-        );
-        Ok(bytes)
+                on_progress,
+            ),
+        }
     }
 
-    pub fn stage_offer_bytes(
-        &self,
-        root: &Path,
-        offer: &LinuxOffer,
-        bytes: &[u8],
-    ) -> Result<()> {
-        let name = offer.spec.archive_filename(&offer.version.to_string())?;
-        let expected = offer.sha256();
-        let temp = tempfile::tempdir()?;
-        let archive_path = temp.path().join(&name);
-        create(&archive_path, bytes, 0o600)?;
-        backend::stage_spec(
+    pub fn stage_offer(&self, root: &Path, offer: &LinuxOffer, package: File) -> Result<()> {
+        backend::stage_file(
             &offer.spec,
             root,
             &offer.version.to_string(),
-            &archive_path,
-            &expected,
+            package,
+            &offer.sha256(),
             None,
         )
     }

@@ -1,17 +1,20 @@
 //! Reproducible GNU/Linux x86_64 archives for standalone manager installations.
-use crate::{Artifact, Version, versioning::canonical};
+use crate::{
+    Artifact, Version,
+    members::{self, MAX_BYTES as LIMIT},
+    versioning::canonical,
+};
 use anyhow::{Result, ensure};
 use flate2::{Compression, GzBuilder, bufread::GzDecoder};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{self, Read},
+    fs::File,
+    io::{self, BufReader, Read, Seek},
     path::Path,
 };
-const LIMIT: u64 = 128 << 20;
 
-/// Flat allow-list. Executables receive 0755 and other files 0644.
+/// Explicit file list; `/` puts a file into a folder. Executables receive 0755 and other files 0644.
 pub struct LinuxPackage<'a> {
     pub id: &'a str,
     pub version: Version,
@@ -38,18 +41,14 @@ impl LinuxPackage<'_> {
             "invalid id or version"
         );
         ensure!(
-            (1..=128).contains(&self.files.len()) && !self.executables.is_empty(),
+            (1..=members::MAX_FILES).contains(&self.files.len()) && !self.executables.is_empty(),
             "invalid file count"
         );
+        members::check_names(self.files.iter().copied(), false).map_err(anyhow::Error::msg)?;
         let mut files = BTreeMap::new();
         for &n in self.files {
             ensure!(
-                n.len() <= 100
-                    && !n.starts_with('.')
-                    && !n.ends_with('.')
-                    && !n.is_empty()
-                    && n.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                n.split('/').all(|part| part.len() <= 100)
                     && !matches!(n, "un-package.json" | "un-packagemanager")
                     && files.insert(n, 0o644).is_none(),
                 "invalid or duplicate file: {n}"
@@ -69,11 +68,9 @@ impl LinuxPackage<'_> {
     }
     fn inspect(&self, path: &Path, expected: Option<&BTreeMap<&str, [u8; 32]>>) -> Result<()> {
         let mut files = self.layout()?;
-        let mut bytes = File::open(path)?.take(LIMIT + 1);
-        let mut data = Vec::new();
-        bytes.read_to_end(&mut data)?;
-        ensure!(data.len() as u64 <= LIMIT, "oversize archive");
-        let mut ar = tar::Archive::new(GzDecoder::new(&data[..]).take(LIMIT + 1));
+        let file = File::open(path)?;
+        ensure!(file.metadata()?.len() <= LIMIT, "oversize archive");
+        let mut ar = tar::Archive::new(GzDecoder::new(BufReader::new(file)).take(LIMIT + 1));
         let prefix = format!("{}-{}/", self.id, self.version);
         for entry in ar.entries()?.raw(true) {
             let mut e = entry?;
@@ -106,7 +103,7 @@ impl LinuxPackage<'_> {
             ensure!(buf[..n].iter().all(|x| *x == 0), "trailing data");
         }
         ensure!(
-            tail.limit() > 0 && tail.into_inner().into_inner().is_empty(),
+            tail.limit() > 0 && tail.into_inner().into_inner().read(&mut buf)? == 0,
             "oversize or trailing stream"
         );
         Ok(())
@@ -117,7 +114,7 @@ impl LinuxPackage<'_> {
         ensure!(
             stage.symlink_metadata()?.is_dir()
                 && out.symlink_metadata()?.is_dir()
-                && fs::read_dir(stage)?.count() == files.len(),
+                && members::list(stage)? == members::expected_list(files.keys().copied()),
             "invalid staging area"
         );
         let prefix = format!("{}-{}", self.id, self.version);
@@ -138,9 +135,9 @@ impl LinuxPackage<'_> {
                 meta.is_file() && meta.len() <= remaining,
                 "invalid file: {n}"
             );
-            let mut b = Vec::new();
-            File::open(p)?.take(meta.len() + 1).read_to_end(&mut b)?;
-            ensure!(b.len() as u64 == meta.len(), "changed file: {n}");
+            let mut source = File::open(p)?;
+            let hashed = digest(&mut source)?;
+            source.rewind()?;
             remaining -= meta.len();
             let mut header = tar::Header::new_ustar();
             header.set_path(format!("{prefix}/{n}"))?;
@@ -151,8 +148,9 @@ impl LinuxPackage<'_> {
             header.set_mtime(0);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_cksum();
-            tar.append(&header, &b[..])?;
-            hashes.insert(n, digest(&b[..])?);
+            // The check below fails if the file changed after it was hashed.
+            tar.append(&header, source.take(meta.len()))?;
+            hashes.insert(n, hashed);
         }
         tar.into_inner()?.finish()?.sync_all()?;
         self.inspect(tmp.path(), Some(&hashes))?;
@@ -166,6 +164,9 @@ impl LinuxPackage<'_> {
         })
     }
 }
+
+#[cfg(test)]
+use std::fs;
 
 #[test]
 fn linux_reproducible() -> Result<()> {
@@ -197,4 +198,21 @@ fn linux_reproducible() -> Result<()> {
     fs::write(&x.path, corrupt)?;
     ensure!(p.verify(&x.path).is_err());
     Ok(())
+}
+
+#[test]
+fn linux_folders() -> Result<()> {
+    let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let deep = format!("models/{}/{}", "d".repeat(80), "f".repeat(90));
+    fs::create_dir_all(a.path().join(&deep).parent().unwrap())?;
+    for n in ["app", "libstdc++.so.6", &deep] {
+        fs::write(a.path().join(n), n)?
+    }
+    let p = LinuxPackage {
+        id: "app",
+        version: "1.0.0".parse()?,
+        files: &["app", "libstdc++.so.6", &deep],
+        executables: &["app"],
+    };
+    p.verify(&p.build(a.path(), b.path())?.path)
 }

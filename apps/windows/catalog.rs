@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 pub use data::*;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, io::Read, path::Path};
-const MAX_ZIP: u64 = 128 << 20;
+use unpm_build::members::{MAX_BYTES as MAX_ZIP, MAX_META};
 impl Product {
     pub fn verify_zip(&self, repo: &str, path: &Path) -> Result<()> {
         self.check_origin(repo)?;
@@ -66,9 +66,9 @@ impl Product {
             );
             if name == META {
                 let mut raw = Vec::new();
-                f.by_ref().take(MAX_DOC).read_to_end(&mut raw)?;
+                f.by_ref().take(MAX_META).read_to_end(&mut raw)?;
                 ensure!(
-                    raw.len() < MAX_DOC as usize,
+                    raw.len() < MAX_META as usize,
                     crate::language::msg(crate::language::Msg::DiagnosticOversizeManifest)
                 );
                 manifest = Some(serde_json::from_slice::<Manifest>(&raw)?);
@@ -91,7 +91,7 @@ impl Product {
         let prefix = format!("{}-{}", self.id, m.version);
         ensure!(
             repo_ok(repo)
-                && m.schema == 2
+                && matches!(m.schema, 2 | 3)
                 && m.repository == repo
                 && m.target == TARGET
                 && m.id == self.id
@@ -101,6 +101,12 @@ impl Product {
             crate::language::msg(
                 crate::language::Msg::DiagnosticPackageIdentityContentsOrDigestMismatch
             )
+        );
+        // An older UNPM skips schema 5. Below that it has to be told.
+        ensure!(
+            self.schema >= 5 || m.min_unpm <= self.min_unpm(),
+            "use catalog schema 5, or [extensions] min-unpm = \"{}\"",
+            m.min_unpm.map(|v| v.to_string()).unwrap_or_default()
         );
         ensure!(
             path.file_name().and_then(|s| s.to_str())

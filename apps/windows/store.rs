@@ -31,17 +31,6 @@ impl Policy {
             id != "un-packagemanager",
             crate::language::msg(crate::language::Msg::DiagnosticUnpmHasADedicatedUpdatePath)
         );
-        if id == PRODUCT {
-            return Ok(Self {
-                id: id.into(),
-                repo: REPO.into(),
-                executable: "unvet-desktop.exe".into(),
-                files: portable::product_files(false)
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-            });
-        }
         ensure!(
             !id.is_empty()
                 && id.len() <= 64
@@ -85,13 +74,6 @@ impl Policy {
         }
         policy(&e)
     }
-    pub fn files(&self, web: bool) -> Vec<&str> {
-        if self.id == PRODUCT && web {
-            portable::product_files(true).to_vec()
-        } else {
-            self.files.iter().map(String::as_str).collect()
-        }
-    }
 }
 fn policy(e: &Entry) -> Result<Policy> {
     let p = &e.product;
@@ -112,14 +94,10 @@ fn policy(e: &Entry) -> Result<Policy> {
         executable: spec.executable.clone(),
         files,
     };
-    if p.id == PRODUCT || e.repo == REPO {
-        let mut fixed = Policy::for_id(PRODUCT)?;
-        fixed.files.sort();
-        ensure!(
-            result == fixed,
-            crate::language::msg(crate::language::Msg::StoreUnvetReleaseRequirementsChanged)
-        );
-    }
+    ensure!(
+        (p.id == PRODUCT) == (e.repo == REPO),
+        crate::language::msg(crate::language::Msg::StoreUnvetReleaseRequirementsChanged)
+    );
     Ok(result)
 }
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {

@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 pub const FILE: &str = "unpm-catalog.toml";
 pub const MAX_DOC: u64 = 64 * 1024;
 pub const MAX_IMAGE: u64 = 8 << 20;
+/// Newest catalog schema. Schema 5 is schema 4 with folders, `+` and more than 128 files.
+pub const SCHEMA: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -269,7 +271,7 @@ impl Product {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let schema = version(bytes)?;
         ensure!(
-            matches!(schema, 1..=4),
+            matches!(schema, 1..=SCHEMA),
             "unsupported catalog schema {schema}"
         );
         Self::decode(bytes)
@@ -318,7 +320,7 @@ impl Product {
             );
         }
         ensure!(
-            matches!(p.schema, 1..=4)
+            matches!(p.schema, 1..=SCHEMA)
                 && p.id.len() <= 64
                 && p.id.starts_with(|c: char| c.is_ascii_lowercase())
                 && p.id
@@ -375,35 +377,42 @@ impl Product {
                         p.platform.windows.is_some(),
                         p.platform.linux.is_some()
                     ),
-                    (1, true, false) | (2, _, true) | (4, true, _) | (4, false, true)
+                    (1, true, false) | (2, _, true) | (4..=SCHEMA, true, _) | (4..=SCHEMA, false, true)
                 ),
                 "catalog/platform mismatch"
             );
             if p.schema < 4 {
                 ensure!(p.post_process.is_empty(), "post-process requires schema 4");
             }
+            // An older UNPM skips an unknown schema, but one bad file in a schema it knows
+            // stops its whole list. So the new names must never appear below schema 5.
+            if p.schema < 5 {
+                let windows = p.platform.windows.iter().map(|w| &w.files);
+                for files in windows.chain(p.platform.linux.iter().map(|l| &l.files)) {
+                    ensure!(
+                        files.len() <= unpm_build::members::OLD_MAX_FILES
+                            && !files.iter().any(|f| f.contains(['/', '+'])),
+                        "folders, '+' and more than 128 files require schema 5"
+                    );
+                }
+            }
             if let Some(pkg) = &p.platform.windows {
                 ensure!(
                     pkg.package_schema == 2
                         && component(&pkg.directory)
-                        && pkg.files.len() <= 128
+                        && !pkg.executable.contains('/')
                         && pkg.files.contains(&pkg.executable)
                         && pkg.executable.ends_with(".exe"),
                     crate::language::msg(
                         crate::language::Msg::DiagnosticInvalidPackageOrEntryPoint
                     )
                 );
-                let mut names =
-                    BTreeSet::from(["un-packagemanager.exe".into(), "un-package.json".into()]);
-                for f in &pkg.files {
-                    ensure!(
-                        component(f) && names.insert(f.to_ascii_lowercase()),
-                        "invalid or duplicate filename {f}"
-                    );
-                }
+                let files = pkg.files.iter().map(String::as_str);
+                unpm_build::members::check_names(files.chain(["un-packagemanager.exe", "un-package.json"]), true)
+                    .map_err(anyhow::Error::msg)?;
             }
             if let Some(pkg) = &p.platform.linux {
-                let launch_ok = if p.schema == 4 {
+                let launch_ok = if p.schema >= 4 {
                     pkg.launch == "managed" || pkg.executables.contains(&pkg.launch)
                 } else {
                     pkg.launch == "managed"
@@ -412,15 +421,17 @@ impl Product {
                     pkg.package_schema == 1
                         && launch_ok
                         && component(&pkg.directory)
-                        && (1..=128).contains(&pkg.files.len())
+                        && (1..=unpm_build::members::MAX_FILES).contains(&pkg.files.len())
+                        && !pkg.launch.contains('/')
                         && !pkg.executables.is_empty(),
                     crate::language::msg(crate::language::Msg::DiagnosticInvalidLinuxPackage)
                 );
+                unpm_build::members::check_names(pkg.files.iter().map(String::as_str), false)
+                    .map_err(anyhow::Error::msg)?;
                 let mut names = BTreeSet::new();
                 for n in &pkg.files {
                     ensure!(
-                        component(n)
-                            && n.len() <= 100
+                        n.split('/').all(|part| part.len() <= 100)
                             && !matches!(n.as_str(), "un-package.json" | "un-packagemanager")
                             && names.insert(n),
                         crate::language::msg(crate::language::Msg::DiagnosticInvalidLinuxFile)
@@ -435,7 +446,7 @@ impl Product {
                     );
                 }
             }
-            if p.schema == 4 {
+            if p.schema >= 4 {
                 if p.post_process.launch.is_active() {
                     ensure!(
                         LaunchMode::for_product(&p.id) != LaunchMode::AgentLink,
@@ -610,7 +621,7 @@ pub fn discover(mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<Vec
         let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{FILE}");
         let bytes = get(&url, MAX_DOC).with_context(|| repo.clone())?;
         let schema = version(&bytes).with_context(|| repo.clone())?;
-        if schema > 4 {
+        if schema > SCHEMA {
             eprintln!("{repo}: unsupported catalog schema {schema}");
             continue;
         }
@@ -724,7 +735,9 @@ executables=["daemon"]
     fn boundaries() {
         for change in [
             "../secret",
-            "dir/file",
+            "dir/../file",
+            "demo.exe/file",
+            "dir\\\\file",
             "A:demo",
             "aux.exe",
             "DEMO.EXE",
@@ -732,10 +745,18 @@ executables=["daemon"]
             "un-packagemanager.exe",
         ] {
             assert!(
-                Product::parse(DOC.replace("LICENSE", change).as_bytes()).is_err(),
+                Product::parse(DOC.replace("LICENSE", change).as_bytes()).is_err()
+                    && Product::parse(DOC.replacen("schema=1", "schema=5", 1).replace("LICENSE", change).as_bytes()).is_err(),
                 "{change}"
             );
         }
+        let five = DOC.replacen("schema=1", "schema=5", 1);
+        for change in ["dir/file", "libstdc++-6.dll"] {
+            assert!(Product::parse(five.replace("LICENSE", change).as_bytes()).is_ok(), "{change}");
+            assert!(Product::parse(DOC.replace("LICENSE", change).as_bytes()).is_err(), "{change}");
+        }
+        // The program that starts the app sits beside UNPM, never in a folder.
+        assert!(Product::parse(five.replace("demo.exe", "bin/demo.exe").as_bytes()).is_err());
         for change in [
             "package-schema=1",
             "package-schema=3",
@@ -781,7 +802,7 @@ executables=["daemon"]
                 "wrong origin"
             );
             Ok(if url.contains("demo1/") {
-                b"schema=5\nother=10".to_vec()
+                b"schema=6\nother=10".to_vec()
             } else if url.contains("demo2/") {
                 DOC.as_bytes().to_vec()
             } else {

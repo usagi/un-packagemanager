@@ -1,22 +1,28 @@
-use crate::{Artifact, Version, versioning::canonical};
+use crate::{
+    Artifact, Version,
+    members::{self, MAX_BYTES as LIMIT},
+    versioning::canonical,
+};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    collections::BTreeMap,
+    fs::File,
     io::{self, Read, Write},
     path::Path,
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 const META: &str = "un-package.json";
-const LIMIT: u64 = 128 * 1024 * 1024;
 /// Pin the exact binary shipped for this target.
 pub struct Manager<'a> {
     pub exe: &'a Path,
     pub version: Version,
     pub sha256: &'a str,
 }
-/// Schema 2 uses a flat, explicit file list. Stage contains only the product files.
+/// An explicit file list; `/` puts a file into a folder. Stage contains only the product files.
+///
+/// Packages an older UNPM can read get schema 2. Folders, `+`, or more than 128 MiB or 128 files
+/// need schema 3, which names UNPM 2.7.0 as the oldest reader. The bundled manager must be that new.
 pub struct Package<'a> {
     pub id: &'a str,
     pub repository: &'a str,
@@ -81,21 +87,15 @@ impl Package<'_> {
             "invalid staging or output"
         );
         ensure!(
-            fs::read_dir(stage)?.count() == self.files.len(),
+            members::list(stage)? == members::expected_list(self.files.iter().copied()),
             "unexpected staging contents"
         );
         let base = format!("{}-{}", self.id, self.version);
         let path = out.join(format!("{base}-{suffix}.zip"));
         ensure!(!path.try_exists()?, "output already exists");
-        let mut names = BTreeSet::from([META.to_owned(), manager.to_owned()]);
-        let mut entries = Vec::new();
-        for &name in self.files {
-            ensure!(
-                valid(name) && names.insert(name.to_ascii_lowercase()),
-                "invalid or duplicate file {name}"
-            );
-            entries.push((name, stage.join(name)));
-        }
+        members::check_names(self.files.iter().copied().chain([manager, META]), true)
+            .map_err(anyhow::Error::msg)?;
+        let mut entries: Vec<_> = self.files.iter().map(|&n| (n, stage.join(n))).collect();
         entries.push((manager, self.manager.exe.to_path_buf()));
         let mut files = BTreeMap::new();
         let mut size = 0;
@@ -121,18 +121,31 @@ impl Package<'_> {
             version: &'a Version,
             manager: &'a Version,
             files: &'a BTreeMap<&'a str, String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            min_unpm: Option<Version>,
         }
+        let extended = size > members::OLD_MAX_BYTES - members::OLD_MAX_META
+            || self.files.len() > members::OLD_MAX_FILES
+            || self.files.iter().any(|n| n.contains(['/', '+']));
+        ensure!(
+            !extended || self.manager.version >= members::EXTENDED_UNPM,
+            "folders, '+', and packages above 128 MiB or 128 files need UNPM {} or later in the package",
+            members::EXTENDED_UNPM
+        );
         let meta = serde_json::to_vec_pretty(&Manifest {
-            schema: 2,
+            schema: if extended { 3 } else { 2 },
             id: self.id,
             repository: self.repository,
             target: self.target,
             version: &self.version,
             manager: &self.manager.version,
             files: &files,
+            min_unpm: extended.then_some(members::EXTENDED_UNPM),
         })?;
         ensure!(
-            meta.len() < 65536 && size + meta.len() as u64 <= LIMIT,
+            (meta.len() as u64)
+                < if extended { members::MAX_META } else { members::OLD_MAX_META }
+                && size + meta.len() as u64 <= LIMIT,
             "package exceeds size limit"
         );
         let mut tmp = tempfile::NamedTempFile::new_in(out)?;
@@ -185,6 +198,9 @@ fn paths_check(
     Ok(())
 }
 
+#[cfg(test)]
+use std::fs;
+
 #[test]
 fn packaging_contract() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -219,5 +235,37 @@ fn packaging_contract() -> Result<()> {
     assert_eq!(pkg.build(&stage, other.path())?.sha256, a.sha256);
     pkg.version = "1.0.0-alpha1".parse()?;
     assert!(pkg.build(&stage, other.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn folders_and_plus_need_a_new_unpm() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (stage, exe) = (root.path().join("stage"), root.path().join("manager"));
+    fs::create_dir_all(stage.join("models/ja"))?;
+    fs::write(&exe, b"manager")?;
+    for n in ["demo.exe", "libstdc++-6.dll", "models/ja/voice.onnx"] {
+        fs::write(stage.join(n), n)?;
+    }
+    let sha = hash(File::open(&exe)?)?;
+    let files = ["demo.exe", "libstdc++-6.dll", "models/ja/voice.onnx"];
+    let mut pkg = Package {
+        id: "demo",
+        repository: "owner/demo",
+        version: "1.0.0".parse()?,
+        target: "x86_64-pc-windows-msvc",
+        files: &files,
+        manager: Manager { exe: &exe, version: "2.6.2".parse()?, sha256: &sha },
+    };
+    assert!(pkg.build(&stage, root.path()).unwrap_err().to_string().contains("2.7.0"));
+    pkg.manager.version = members::EXTENDED_UNPM;
+    let a = pkg.build(&stage, root.path())?;
+    let mut zip = ZipArchive::new(File::open(a.path)?)?;
+    let meta: serde_json::Value = serde_json::from_reader(zip.by_name("demo-1.0.0/un-package.json")?)?;
+    assert_eq!((&meta["schema"], &meta["min_unpm"]), (&3.into(), &"2.7.0".into()));
+    assert!(zip.by_name("demo-1.0.0/models/ja/voice.onnx").is_ok());
+    // An empty or unlisted folder is not packed silently.
+    fs::create_dir(stage.join("cache"))?;
+    assert!(pkg.build(&stage, tempfile::tempdir()?.path()).is_err());
     Ok(())
 }

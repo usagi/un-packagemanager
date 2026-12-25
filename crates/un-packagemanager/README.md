@@ -2,13 +2,13 @@
 
 English · [日本語](#日本語)
 
-Connect desktop apps to [UNPackageManager (UNPM)](https://github.com/usagi/un-packagemanager). On Windows, the library looks for the bundled manager beside the running executable so multiple copies of the same app can update independently. On GNU/Linux, it supports both bundled schema 2 manifests and `unpm-linux-local-1` placements backed by a verified per-user UNPM launcher under `$XDG_DATA_HOME/un-packagemanager` (falling back to `~/.local/share/un-packagemanager`, never searching `PATH`).
+Connect desktop apps to [UNPackageManager (UNPM)](https://github.com/usagi/un-packagemanager). On Windows, the library looks for the bundled manager beside the running executable so multiple copies of the same app can update independently. On GNU/Linux, it supports both bundled schema 2 and 3 manifests and `unpm-linux-local-1` placements backed by a verified per-user UNPM launcher under `$XDG_DATA_HOME/un-packagemanager` (falling back to `~/.local/share/un-packagemanager`, never searching `PATH`).
 
 ## Add an update command
 
 ```toml
 [dependencies]
-un-packagemanager = "2.1.0"
+un-packagemanager = "2.2.0"
 ```
 
 Replace `sample-app` with the product ID in your package manifest. Call `bundled(PRODUCT, false)` to decide whether to show the command, `bundled(PRODUCT, true)` when the user chooses it, and optionally `notify_update(PRODUCT)` once at startup so UNPM checks for updates silently and opens its unified update dialog only when a newer release exists.
@@ -44,7 +44,7 @@ Keep the app running until asked to close. Save changes and release resources be
 
 ## 日本語
 
-デスクトップアプリから UNPackageManager（UNPM）を呼び出すライブラリです。Windows では同じフォルダーの同梱 UNPM を探し、複数の配置を独立して更新できます。GNU/Linux ではスキーマ 2 の同梱形式に加え、`unpm-linux-local-1` 配置を `$XDG_DATA_HOME/un-packagemanager`（既定 `~/.local/share/un-packagemanager`）配下の検証済みランチャー（`runtime-v1/active`、なければ `launcher.json`）経由で起動します（`PATH` は検索しません）。
+デスクトップアプリから UNPackageManager（UNPM）を呼び出すライブラリです。Windows では同じフォルダーの同梱 UNPM を探し、複数の配置を独立して更新できます。GNU/Linux ではスキーマ 2・3 の同梱形式に加え、`unpm-linux-local-1` 配置を `$XDG_DATA_HOME/un-packagemanager`（既定 `~/.local/share/un-packagemanager`）配下の検証済みランチャー（`runtime-v1/active`、なければ `launcher.json`）経由で起動します（`PATH` は検索しません）。
 
 上の例のように通常の依存関係に追加し、`sample-app` を配布物の製品 ID に置き換えます。
 

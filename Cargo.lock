@@ -428,7 +428,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "un-packagemanager"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -443,7 +443,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unpm-build"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "flate2",

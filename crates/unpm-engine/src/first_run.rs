@@ -250,15 +250,13 @@ fn valid_action_id(id: &str) -> bool {
 
 fn valid_target_member(target: &str) -> bool {
     !target.is_empty()
-        && target.len() <= 128
-        && !target.starts_with('.')
-        && !target.ends_with('.')
-        && !target.contains('/')
-        && !target.contains('\\')
-        && !target.contains("..")
+        && target.len() <= 200
+        && target
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with('.') && !part.contains(".."))
         && target
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.+/".contains(&b))
 }
 
 pub fn check_min_unpm(min_unpm: Option<&Version>, current: &Version) -> Result<(), EngineError> {
