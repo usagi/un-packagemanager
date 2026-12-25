@@ -97,6 +97,10 @@
 !/apps/windows/channels.rs
 !/apps/windows/events.rs
 !/apps/windows/first_run.rs
+!/apps/windows/gift-closed.png
+!/apps/windows/gift-open.png
+!/apps/windows/home.rs
+!/apps/windows/home_paint.rs
 !/apps/windows/ipc.rs
 !/apps/windows/language.rs
 !/apps/windows/legacy.rs
@@ -106,8 +110,10 @@
 !/apps/windows/messages.rs
 !/apps/windows/notify_shell.rs
 !/apps/windows/package_io.rs
+!/apps/windows/pages_paint.rs
 !/apps/windows/paint.rs
 !/apps/windows/placement.rs
+!/apps/windows/popup.rs
 !/apps/windows/post_process.rs
 !/apps/windows/recovery.rs
 !/apps/windows/self_install.rs

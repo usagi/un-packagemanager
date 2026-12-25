@@ -203,6 +203,7 @@ impl Sheet<'_> {
         self.center(b, 15., if fill == 0 { TEXT } else { BG }, t);
         self.hit(a, b)
     }
+    #[allow(dead_code)]
     fn button_gated(&mut self, a: Act, b: Bounds, t: &str, fill: u32, state: &GateState) {
         if *state == GateState::Ready {
             self.button(a, b, t, fill);
@@ -212,6 +213,7 @@ impl Sheet<'_> {
             self.center(b, 15., DIM, t);
         }
     }
+    #[allow(dead_code)]
     fn sky(&mut self, x: f32, y: f32, w: f32, h: f32, small: bool) {
         // A section through a night sky. Use one physical scanline per gradient band.
         let top = if small { 0x151329 } else { 0x19172e };

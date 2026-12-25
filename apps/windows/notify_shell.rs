@@ -132,51 +132,113 @@ fn valid_repo_slug(repo: &str) -> bool {
     ok(owner) && ok(name)
 }
 
+/// The part of the release notes a reader needs: short sentences without markup.
+pub fn changes(body: &str, japanese: bool, max: usize) -> Vec<String> {
+    let mark = |line: &str| {
+        let l = line.trim_start_matches('#').trim().to_lowercase();
+        (line.starts_with('#')).then(|| {
+            if l.contains("日本語") || l.contains("japanese") {
+                Some(true)
+            } else if l.contains("english") || l.contains("英語") {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    };
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let split = lines.iter().any(|l| mark(l) == Some(Some(japanese)));
+    let mut here = !split;
+    let mut bullets = vec![];
+    let mut plain = vec![];
+    let mut fenced = false;
+    // Level of a section about files or checksums, which is left out.
+    let mut aside = None;
+    for line in lines {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if let Some(language) = mark(line) {
+            let level = line.bytes().take_while(|b| *b == b'#').count();
+            if aside.is_none_or(|l| level <= l) {
+                aside = about_files(line).then_some(level);
+            }
+            if split && let Some(l) = language {
+                here = l == japanese;
+            }
+            continue;
+        }
+        if !here || fenced || aside.is_some() || line.is_empty() || line.bytes().all(|b| b == b'-') || line.starts_with(['|', '>', '<']) {
+            continue;
+        }
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        let text = readable(item.map_or(line, lead));
+        if text.is_empty() {
+            continue;
+        }
+        if item.is_some() { &mut bullets } else { &mut plain }.push(text);
+    }
+    let mut out = if bullets.is_empty() { plain } else { bullets };
+    out.truncate(max);
+    out
+}
+fn about_files(heading: &str) -> bool {
+    let t = heading.trim_start_matches('#').trim().to_lowercase();
+    ["配布物", "配布ファイル", "ダウンロード", "検証", "ライセンス"].iter().any(|w| t.starts_with(w))
+        || ["download", "asset", "file", "artifact", "verif", "checksum", "license"].iter().any(|w| t.starts_with(w))
+}
+/// "**Summary**: long explanation" is told by its summary. The full text keeps the rest.
+fn lead(item: &str) -> &str {
+    let Some((head, rest)) = item.strip_prefix("**").and_then(|t| t.split_once("**")) else { return item };
+    let rest = rest.trim_start();
+    if rest.is_empty() || head.ends_with([':', '：']) || rest.starts_with([':', '：', '—', '–']) {
+        head.trim_end_matches([':', '：'])
+    } else {
+        item
+    }
+}
+/// One line without Markdown marks.
+pub fn readable(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let link = &rest[i..];
+        let Some((label, tail)) = link[1..].split_once("](").and_then(|(l, t)| Some((l, t.split_once(')')?.1))) else {
+            out.push('[');
+            rest = &link[1..];
+            continue;
+        };
+        out.push_str(label);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace(['`', '\u{fe0f}'], "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn build_summary_rows(spec: &NotifySpec) -> Vec<String> {
     let name = sanitize_line(&spec.product_name, 80);
-    let installed = sanitize_line(&spec.installed_version, 40);
-    let target = sanitize_line(&spec.target_version, 40);
-    let ch = if spec.prerelease {
-        language::msg(Msg::ViewPreRelease)
-    } else {
-        language::msg(Msg::ViewStable)
-    };
-    let size_mb = if spec.megabytes.is_finite() && spec.megabytes >= 0. {
-        spec.megabytes
-    } else {
-        0.
-    };
-    let mut rows = Vec::with_capacity(6);
-    rows.push(format!(
-        "{} — {}",
-        language::msg(Msg::ViewNotifyTitle),
-        if name.is_empty() {
-            sanitize_line(&spec.product_id, 64)
-        } else {
-            name
-        }
-    ));
-    let mut ver_line = format!("{installed} → {target}  ({ch}, {size_mb:.1} MB)");
-    if let Some(date) = spec.published_at.as_deref() {
-        let d = sanitize_line(date, 32);
-        if !d.is_empty() {
-            ver_line.push_str("  ·  ");
-            ver_line.push_str(&d);
-        }
+    let name = if name.is_empty() { sanitize_line(&spec.product_id, 64) } else { name };
+    let size = if spec.megabytes.is_finite() { spec.megabytes.max(0.) } else { 0. };
+    let mut versions = format!(
+        "{} → {}   {size:.1} MB",
+        sanitize_line(&spec.installed_version, 40),
+        sanitize_line(&spec.target_version, 40)
+    );
+    let date = sanitize_line(spec.published_at.as_deref().unwrap_or_default(), 32);
+    if !date.is_empty() {
+        versions.push_str("   ");
+        versions.push_str(&date);
     }
-    rows.push(ver_line);
-    if let Some(body) = spec.notes_body.as_deref() {
-        for raw in body.lines() {
-            let line = sanitize_line(raw, 120);
-            if line.is_empty() {
-                continue;
-            }
-            rows.push(line);
-            if rows.len() >= 6 {
-                break;
-            }
-        }
+    if spec.prerelease {
+        versions.push_str("   ");
+        versions.push_str(language::msg(Msg::PagePreview));
     }
+    let mut rows = vec![language::format(Msg::PageNotifyTitle, &[("name", &name)]), versions];
+    let body = spec.notes_body.as_deref().unwrap_or_default();
+    let list = changes(body, language::japanese(), 3);
+    rows.extend(list.iter().map(|t| format!("・{}", sanitize_line(t, 120))));
     rows
 }
 
@@ -231,7 +293,7 @@ fn build_notify_form(spec: &NotifySpec) -> Result<Form<u32>> {
         )
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .middle_ellipsis(),
-        Action::new(ID_REVIEW, language::msg(Msg::ViewReviewUpdateShort))
+        Action::new(ID_REVIEW, language::msg(Msg::PageNotifyOpen))
             .primary()
             .height(40.)
             .build(),
@@ -378,6 +440,20 @@ mod tests {
                 "## Release\n\n- Line 1 ✨\n- Line 2 🛡️\n- Line 3\n- Line 4\n- Line 5".into(),
             ),
         }
+    }
+
+    #[test]
+    fn notes_become_short_readable_lines() {
+        let body = "# App 2.0\n\nIntro text.\n\n## What's changed\n### 日本語\n- **着替え**を追加（[説明](https://a.b/c)）\n- `F8` で切り替え\n### English\n- Added **outfits** ([guide](https://a.b/c))\n\n## Files\n| a | b |\n";
+        assert_eq!(changes(body, true, 4), ["着替えを追加（説明）", "F8 で切り替え"]);
+        assert_eq!(changes(body, false, 4), ["Added outfits (guide)"]);
+        assert_eq!(changes("Fixed a crash.\n\n```\ncode\n```\nThanks!", true, 1), ["Fixed a crash."]);
+        assert_eq!(changes("- [broken\n- ok", false, 9), ["[broken", "ok"]);
+        assert!(changes("", true, 4).is_empty());
+        // The shape of a published release: a summary in bold, then files and checks.
+        let real = "## 日本語\n前置き。\n### 主な変更点\n- **更新の輪を解消**: 長い説明。\n- **設定を守る（`a <= 30`）**：長い説明。\n### 配布物\n- `x.zip` — Windows\n#### 一覧\n- y\n### 検証\n- z\n### 補足\n- **注意:** 本文\n---\n## English\n### Changes\n- **Fixed a loop**: details\n### Verification\n- sums\n";
+        assert_eq!(changes(real, true, 9), ["更新の輪を解消", "設定を守る（a <= 30）", "注意"]);
+        assert_eq!(changes(real, false, 9), ["Fixed a loop"]);
     }
 
     #[test]

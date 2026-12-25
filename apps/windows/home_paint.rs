@@ -1,0 +1,803 @@
+//! Drawing of the apps page, the history and the settings.
+use super::*;
+use crate::home::{Pick, Step};
+use crate::language::{Msg, format, msg};
+use crate::notify_shell::changes;
+use std::sync::OnceLock;
+
+pub(super) const MARGIN: f32 = 28.;
+const NAV_H: f32 = 60.;
+const SERIF: usize = 3;
+pub(super) const PEACH: u32 = 0xffb98a;
+const ROSE: u32 = 0xf5a3b1;
+const EDGE: u32 = 0x4a4468;
+const CHIP: u32 = 0x1b1932;
+/// Icon corners as a share of the icon size.
+pub(super) const ROUND: f32 = 0.24;
+
+type Picture = (usize, usize, Vec<u8>);
+fn picture(cache: &'static OnceLock<Picture>, bytes: &[u8]) -> &'static Picture {
+    cache.get_or_init(|| {
+        let mut r = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let mut data = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut data).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        (info.width as usize, info.height as usize, data)
+    })
+}
+
+/// Places that depend only on the window size.
+pub(super) struct Plan {
+    pub(super) side_x: f32,
+    pub(super) side_w: f32,
+    pub(super) cx: f32,
+    pub(super) width: f32,
+    pub(super) top: f32,
+    pub(super) act_y: f32,
+    pub(super) shelf_y: f32,
+    pub(super) small: bool,
+}
+impl Plan {
+    fn new(w: f32, h: f32) -> Self {
+        Self::with(w, h, if h < 620. { 118. } else { 148. })
+    }
+    /// The same page without the shelf.
+    pub(super) fn bare(w: f32, h: f32) -> Self {
+        Self::with(w, h, 26.)
+    }
+    fn with(w: f32, h: f32, shelf: f32) -> Self {
+        let small = h < 620.;
+        let side_w = (w * 0.27).clamp(250., 344.);
+        let side_x = w - MARGIN - side_w;
+        let shelf_y = h - shelf;
+        Self {
+            side_x,
+            side_w,
+            cx: (side_x - 8.) * 0.5,
+            width: side_x - 24.,
+            top: if small { 130. } else { 156. },
+            act_y: shelf_y - if small { 78. } else { 94. },
+            shelf_y,
+            small,
+        }
+    }
+    fn hero_h(&self) -> f32 {
+        self.act_y - 8. - self.top
+    }
+    fn box_size(&self, open: bool) -> f32 {
+        if open {
+            (self.hero_h() * 0.48).min(self.width * 0.23).min(210.)
+        } else {
+            (self.hero_h() * 0.72).min(self.width * 0.4).min(280.)
+        }
+    }
+}
+
+pub(super) struct Gift {
+    pub(super) row: u32,
+    pub(super) product: String,
+    pub(super) name: String,
+    pub(super) from: String,
+    pub(super) to: String,
+    pub(super) step: Option<Step>,
+}
+
+impl Sheet<'_> {
+    pub(super) fn width(&mut self, t: &str, size: f32, font: usize) -> f32 {
+        self.canvas(font).text_size(t, size, 4000.).map_or(0., |s| s.0)
+    }
+    pub(super) fn mid(&mut self, cx: f32, y: f32, w: f32, size: f32, font: usize, color: u32, t: &str) {
+        let tw = (self.width(t, size, font) + 2.).min(w);
+        self.txt(cx - tw * 0.5, y, tw, size, font, color, t);
+    }
+    /// Wrapped text. Returns the height used.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn para(&mut self, x: f32, y: f32, w: f32, size: f32, step: f32, color: u32, t: &str, max: usize) -> f32 {
+        let t: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let ranges = self
+            .canvas(0)
+            .prepare(&t, size, step, Mode::Wrap(w))
+            .map(|p| p.plan().lines().map(|l| l.bytes()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let cut = ranges.len() > max;
+        let n = ranges.len().min(max);
+        for (i, r) in ranges.into_iter().take(max).enumerate() {
+            let line = if cut && i + 1 == n { format!("{}…", t[r].trim_end()) } else { t[r].trim_end().to_owned() };
+            self.txt(x, y + i as f32 * step, w + 8., size, 0, color, &line);
+        }
+        n as f32 * step
+    }
+    pub(super) fn chip_width(&mut self, t: &str) -> f32 {
+        self.width(t, 14., 1) + 32.
+    }
+    pub(super) fn chip(&mut self, act: Act, x: f32, y: f32, w: f32, t: &str, state: &GateState) {
+        let b = area(x, y, w, 38.);
+        let ready = *state == GateState::Ready;
+        let on = ready && self.hot(b);
+        self.shape(b, 11., if on { SEL } else { CHIP }, 0.);
+        self.shape(b, 11., if on { LILAC } else if ready { EDGE } else { LINE }, 1.);
+        self.center(b, 14., if ready { TEXT } else { 0x7d769a }, t);
+        if ready {
+            self.hit(act, b);
+        }
+    }
+    pub(super) fn chips(&mut self, x: f32, y: f32, w: f32, list: &[(Act, &str, GateState)]) {
+        let (mut cx, mut cy) = (x, y);
+        for (act, t, state) in list {
+            let cw = self.chip_width(t).min(w);
+            if cx > x && cx + cw > x + w + 0.5 {
+                cx = x;
+                cy += 46.;
+            }
+            self.chip(*act, cx, cy, cw, t, state);
+            cx += cw + 8.;
+        }
+    }
+    fn chip_rows(&mut self, w: f32, list: &[(Act, &str, GateState)]) -> usize {
+        let (mut cx, mut rows) = (0., 1);
+        for (_, t, _) in list {
+            let cw = self.chip_width(t).min(w);
+            if cx > 0. && cx + cw > w + 0.5 {
+                cx = 0.;
+                rows += 1;
+            }
+            cx += cw + 8.;
+        }
+        rows
+    }
+    /// The one next step. At most one of these on a page.
+    pub(super) fn gold(&mut self, act: Act, b: Bounds, t: &str, state: &GateState) {
+        let ready = *state == GateState::Ready;
+        let on = ready && self.hot(b);
+        let a = self.area(b.x, b.y, b.w, b.h);
+        let mut c = self.canvas(0);
+        if ready {
+            c.glow(a, 14., if on { 26. } else { 18. }, 0xffc566, if on { 0.34 } else { 0.24 });
+            let (s, e) = if on { (0xffebb8, 0xffd080) } else { (0xffe19b, 0xffc566) };
+            c.rect_gradient(a, 14., s, e, 90., 1.);
+        } else {
+            c.rect(a, 14., 0x2b2640, 0.);
+        }
+        self.center(b, 16., if ready { 0x2a1a08 } else { DIM }, t);
+        if ready {
+            self.hit(act, b);
+        }
+    }
+    pub(super) fn tile_icon(&mut self, a: &App, id: &str, x: f32, y: f32, size: f32, opacity: u8) {
+        let b = self.area(x, y, size, size);
+        let px = (b.w * self.z).round().max(1.) as u32;
+        if let Some(m) = a.shelf.fitted(id, px, ROUND) {
+            let _ = self.canvas(0).blit_rgba(&m, px as usize, px as usize, b, opacity);
+            return;
+        }
+        let dim = opacity as f32 / 255.;
+        self.canvas(0).rect_gradient(b, size * ROUND, 0x4b3f7c, 0x2a2350, 90., dim);
+        let title = a.shelf.title(id);
+        let short = title.trim_start_matches("U.N. ").trim_start_matches("UN-").trim_start_matches("un-");
+        let letter = short.chars().next().unwrap_or('?').to_uppercase().to_string();
+        self.center(area(x, y, size, size), size * 0.44, mix(BG, TEXT, dim), &letter);
+    }
+
+    pub(super) fn backdrop(&mut self, a: &mut App, open: Option<bool>, bare: bool) {
+        let key = (self.data.len(), self.stride, open, bare);
+        if let Some((k, pixels)) = &a.backdrop
+            && *k == key
+        {
+            self.data.copy_from_slice(pixels);
+            return;
+        }
+        let (w, h) = (self.w, self.h);
+        let plan = if bare { Plan::bare(w, h) } else { Plan::new(w, h) };
+        {
+            let mut c = self.canvas(0);
+            c.radial_gradient(plan.cx, plan.top + plan.hero_h() * 0.8, w * 0.46, h * 0.5, 0x3b2c66, 0.36, 0x3b2c66, 0.);
+            c.radial_gradient(plan.cx, h, w * 0.66, h * 0.36, 0x4a2f6e, 0.4, 0x4a2f6e, 0.);
+        }
+        if let Some(open) = open {
+            static OPEN: OnceLock<Picture> = OnceLock::new();
+            static CLOSED: OnceLock<Picture> = OnceLock::new();
+            let s = plan.box_size(open);
+            let u = s / 100.;
+            let bottom = plan.act_y - 8.;
+            // The pictures use the same units: the box spans 0..100 in both directions.
+            let (p, x, y, pw, ph) = if open {
+                (picture(&OPEN, include_bytes!("gift-open.png")), plan.cx - 145. * u, bottom - 180. * u, 290. * u, 180. * u)
+            } else {
+                (picture(&CLOSED, include_bytes!("gift-closed.png")), plan.cx - 55. * u, bottom - 110. * u, 110. * u, 110. * u)
+            };
+            let b = area(x + self.off.0, y + self.off.1, pw, ph);
+            let _ = self.canvas(0).blit_rgba(&p.2, p.0, p.1, b, 255);
+        }
+        a.backdrop = Some((key, self.data.to_vec()));
+    }
+
+    pub(super) fn nav(&mut self, a: &mut App) {
+        self.brand(MARGIN, 11., false);
+        let w = self.w;
+        let mut x = MARGIN + 176.;
+        let tab = |s: &mut Self, act: Act, x: f32, t: &str, on: bool| {
+            let tw = s.width(t, 15., 1);
+            let b = area(x - 10., 12., tw + 20., 36.);
+            let ink = if on || s.hot(b) { TEXT } else { DIM };
+            s.txt(x, 18., tw + 4., 15., 1, ink, t);
+            if on {
+                s.block(x, 44., tw, 2., 1., TEXT);
+            }
+            s.hit(act, b);
+            tw
+        };
+        let versions = a.page == Page::Update && a.update_tab != UpdateTab::Overview;
+        if a.bundled.is_some() {
+            let front = a.page == Page::Update && !versions;
+            x += tab(self, Act::Home, x, msg(Msg::PageNavUpdate), front) + 30.;
+            if a.gate_state(Act::OpenVersionPicker) == GateState::Ready || versions {
+                x += tab(self, Act::OpenVersionPicker, x, msg(Msg::HomeVersions), versions) + 30.;
+            }
+            tab(self, Act::Log, x, msg(Msg::HomeNavLog), a.page == Page::Log);
+            let t = language::label();
+            let cw = self.chip_width(t);
+            self.chip(Act::Language, w - MARGIN - cw, 11., cw, t, &a.gate_state(Act::Language));
+            return;
+        }
+        let apps = matches!(a.page, Page::Home | Page::Update);
+        let back = if a.page == Page::Update { Act::Back } else { Act::Home };
+        x += tab(self, back, x, msg(Msg::HomeNavApps), apps) + 30.;
+        tab(self, Act::Log, x, msg(Msg::HomeNavLog), a.page == Page::Log);
+        let t = msg(Msg::HomeNavSettings);
+        let sx = w - MARGIN - self.width(t, 15., 1);
+        tab(self, Act::Settings, sx, t, a.page == Page::Settings);
+        if a.page == Page::Home {
+            let fw = (w * 0.2).clamp(170., 236.);
+            self.search(&mut a.query, sx - fw - 26., 11., fw);
+        }
+    }
+
+    pub(super) fn title(&mut self, t: &str, small: bool, w: f32) {
+        self.txt(MARGIN, if small { 62. } else { 70. }, w, if small { 26. } else { 33. }, SERIF, TEXT, t);
+    }
+
+    pub(super) fn home(&mut self, a: &mut App) {
+        let plan = Plan::new(self.w, self.h);
+        let gifts = gifts(a);
+        self.backdrop(a, Some(!gifts.is_empty()), false);
+        self.nav(a);
+        let head = a.heading();
+        self.title(&head.title, plan.small, plan.width);
+        let (sub, ink) = if a.notice.is_empty() { (head.sub, 0xc9c2de) } else { (a.notice.clone(), LILAC) };
+        self.txt(MARGIN + 1., if plan.small { 100. } else { 120. }, plan.width, 14.5, 0, ink, &sub);
+        self.gifts(a, &plan, &gifts);
+        self.next_step(a, &plan);
+        self.shelf_row(a, &plan);
+        self.side(a, &plan);
+    }
+
+    pub(super) fn gifts(&mut self, a: &App, plan: &Plan, gifts: &[Gift]) {
+        let shown = gifts.len().min(5);
+        if shown == 0 {
+            return;
+        }
+        let hero = plan.hero_h();
+        // The ears reach a little above the box.
+        let size = (hero - plan.box_size(true) * 1.1 - 58.).clamp(40., 116.);
+        let gap = if shown > 1 { ((plan.width - 120.) / (shown - 1) as f32).min((size * 2.1).max(150.)) } else { 0. };
+        let tw = if shown > 1 { (gap - 10.).max(96.) } else { 300. };
+        let selected = matches!(a.pick, Pick::App(_)).then_some(a.pick);
+        for (i, g) in gifts.iter().take(shown).enumerate() {
+            let t = i as f32 - (shown - 1) as f32 * 0.5;
+            let s = if t.abs() < 0.1 || shown == 2 { size } else { size * 0.88 };
+            let x = plan.cx + t * gap;
+            let y = plan.top + t.abs() * hero * if shown == 2 { 0.08 } else { 0.15 };
+            let b = self.area(x - s * 0.5, y, s, s);
+            self.canvas(0).glow(b, s * ROUND, s * 0.24, 0xffd277, 0.26);
+            self.tile_icon(a, &g.product, x - s * 0.5, y, s, 255);
+            if selected == Some(Pick::App(g.row)) {
+                self.shape(area(x - s * 0.5 - 5., y - 5., s + 10., s + 10.), s * ROUND + 5., TEXT, 2.);
+            }
+            let ty = y + s + 8.;
+            self.mid(x, ty, tw, 15., 1, TEXT, &g.name);
+            let ly = ty + 21.;
+            match &g.step {
+                None => {
+                    let from = format!("{} → ", g.from);
+                    let (fw, vw) = (self.width(&from, 13.5, 0), self.width(&g.to, 13.5, 0) + 2.);
+                    if fw + vw <= tw {
+                        let sx = x - (fw + vw) * 0.5;
+                        self.txt(sx, ly, fw + 6., 13.5, 0, 0xc9c2de, &from);
+                        self.txt(sx + fw, ly, vw + 4., 13.5, 0, GOLD, &g.to);
+                    } else {
+                        self.mid(x, ly, tw, 13.5, 0, GOLD, &g.to);
+                    }
+                }
+                Some(step) => {
+                    let (text, ink) = step_text(step, &g.to);
+                    self.mid(x, ly, tw, 13.5, 0, ink, &text);
+                    if let Step::Downloading(done, total) = step {
+                        let share = if *total == 0 { 0. } else { (*done as f32 / *total as f32).clamp(0., 1.) };
+                        self.block(x - s * 0.5, ly + 24., s, 4., 2., LINE);
+                        self.block(x - s * 0.5, ly + 24., (s * share).max(4.), 4., 2., LILAC);
+                    }
+                    if *step == Step::Done {
+                        let (mx, my) = (x + s * 0.5 - 4., y + 4.);
+                        self.dot(mx, my, 12., BG);
+                        self.dot(mx, my, 10., MINT);
+                        self.center(area(mx - 10., my - 10., 20., 20.), 12., BG, "✓");
+                    }
+                }
+            }
+            if a.page == Page::Home {
+                self.hit(Act::Gift(g.row), area(x - tw.max(s) * 0.5, y, tw.max(s), s + 50.));
+            }
+        }
+        if gifts.len() > shown {
+            let more = format(Msg::HomeMore, &[("count", &(gifts.len() - shown).to_string())]);
+            self.txt(plan.width - 60., plan.top - 4., 90., 13.5, 0, SOFT, &more);
+        }
+    }
+
+    pub(super) fn next_step(&mut self, a: &App, plan: &Plan) {
+        let y = plan.act_y;
+        let note_y = y + if plan.small { 51. } else { 60. };
+        if a.busy {
+            let (label, share) = match a.progress {
+                Some(portable::TransferProgress::Downloading { done, total }) => {
+                    let p = if total == 0 { 0. } else { done as f32 / total as f32 };
+                    (format(Msg::HomeStepDownloading, &[("percent", &format!("{:.0}", p * 100.))]), p)
+                }
+                _ => (msg(Msg::HomeStepApplying).into(), 1.),
+            };
+            self.mid(plan.cx, y, plan.width, 14., 1, TEXT, &label);
+            let bw = (plan.width * 0.5).min(320.);
+            self.block(plan.cx - bw * 0.5, y + 26., bw, 5., 2.5, LINE);
+            self.block(plan.cx - bw * 0.5, y + 26., (bw * share.clamp(0., 1.)).max(5.), 5., 2.5, LILAC);
+            if a.cancel_flag.is_some() && a.gate_state(Act::CancelTransfer) == GateState::Ready {
+                let t = msg(Msg::HomeStop);
+                let cw = self.chip_width(t);
+                self.chip(Act::CancelTransfer, plan.cx - cw * 0.5, y + 38., cw, t, &GateState::Ready);
+            }
+            return;
+        }
+        let plain = |s: &mut Self, act: Act, t: &str| {
+            let cw = s.chip_width(t) + 14.;
+            s.chip(act, plan.cx - cw * 0.5, y + 8., cw, t, &a.gate_state(act));
+        };
+        if let Some(b) = &a.batch {
+            return if b.running {
+                plain(self, Act::StopBatch, msg(if b.only_waiting() { Msg::HomeStopWaiting } else { Msg::HomeStop }))
+            } else {
+                plain(self, Act::CloseBatch, msg(Msg::HomeClose))
+            };
+        }
+        let arrived = a.arrived();
+        if arrived.is_empty() {
+            if !a.rows.is_empty() || a.shelf.entries.is_empty() {
+                plain(self, Act::Reload, msg(Msg::HomeCheckAgain));
+                self.mid(plan.cx, note_y - 6., plan.width, 13., 0, DIM, msg(Msg::HomeBoxNote));
+            }
+            return;
+        }
+        let label = match arrived.as_slice() {
+            [one] => format(Msg::HomeUpdateName, &[("name", &a.app_name(one))]),
+            many => format(Msg::HomeUpdateAll, &[("count", &many.len().to_string())]),
+        };
+        let gw = (self.width(&label, 16., 1) + 60.).min(plan.width);
+        self.gold(Act::UpdateAll, area(plan.cx - gw * 0.5, y, gw, if plan.small { 44. } else { 50. }), &label, &a.gate_state(Act::UpdateAll));
+        let size: f64 = arrived.iter().filter_map(|r| a.offer_for(r)).map(Offer::megabytes).sum();
+        let mut note = match arrived.len() {
+            1 => format!("{} MB   ", megabytes(size)),
+            _ => format(Msg::HomeTotal, &[("size", &megabytes(size))]),
+        };
+        let open: Vec<_> = arrived.iter().filter(|r| r.in_use).map(|r| a.app_name(r)).collect();
+        if !open.is_empty() {
+            note.push_str(if language::japanese() { "" } else { " " });
+            note.push_str(&format(Msg::HomeInUseNote, &[("name", &open.join(", "))]));
+        }
+        self.mid(plan.cx, note_y, plan.width, 13., 0, DIM, &note);
+    }
+
+    fn shelf_row(&mut self, a: &mut App, plan: &Plan) {
+        let y = plan.shelf_y;
+        self.line(MARGIN, y, self.w - MARGIN * 2., LINE);
+        let items = a.shelf_items();
+        let (tw, icon, th) = if plan.small { (96., 34., 80.) } else { (108., 50., 102.) };
+        let room = ((self.w - MARGIN * 2. - 24.) / tw).floor().max(1.) as usize;
+        let max_first = items.len().saturating_sub(room);
+        a.shelf_first = a.shelf_first.min(max_first);
+        let mut x = MARGIN;
+        let mut group = None;
+        for pick in items.iter().skip(a.shelf_first).take(room) {
+            let new = matches!(pick, Pick::New(_));
+            if group != Some(new) {
+                if group.is_some() {
+                    self.block(x + 11., y + 14., 1., th + 14., 0., LINE);
+                    x += 24.;
+                }
+                let t = msg(if new { Msg::HomeShelfNew } else { Msg::HomeShelfMine });
+                self.txt(x + 8., y + 9., (self.w - x - 16.).clamp(20., 220.), 13., 1, DIM, t);
+                group = Some(new);
+            }
+            let ty = y + 33.;
+            let b = area(x, ty, tw - 4., th);
+            if *pick == a.pick {
+                self.shape(b, 13., 0x2b2547, 0.);
+                self.shape(b, 13., TEXT, 1.5);
+            } else if self.hot(b) {
+                self.shape(b, 13., 0x1f1b38, 0.);
+            }
+            let (id, name, note, ink) = match *pick {
+                Pick::App(row) => {
+                    let Some(r) = a.rows.iter().find(|r| r.id == row) else { continue };
+                    let (note, ink) = if r.problem.is_some() {
+                        (msg(Msg::HomeTileCheck).to_owned(), PEACH)
+                    } else if r.in_use {
+                        (msg(Msg::HomeTileUse).to_owned(), PEACH)
+                    } else {
+                        (r.version.to_string(), 0x9d96ba)
+                    };
+                    (r.product.clone(), a.app_name(r), note, ink)
+                }
+                Pick::New(i) => {
+                    let p = &a.shelf.entries[i].product;
+                    (p.id.clone(), p.name.clone(), msg(Msg::HomeTileAdd).to_owned(), 0x9d96ba)
+                }
+                Pick::Found(i) => {
+                    let f = &a.found[i];
+                    (f.id.clone(), a.shelf.title(&f.id).to_owned(), msg(Msg::HomeTileFound).to_owned(), LILAC)
+                }
+            };
+            let cx = x + (tw - 4.) * 0.5;
+            let lift = if plan.small { 5. } else { 8. };
+            self.tile_icon(a, &id, cx - icon * 0.5, ty + lift, icon, if new { 120 } else { 255 });
+            self.mid(cx, ty + lift + icon + 4., tw - 12., 12.5, 0, SOFT, &name);
+            self.mid(cx, ty + lift + icon + 21., tw - 12., 11.5, 0, ink, &note);
+            self.hit(Act::Shelf(*pick), b);
+            x += tw;
+        }
+        let hidden = max_first - a.shelf_first;
+        if hidden > 0 {
+            let t = format(Msg::HomeMore, &[("count", &hidden.to_string())]);
+            let w = self.width(&t, 13., 1);
+            let b = area(self.w - MARGIN - w - 12., y + 6., w + 12., 24.);
+            let ink = if self.hot(b) { TEXT } else { LILAC };
+            self.txt(b.x + 6., b.y + 3., w + 4., 13., 1, ink, &t);
+            self.hit(Act::MoreShelf, b);
+        }
+    }
+
+    fn side(&mut self, a: &App, plan: &Plan) {
+        let (x, w) = (plan.side_x, plan.side_w);
+        let y = NAV_H + 20.;
+        let bottom = plan.shelf_y - 14.;
+        let head = |s: &mut Self, id: &str, name: &str, line: &str, ink: u32| {
+            s.tile_icon(a, id, x, y, 54., 255);
+            s.txt(x + 68., y + 2., w - 68., 19., 1, TEXT, name);
+            s.txt(x + 68., y + 30., w - 68., 13.5, 0, ink, line);
+        };
+        let y0 = y + 72.;
+        match a.pick {
+            Pick::App(id) => {
+                let Some(r) = a.rows.iter().find(|r| r.id == id) else { return };
+                let job = a.batch.as_ref().and_then(|b| b.jobs.iter().find(|j| j.row == id));
+                // Right after a change the panel is about the version that is now in place.
+                let settled = job.is_some_and(|j| j.step == Step::Done);
+                let offer = (r.update && !settled).then(|| a.offer_for(r)).flatten();
+                let (line, ink) = if let Some(j) = job {
+                    step_text(&j.step, &j.to.to_string())
+                } else if let Some(o) = offer {
+                    let day = o.published_at.as_deref().map(day).unwrap_or_default();
+                    (format!("{} → {}  {day}", r.version, o.version), 0xc9c2de)
+                } else if a.feed_state_for(&r.product) == FeedState::Ready && r.problem.is_none() {
+                    (format!("{}  {}", r.version, msg(Msg::HomeLatestShort)), 0xc9c2de)
+                } else {
+                    (r.version.to_string(), 0xc9c2de)
+                };
+                head(self, &r.product, &a.app_name(r), &line, ink);
+                let several = a.arrived().len() > 1;
+                let mut acts = vec![];
+                if offer.is_some() && several && a.batch.is_none() {
+                    acts.push((Act::UpdateOne(id), msg(Msg::HomeUpdateThis), a.gate_state(Act::UpdateOne(id))));
+                }
+                let service = LaunchMode::for_product(&r.product) != LaunchMode::Application;
+                if !service {
+                    acts.push((Act::Launch(id), msg(Msg::HomeLaunch), a.gate_state(Act::Launch(id))));
+                }
+                let review = match &r.first_run_attention {
+                    Ok(0) | Err(_) => None,
+                    Ok(n) => Some(format(Msg::ViewFirstRunReview, &[("count", &n.to_string())])),
+                };
+                if let Some(t) = &review {
+                    acts.push((Act::OpenFirstRunReview(id), t, a.gate_state(Act::OpenFirstRunReview(id))));
+                }
+                acts.push((Act::Review(id), msg(Msg::HomeVersions), a.gate_state(Act::Review(id))));
+                acts.push((Act::OpenFolder(id), msg(Msg::HomeFolder), a.gate_state(Act::OpenFolder(id))));
+                acts.push((Act::Forget(id), msg(Msg::HomeRemove), a.gate_state(Act::Forget(id))));
+                let failed = match job.map(|j| &j.step) {
+                    Some(Step::Failed(e)) => Some(e.as_str()),
+                    _ => None,
+                };
+                let trouble = r.problem.as_deref().or(failed);
+                let end = self.side_chips(x, bottom, w, &acts);
+                let mut rows = vec![];
+                if let (Some(o), None) = (offer, trouble) {
+                    rows.push((msg(Msg::HomeSize), format!("{} MB", megabytes(o.megabytes()))));
+                    rows.push((msg(Msg::HomeSettingsKept), msg(Msg::HomeSettingsKeptValue).to_owned()));
+                } else {
+                    rows.push((msg(Msg::HomePlace), display(&r.path)));
+                    rows.push((
+                        msg(Msg::HomeReceive),
+                        msg(match r.channel {
+                            Channel::Stable => Msg::HomeStable,
+                            Channel::Preview => Msg::HomePreview,
+                            Channel::Manual => Msg::HomeManual,
+                        })
+                        .to_owned(),
+                    ));
+                }
+                // In a low window the changes matter more than the facts.
+                if offer.is_some() && end - rows.len() as f32 * 36. - y0 < 80. {
+                    rows.clear();
+                }
+                let end = self.facts(x, end, w, &rows);
+                let lines = |from: f32| ((end - from) / 21.).floor().max(0.) as usize;
+                if let Some(t) = trouble {
+                    let mut ty = y0;
+                    if failed.is_some() {
+                        ty += self.para(x, ty, w, 14., 21., SOFT, msg(Msg::HomeFailedText), 3) + 8.;
+                    }
+                    self.para(x, ty, w, 13.5, 21., PEACH, t, lines(ty));
+                } else if let Some(o) = offer {
+                    self.changes(o, true, x, y0, w, end);
+                } else {
+                    let text = if service { msg(Msg::HomeServiceText) } else { summary(a, &r.product) };
+                    self.para(x, y0, w, 14., 21., SOFT, text, lines(y0));
+                }
+            }
+            Pick::New(i) => {
+                let Some(e) = a.shelf.entries.get(i) else { return };
+                let p = &e.product;
+                let offer = a.install_offer();
+                let line = match offer {
+                    Some(o) => o.version.to_string(),
+                    None if a.feed_state_for(&p.id) == FeedState::Ready => msg(Msg::HomeNoOffer).to_owned(),
+                    None => a.status_for(&p.id).to_owned(),
+                };
+                head(self, &p.id, &p.name, &line, 0xc9c2de);
+                let main = a.arrived().is_empty() && a.batch.is_none();
+                let mut acts = vec![];
+                if !main {
+                    acts.push((Act::Install, msg(Msg::HomeGet), a.gate_state(Act::Install)));
+                }
+                if a.gate_state(Act::OpenUrlHomepage) == GateState::Ready {
+                    acts.push((Act::OpenUrlHomepage, msg(Msg::HomeWebsite), GateState::Ready));
+                }
+                let mut end = bottom;
+                if !acts.is_empty() {
+                    end = self.side_chips(x, bottom, w, &acts);
+                }
+                if main {
+                    end -= 54.;
+                    self.gold(Act::Install, area(x, end, w, 46.), msg(Msg::HomeGet), &a.gate_state(Act::Install));
+                    end -= 14.;
+                }
+                // Which versions to receive is chosen before installing.
+                let half = (w - 8.) * 0.5;
+                end -= 42.;
+                for (k, (c, t)) in [(Channel::Stable, Msg::HomeStable), (Channel::Preview, Msg::HomePreview)].into_iter().enumerate() {
+                    let b = area(x + k as f32 * (half + 8.), end, half, 34.);
+                    self.segment(Act::SetChannel(c), b, msg(t), a.install_channel == c, a.gate_state(Act::SetChannel(c)) == GateState::Ready);
+                }
+                end -= 28.;
+                self.txt(x, end, w, 13., 1, DIM, msg(Msg::HomeReceive));
+                end -= 8.;
+                if let Some(o) = offer {
+                    end = self.facts(x, end, w, &[(msg(Msg::HomeSize), format!("{} MB", megabytes(o.megabytes())))]);
+                }
+                let used = self.para(x, y0, w, 14., 21., SOFT, summary(a, &p.id), 4);
+                let (sy, room) = (y0 + used + 12., end - y0 - used - 22.);
+                if room > 90.
+                    && let Some(m) = a.shelf.shot(&p.id)
+                {
+                    let b = self.area(x, sy, w, room.min(w * 0.62));
+                    let z = self.z;
+                    media::image(&mut self.canvas(0), b, m, z);
+                    self.hit(Act::Photo, area(x, sy, w, room.min(w * 0.62)));
+                }
+            }
+            Pick::Found(i) => {
+                let Some(f) = a.found.get(i) else { return };
+                head(self, &f.id, a.shelf.title(&f.id), &f.version, 0xc9c2de);
+                let mut end = bottom;
+                if f.listed {
+                    end = self.side_chips(x, bottom, w, &[(Act::Adopt(i), msg(Msg::HomeAdopt), a.gate_state(Act::Adopt(i)))]);
+                }
+                let end = self.facts(x, end, w, &[(msg(Msg::HomePlace), display(&f.path))]);
+                let text = msg(if f.listed { Msg::HomeFoundText } else { Msg::HomeUnlistedText });
+                self.para(x, y0, w, 14., 21., SOFT, text, ((end - y0) / 21.).max(0.) as usize);
+            }
+        }
+    }
+    /// The changes of one version in a few lines, with a way to the full text.
+    pub(super) fn changes(&mut self, o: &Offer, newer: bool, x: f32, y: f32, w: f32, end: f32) {
+        self.txt(x, y, w, 13.5, 1, LILAC, msg(if newer { Msg::HomeChanges } else { Msg::PageContents }));
+        if o.body.is_some() {
+            let t = msg(Msg::PageFullText);
+            let tw = self.width(t, 13., 0) + 4.;
+            let b = area(x + w - tw - 6., y - 3., tw + 12., 26.);
+            let ink = if self.hot(b) { TEXT } else { DIM };
+            self.txt(b.x + 6., y, tw, 13., 0, ink, t);
+            self.block(b.x + 6., y + 19., tw - 4., 1., 0., mix(BG, ink, 0.5));
+            self.hit(Act::OpenReleaseNotes, b);
+        }
+        let list = changes(o.body.as_deref().unwrap_or_default(), language::japanese(), 12);
+        let mut ly = y + 27.;
+        if list.is_empty() {
+            self.para(x, ly, w, 14., 21., DIM, msg(Msg::HomeNoChanges), 1);
+        }
+        for t in list {
+            let left = ((end - ly) / 21.).floor().max(0.) as usize;
+            if left == 0 {
+                break;
+            }
+            self.dot(x + 4., ly + 10.5, 3., 0x8d7bbd);
+            ly += self.para(x + 18., ly, w - 18., 14., 21., 0xeee7f5, &t, left.min(3)) + 5.;
+        }
+    }
+    pub(super) fn segment(&mut self, act: Act, b: Bounds, t: &str, on: bool, ready: bool) {
+        self.shape(b, 10., if on { 0x2b2547 } else { CHIP }, 0.);
+        self.shape(b, 10., if on { TEXT } else { EDGE }, if on { 1.5 } else { 1. });
+        self.center(b, 13.5, if !ready { 0x7d769a } else if on { TEXT } else { SOFT }, t);
+        if ready {
+            self.hit(act, b);
+        }
+    }
+    pub(super) fn side_chips(&mut self, x: f32, bottom: f32, w: f32, acts: &[(Act, &str, GateState)]) -> f32 {
+        let y = bottom - self.chip_rows(w, acts) as f32 * 46. + 8.;
+        self.chips(x, y, w, acts);
+        y - 12.
+    }
+    /// Rows of name and value, ending at `bottom`. Returns where they start.
+    pub(super) fn facts(&mut self, x: f32, bottom: f32, w: f32, rows: &[(&str, String)]) -> f32 {
+        let y = bottom - rows.len() as f32 * 36.;
+        for (i, (name, value)) in rows.iter().enumerate() {
+            let ry = y + i as f32 * 36.;
+            self.line(x, ry, w, 0x2c2844);
+            let nw = self.width(name, 13.5, 0) + 4.;
+            self.txt(x, ry + 8., nw, 13.5, 0, DIM, name);
+            let vw = (self.width(value, 13.5, 0) + 4.).min(w - nw - 14.);
+            self.txt(x + w - vw, ry + 8., vw, 13.5, 0, TEXT, value);
+        }
+        y - 10.
+    }
+
+    pub(super) fn log(&mut self, a: &mut App) {
+        self.backdrop(a, None, true);
+        self.nav(a);
+        let small = self.h < 620.;
+        self.title(msg(Msg::HomeNavLog), small, 400.);
+        let (w, h) = (self.w, self.h);
+        let mut y = if small { 118. } else { 138. };
+        let tw = (w - MARGIN * 2. - 20.).min(900.);
+        if a.history.is_empty() {
+            self.txt(MARGIN, y, tw, 14.5, 0, SOFT, msg(Msg::ViewNoHistoryYet));
+            return;
+        }
+        for t in a.history.iter().rev() {
+            let left = ((h - 84. - y) / 21.).floor();
+            if left < 1. {
+                break;
+            }
+            self.dot(MARGIN + 4., y + 10.5, 3., 0x8d7bbd);
+            y += self.para(MARGIN + 20., y, tw, 14., 21., TEXT, t, left as usize) + 9.;
+        }
+        let t = msg(Msg::ViewCopyAll);
+        let cw = self.chip_width(t);
+        self.chip(Act::Copy, MARGIN, h - 60., cw, t, &GateState::Ready);
+    }
+
+    pub(super) fn settings(&mut self, a: &mut App) {
+        self.backdrop(a, None, true);
+        self.nav(a);
+        let small = self.h < 620.;
+        self.title(msg(Msg::HomeNavSettings), small, 400.);
+        let w = (self.w - MARGIN * 2.).min(860.);
+        let step = if small { 78. } else { 92. };
+        let mut y = if small { 116. } else { 140. };
+        if !a.notice.is_empty() {
+            self.txt(MARGIN + 1., y - 14., w, 13.5, 0, LILAC, &a.notice);
+            y += 14.;
+        }
+        let now = manager::current();
+        let next = a.cached_runtime.clone().or_else(|| a.runtime.as_ref().map(|r| r.version.clone())).filter(|v| *v > now);
+        let version = match &next {
+            Some(v) => format(Msg::HomeSetUnpmNew, &[("version", &now.to_string()), ("next", &v.to_string())]),
+            None if a.feed_state_for(manager::ID) == FeedState::Ready => {
+                format(Msg::HomeSetUnpmLatest, &[("version", &now.to_string())])
+            }
+            None if a.feed_state_for(manager::ID) == FeedState::Failed => format!("{now}  {}", msg(Msg::HomeOffline)),
+            None => format!("{now}  {}", a.status_for(manager::ID)),
+        };
+        let rows: [(&str, String, Option<(Act, &str)>); 4] = [
+            (msg(Msg::HomeSetLanguage), String::new(), Some((Act::Language, language::label()))),
+            (msg(Msg::HomeSetUnpm), version, next.is_some().then(|| (Act::ManagerUpdate, msg(Msg::HomeSetUnpmUpdate)))),
+            (
+                msg(Msg::HomeSetStart),
+                msg(if a.self_installed { Msg::HomeSetStartDone } else { Msg::HomeSetStartText }).into(),
+                (!a.self_installed).then(|| (Act::SelfInstall, msg(Msg::HomeSetStartButton))),
+            ),
+            (msg(Msg::HomeSetFolder), msg(Msg::HomeSetFolderText).into(), Some((Act::Register, msg(Msg::HomeSetFolderButton)))),
+        ];
+        for (name, text, act) in rows {
+            self.line(MARGIN, y, w, LINE);
+            let mut room = w;
+            if let Some((act, t)) = act {
+                let cw = self.chip_width(t).max(96.);
+                room -= cw + 24.;
+                self.chip(act, MARGIN + w - cw, y + (step - 38.) * 0.5, cw, t, &a.gate_state(act));
+            }
+            let mid = if text.is_empty() { (step - 24.) * 0.5 } else { step * 0.5 - 24. };
+            self.txt(MARGIN, y + mid, room, 16., 1, TEXT, name);
+            self.txt(MARGIN, y + mid + 26., room, 13.5, 0, SOFT, &text);
+            y += step;
+        }
+        self.line(MARGIN, y, w, LINE);
+    }
+}
+
+fn gifts(a: &App) -> Vec<Gift> {
+    if let Some(b) = &a.batch {
+        return b
+            .jobs
+            .iter()
+            .map(|j| Gift {
+                row: j.row,
+                product: j.product.clone(),
+                name: j.name.clone(),
+                from: j.from.to_string(),
+                to: j.to.to_string(),
+                step: Some(j.step.clone()),
+            })
+            .collect();
+    }
+    a.arrived()
+        .iter()
+        .filter_map(|r| {
+            Some(Gift {
+                row: r.id,
+                product: r.product.clone(),
+                name: a.app_name(r),
+                from: r.version.to_string(),
+                to: a.offer_for(r)?.version.to_string(),
+                step: None,
+            })
+        })
+        .collect()
+}
+fn step_text(step: &Step, to: &str) -> (String, u32) {
+    match step {
+        Step::Queued => (msg(Msg::HomeStepQueued).into(), DIM),
+        Step::Waiting => (msg(Msg::HomeStepWaiting).into(), PEACH),
+        Step::Downloading(done, total) => {
+            let p = if *total == 0 { 0 } else { (done * 100 / total).min(100) };
+            (format(Msg::HomeStepDownloading, &[("percent", &p.to_string())]), LILAC)
+        }
+        Step::Applying => (msg(Msg::HomeStepApplying).into(), LILAC),
+        Step::Done => (format(Msg::HomeStepDone, &[("version", to)]), MINT),
+        Step::Left => (msg(Msg::HomeStepLeft).into(), DIM),
+        Step::Failed(_) => (msg(Msg::HomeStepFailed).into(), ROSE),
+    }
+}
+pub(super) fn summary<'a>(a: &'a App, id: &str) -> &'a str {
+    a.shelf.entries.iter().find(|e| e.product.id == id).map_or("", |e| {
+        if language::japanese() { &e.product.summary.ja } else { &e.product.summary.en }
+    })
+}
+pub(super) fn megabytes(size: f64) -> String {
+    if size < 10. { format!("{:.1}", size.max(0.1)) } else { format!("{size:.0}") }
+}
+/// "2026-12-25" as people say it.
+pub(super) fn day(date: &str) -> String {
+    let mut parts = date.get(..10).unwrap_or_default().split('-').skip(1).map(str::parse::<u8>);
+    match (language::japanese(), parts.next(), parts.next()) {
+        (true, Some(Ok(m)), Some(Ok(d))) => format!("{m}月{d}日"),
+        _ => date.get(..10).unwrap_or(date).to_owned(),
+    }
+}

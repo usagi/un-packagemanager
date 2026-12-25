@@ -11,8 +11,6 @@ use un_packagemanager::portable::{self, Manifest, Offer, Source};
 use un_packagemanager::self_update as manager;
 use unuit::{
     Bounds, area,
-    layout::{RowWindow, SplitRule},
-    widgets::Tone,
 };
 use unuit_ui::{
     Field, Mode,
@@ -34,27 +32,16 @@ mod folder;
 #[path = "center/origin_windows.rs"]
 mod origin;
 include!("placement.rs");
+mod home;
 mod media;
+// Linux uses all of it; here the window is drawn by `paint::popup`.
+#[allow(dead_code)]
 mod notify_shell;
 mod paint;
 use paint::*;
 use unpm_engine::feed::{FeedState, ProductFeed as EngineProductFeed, apply_product_feed};
 use unpm_engine::sanitize::https_url_ok;
 type ProductFeed = EngineProductFeed<Offer>;
-trait FeedStateExt {
-    fn tone(self, has_candidate: bool) -> Tone;
-}
-impl FeedStateExt for FeedState {
-    fn tone(self, has_candidate: bool) -> Tone {
-        match self {
-            Self::Unverified => Tone::Unverified,
-            Self::Checking => Tone::Working,
-            Self::Failed => Tone::Warning,
-            Self::Ready if has_candidate => Tone::Good,
-            Self::Ready => Tone::Neutral,
-        }
-    }
-}
 fn open_https_url(url: &str) -> Result<()> {
     ensure!(https_url_ok(url), "invalid HTTPS URL");
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SHOW_WINDOW_CMD};
@@ -68,47 +55,34 @@ fn open_https_url(url: &str) -> Result<()> {
 const HISTORY_CAP: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
-    Catalog,
-    Library,
+    Home,
+    Log,
+    Settings,
     Update,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UpdateTab {
-    #[default]
+    /// The first page of the bundled window.
     Overview,
     Versions,
     ReleaseNotes,
 }
-impl UpdateTab {
-    const fn index(self) -> usize {
-        match self {
-            Self::Overview => 0,
-            Self::Versions => 1,
-            Self::ReleaseNotes => 2,
-        }
-    }
-    const fn from_index(i: usize) -> Self {
-        match i {
-            1 => Self::Versions,
-            2 => Self::ReleaseNotes,
-            _ => Self::Overview,
-        }
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act {
     Language,
-    Catalog,
-    Library,
-    Product(usize),
-    Prev,
-    Next,
-    Open,
+    Home,
+    Log,
+    Settings,
+    Shelf(home::Pick),
+    Gift(u32),
+    MoreShelf,
+    UpdateAll,
+    UpdateOne(u32),
+    StopBatch,
+    CloseBatch,
+    Adopt(usize),
     Search,
     Clear,
-    Row(u32),
-    Star(u32),
-    Pin(u32),
     Launch(u32),
     Review(u32),
     Accept(u32),
@@ -116,8 +90,6 @@ enum Act {
     Back,
     Reload,
     SetChannel(Channel),
-    Recommended,
-    Details,
     Copy,
     Register,
     ChangeFolder,
@@ -125,13 +97,9 @@ enum Act {
     PathPage(usize),
     Confirm,
     Cancel,
-    Turn(bool),
-    PathInfo(u32),
-    CopyPath(u32),
     OpenFolder(u32),
     OpenReleaseNotes,
     OpenVersionPicker,
-    SelectUpdateTab(UpdateTab),
     SelectVersion(usize),
     OpenUrlReleases,
     OpenUrlHomepage,
@@ -165,6 +133,9 @@ enum Completion {
     Switched(Result<(), String>),
     Catalog(Result<Vec<un_packagemanager::catalog::Entry>, String>, bool),
     Images(u64, String, media::Art, Option<String>),
+    Icon(String, String, media::Bitmap),
+    Job(u64, usize, home::Step),
+    BatchEnd(u64),
     Action(ActionOrigin, std::result::Result<(String, Option<u32>), String>),
     Progress(portable::TransferProgress),
     ProductFeed(String, u64, std::result::Result<Vec<Offer>, String>),
@@ -200,7 +171,7 @@ fn source() -> Result<Source> {
 struct App {
     win: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-    fonts: Option<[Fonts; 3]>,
+    fonts: Option<[Fonts; 4]>,
     page: Page,
     base: PathBuf,
     pending: Option<Pending>,
@@ -227,18 +198,26 @@ struct App {
     history: std::collections::VecDeque<String>,
     origin: Option<Arc<origin::Origin>>,
     bundled: Option<PathBuf>,
-    details: bool,
     update_tab: UpdateTab,
     notes_scroll: usize,
     picker_scroll: usize,
+    picker_rows: usize,
+    /// Where the full notes were opened from.
+    notes_from: (Page, UpdateTab),
     progress: Option<portable::TransferProgress>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     photo: bool,
-    show_full_path: bool,
+    pick: home::Pick,
+    /// The user chose something, so new arrivals no longer move the choice.
+    picked: bool,
+    found: Vec<home::Found>,
+    batch: Option<home::Batch>,
+    batch_seq: u64,
+    checked_at: Option<std::time::Instant>,
+    shelf_first: usize,
+    backdrop: Option<Backdrop>,
     win_w: f32,
     win_h: f32,
-    list_scroll: usize,
-    catalog_scroll: usize,
     pos: (f32, f32),
     scale: f32,
     offset: (f32, f32),
@@ -254,6 +233,8 @@ struct App {
     self_installed: bool,
     first_run_prompt: Option<FirstRunPrompt>,
 }
+/// The still part of a page: size, row length and whether the box is open.
+type Backdrop = ((usize, usize, Option<bool>, bool), Vec<u32>);
 struct FirstRunPrompt {
     placement_id: u32,
     root: PathBuf,
@@ -316,6 +297,14 @@ fn font(latin: &str, jp: &str) -> Result<Fonts> {
     let _ = f.ensure_color_emoji();
     Ok(f)
 }
+fn ui_fonts() -> Result<[Fonts; 4]> {
+    Ok([
+        font("segoeui.ttf", "YuGothM.ttc")?,
+        font("seguisb.ttf", "YuGothB.ttc")?,
+        font("georgia.ttf", "YuGothM.ttc")?,
+        font("yumindb.ttf", "yumindb.ttf").or_else(|_| font("georgia.ttf", "YuGothM.ttc"))?,
+    ])
+}
 impl App {
     fn new(
         proxy: winit::event_loop::EventLoopProxy<Completion>,
@@ -323,11 +312,7 @@ impl App {
         initial_uri: Option<unpm_engine::ipc::UnpmUri>,
         ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        let fonts = [
-            font("segoeui.ttf", "meiryo.ttc")?,
-            font("seguisb.ttf", "meiryob.ttc")?,
-            font("georgia.ttf", "meiryo.ttc")?,
-        ];
+        let fonts = ui_fonts()?;
         let dir = manager::launcher()?.parent().unwrap().to_owned();
 
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
@@ -382,13 +367,7 @@ impl App {
             win: None,
             surface: None,
             fonts: Some(fonts),
-            page: if bundled {
-                Page::Update
-            } else if std::env::args_os().nth(1).is_some_and(|v| v == "--library") {
-                Page::Library
-            } else {
-                Page::Catalog
-            },
+            page: if bundled { Page::Update } else { Page::Home },
             base,
             pending: None,
             install_channel: Channel::Stable,
@@ -423,18 +402,24 @@ impl App {
                 None
             },
             bundled: bundled.then(|| dir.canonicalize()).transpose()?,
-            details: false,
             update_tab: UpdateTab::Overview,
             notes_scroll: 0,
             picker_scroll: 0,
+            picker_rows: 1,
+            notes_from: (Page::Home, UpdateTab::Overview),
             progress: None,
             cancel_flag: None,
             photo: false,
-            show_full_path: false,
+            pick: home::Pick::App(0),
+            picked: false,
+            found: vec![],
+            batch: None,
+            batch_seq: 0,
+            checked_at: None,
+            shelf_first: 0,
+            backdrop: None,
             win_w: W,
             win_h: H,
-            list_scroll: 0,
-            catalog_scroll: 0,
             pos: (-1., -1.),
             scale: 1.,
             offset: (0., 0.),
@@ -452,24 +437,10 @@ impl App {
         };
         h.self_installed = un_packagemanager::self_install::is_healthy_installed(&h.base);
         h.reload()?;
-        let arg1 = std::env::args_os().nth(1);
-        if !bundled {
-            if h.pending_open_uri.is_some() || arg1.as_deref() == Some(std::ffi::OsStr::new("--catalog")) {
-                h.page = Page::Catalog;
-            } else if arg1.as_deref() == Some(std::ffi::OsStr::new("--library")) {
-                h.page = Page::Library;
-            } else {
-                h.page = if !h.rows.is_empty() {
-                    Page::Library
-                } else {
-                    Page::Catalog
-                };
-            }
-        }
         h.sync_catalog(false)?;
         if bundled {
             h.refresh()?;
-        } else if h.page == Page::Library {
+        } else {
             h.refresh_all_library_feeds(false)?;
         }
         if !cfg!(feature = "rehearsal") && std::env::var_os("UNPM_NO_AUTO_SELF_UPDATE").is_none() {
@@ -489,28 +460,21 @@ impl App {
             }
         }
     }
-    fn update_tab_enabled(&self, idx: usize) -> bool {
-        if self.busy {
-            return false;
-        }
-        match UpdateTab::from_index(idx) {
-            UpdateTab::Overview => true,
-            UpdateTab::Versions => self.gate_state(Act::OpenVersionPicker) == GateState::Ready,
-            UpdateTab::ReleaseNotes => self.gate_state(Act::OpenReleaseNotes) == GateState::Ready,
-        }
-    }
     fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
         let id = uri.product_id();
-        if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
-            self.page = Page::Catalog;
-            self.product = pos;
-            self.photo = false;
-            self.details = false;
+        self.photo = false;
+        self.shrink_font_scratch();
+        if id == manager::ID {
+            self.page = Page::Settings;
+        } else if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
+            self.page = Page::Home;
             self.update_tab = UpdateTab::Overview;
-            self.shrink_font_scratch();
-            self.load_art();
-            if self.feed_state_for(id) == FeedState::Unverified {
-                let _ = self.feed_for(id.to_owned());
+            self.query.clear();
+            self.picked = true;
+            let row = self.rows.iter().find(|r| r.product == id).map(|r| r.id);
+            let pick = row.map_or(home::Pick::New(pos), home::Pick::App);
+            if let Err(e) = self.choose_pick(pick) {
+                self.record_notice(format!("{e:#}"));
             }
         } else {
             self.record_notice(crate::language::format(
@@ -536,7 +500,7 @@ impl App {
         }
     }
     fn refresh(&mut self) -> Result<()> {
-        let id = if self.page == Page::Catalog {
+        let id = if self.on_new() {
             self.catalog_id().to_owned()
         } else {
             self.row()
@@ -636,7 +600,55 @@ impl App {
         })?;
         Ok(())
     }
+    fn read_install(&self, entry: Entry) -> Install {
+        let check = (|| -> Result<_> {
+            let m = inspect(&entry.path)?;
+            ensure!(
+                m.id == entry.product
+                    && m.version == entry.version
+                    && m.executable_digest()? == entry.digest,
+                crate::language::msg(crate::language::Msg::ManagerVersionChangedRegisterAgain)
+            );
+            Ok((m, channels::load(&entry.path)?))
+        })();
+        let (manifest, channel, problem) = match check {
+            Ok((m, c)) => (Some(m), c, None),
+            Err(e) => (None, Channel::Stable, Some(format!("{e:#}"))),
+        };
+        let update = self
+            .feeds
+            .get(&entry.product)
+            .is_some_and(|f| {
+                f.state == FeedState::Ready
+                    && problem.is_none()
+                    && channels::candidate(&f.offers, Some(&entry.version), channel).is_some()
+            });
+        let first_run_attention = un_packagemanager::first_run::attention_status(
+            &self.base,
+            entry.id,
+            &entry.path,
+            &entry.product,
+            &entry.version.to_string(),
+        )
+        .map(|v| v.len())
+        .map_err(|e| format!("{e:#}"));
+        let in_use = manifest.as_ref().is_some_and(|m| home::in_use(&entry.path, m));
+        Install {
+            name: label(&entry.path),
+            entry,
+            manifest,
+            channel,
+            problem,
+            update,
+            in_use,
+            first_run_attention,
+        }
+    }
     fn reload(&mut self) -> Result<()> {
+        // Folders change under a running batch; it reports each finished app itself.
+        if self.batch_running() {
+            return Ok(());
+        }
         let mut rows = vec![];
         for entry in Index::load(&self.base)?.entries {
             if self
@@ -646,46 +658,7 @@ impl App {
             {
                 continue;
             }
-            let check = (|| -> Result<_> {
-                let m = inspect(&entry.path)?;
-                ensure!(
-                    m.id == entry.product
-                        && m.version == entry.version
-                        && m.executable_digest()? == entry.digest,
-                    crate::language::msg(crate::language::Msg::ManagerVersionChangedRegisterAgain)
-                );
-                Ok((m, channels::load(&entry.path)?))
-            })();
-            let (manifest, channel, problem) = match check {
-                Ok((m, c)) => (Some(m), c, None),
-                Err(e) => (None, Channel::Stable, Some(format!("{e:#}"))),
-            };
-            let update = self
-                .feeds
-                .get(&entry.product)
-                .is_some_and(|f| {
-                    f.state == FeedState::Ready
-                        && problem.is_none()
-                        && channels::candidate(&f.offers, Some(&entry.version), channel).is_some()
-                });
-            let first_run_attention = un_packagemanager::first_run::attention_status(
-                &self.base,
-                entry.id,
-                &entry.path,
-                &entry.product,
-                &entry.version.to_string(),
-            )
-            .map(|v| v.len())
-            .map_err(|e| format!("{e:#}"));
-            rows.push(Install {
-                name: label(&entry.path),
-                entry,
-                manifest,
-                channel,
-                problem,
-                update,
-                first_run_attention,
-            });
+            rows.push(self.read_install(entry));
         }
         if self.bundled.is_some() {
             ensure!(
@@ -715,7 +688,12 @@ impl App {
             self.rows = rows;
         } else {
             self.rows = rows;
+            let known: Vec<_> = self.rows.iter().map(|r| r.path.as_path()).collect();
+            if self.bundled.is_none() {
+                self.found = home::discover(&self.default_install_root(), &known);
+            }
             self.sync();
+            self.sync_pick();
         }
         Ok(())
     }
@@ -779,18 +757,6 @@ impl App {
                 .map_or(FeedState::Unverified, |f| f.state)
         }
     }
-    fn active_feed_error(&self) -> Option<&str> {
-        let id = if self.page == Page::Catalog {
-            self.catalog_id()
-        } else {
-            self.row().map_or(self.feed_id.as_str(), |r| r.product.as_str())
-        };
-        if id == manager::ID {
-            self.manager_error.as_deref()
-        } else {
-            self.feeds.get(id).and_then(|f| f.error.as_deref())
-        }
-    }
     fn status_for(&self, product_id: &str) -> &'static str {
         match self.feed_state_for(product_id) {
             FeedState::Unverified => crate::language::msg(crate::language::Msg::ManagerUnverified),
@@ -804,7 +770,7 @@ impl App {
     }
     #[allow(dead_code)]
     fn status(&self) -> &'static str {
-        let id = if self.page == Page::Catalog {
+        let id = if self.on_new() {
             self.catalog_id()
         } else {
             self.row().map_or(self.feed_id.as_str(), |r| r.product.as_str())
@@ -830,14 +796,15 @@ impl App {
                 crate::language::msg(crate::language::Msg::ViewWorkingWait).into(),
             );
         }
+        if self.batch_blocks(act) {
+            return GateState::Running(
+                crate::language::msg(crate::language::Msg::HomeUpdating).into(),
+            );
+        }
         match act {
             Reload => {
-                let any_checking = if self.page == Page::Catalog {
-                    self.feed_state_for(self.catalog_id()) == FeedState::Checking
-                        || self.shelf.loading
-                } else {
-                    self.feeds.values().any(|f| f.state == FeedState::Checking)
-                };
+                let any_checking =
+                    self.shelf.loading || self.feeds.values().any(|f| f.state == FeedState::Checking);
                 if any_checking {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
@@ -852,10 +819,7 @@ impl App {
                     GateState::Running(
                         crate::language::msg(crate::language::Msg::ManagerChecking).into(),
                     )
-                } else if self.page == Page::Catalog
-                    && has_offer
-                    && (self.catalog_id() == manager::ID || self.current().is_none())
-                {
+                } else if self.page == Page::Settings && has_offer {
                     GateState::Ready
                 } else {
                     GateState::Disabled(
@@ -882,7 +846,7 @@ impl App {
                 } else if self.candidate().is_none() {
                     let prod = self.row().map_or("", |r| r.product.as_str());
                     GateState::Disabled(self.status_for(prod).into())
-                } else if !self.ack {
+                } else if self.needs_ack() && !self.ack {
                     GateState::Disabled(
                         crate::language::msg(crate::language::Msg::ViewConfirmToEnable).into(),
                     )
@@ -909,7 +873,7 @@ impl App {
                     crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
                 ),
             },
-            Review(id) | Pin(id) | OpenFolder(id) => match self.rows.iter().find(|r| r.id == id) {
+            Review(id) | OpenFolder(id) => match self.rows.iter().find(|r| r.id == id) {
                 Some(r) if r.problem.is_none() => GateState::Ready,
                 Some(_) => GateState::Disabled(
                     crate::language::msg(crate::language::Msg::ViewInstallationUnavailable)
@@ -918,11 +882,6 @@ impl App {
                 None => GateState::Disabled(
                     crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
                 ),
-            },
-            SelectUpdateTab(tab) => match tab {
-                UpdateTab::Overview => GateState::Ready,
-                UpdateTab::Versions => self.gate_state(OpenVersionPicker),
-                UpdateTab::ReleaseNotes => self.gate_state(OpenReleaseNotes),
             },
             OpenReleaseNotes => {
                 if self.candidate().is_some() {
@@ -934,7 +893,7 @@ impl App {
                     )
                 }
             }
-            OpenVersionPicker | Recommended => {
+            OpenVersionPicker => {
                 let prod = self.row().map_or("", |r| r.product.as_str());
                 let offers = self.offers_for_product(prod);
                 let has_other = self
@@ -979,7 +938,6 @@ impl App {
             entries.push(CommandEntry::new(Act::Accept(id), "accept", ()));
             entries.push(CommandEntry::new(Act::Launch(id), "launch", ()));
             entries.push(CommandEntry::new(Act::Review(id), "review", ()));
-            entries.push(CommandEntry::new(Act::Pin(id), "pin", ()));
         }
         let mut cat = CommandCatalog::new(entries).expect("unique command ids");
         cat.apply_gate(|id, _| self.gate_state(id));
@@ -1051,12 +1009,9 @@ impl App {
                 crate::language::Msg::ManagerSearchClearedToShowSelection,
             ));
         }
-        if self.selected != Some(id) {
-            self.show_full_path = false;
-        }
         self.selected = Some(id);
         self.feed_id = product.clone();
-        if self.page == Page::Library
+        if self.page == Page::Home
             && !self.busy
             && self.feed_state_for(&product) == FeedState::Unverified
         {
@@ -1084,14 +1039,14 @@ impl App {
                 return Ok(());
             }
         }
-        if !matches!(a, Details | Copy) {
+        if a != Copy {
             self.notice.clear()
         }
         if a != Search {
             self.query.blur();
         }
         self.focus = None;
-        if matches!(a, Launch(_) | Review(_) | Accept(_) | SetChannel(_) if self.page!=Page::Catalog)
+        if matches!(a, Launch(_) | Review(_) | Accept(_) | SetChannel(_) if !self.on_new())
         {
             let r = self.row().context(crate::language::msg(
                 crate::language::Msg::ManagerNoInstallation,
@@ -1109,40 +1064,63 @@ impl App {
         }
         match a {
             Language => unreachable!(),
-            Catalog => {
-                self.page = Page::Catalog;
-                self.browse(self.product)?;
+            Home if self.bundled.is_some() => {
+                self.page = Page::Update;
+                self.update_tab = UpdateTab::Overview;
+                self.manual = None;
             }
-            Product(i) => self.browse(i)?,
-            Prev => self.browse_step(false),
-            Next => self.browse_step(true),
-            Open | Library => {
-                if a == Open {
-                    let target = self.catalog_id().to_owned();
-                    if let Some(id) = self.rows.iter().find(|r| r.product == target).map(|r| r.id) {
-                        if !self.hits().contains(&id) {
-                            self.query.clear();
-                            self.sync();
-                        }
-                        self.selected = Some(id);
-                    }
+            Home => {
+                self.page = Page::Home;
+                self.sync_pick();
+            }
+            Log => self.page = Page::Log,
+            Settings => {
+                self.page = Page::Settings;
+                if self.feed_state_for(manager::ID) == FeedState::Unverified {
+                    self.feed_for(manager::ID.to_owned())?;
                 }
-                self.page = Page::Library;
-                self.refresh_all_library_feeds(false)?;
             }
-            Row(id) | Star(id) => self.select(id),
+            Shelf(pick) => {
+                self.picked = true;
+                self.choose_pick(pick)?;
+            }
+            Gift(id) => {
+                self.picked = true;
+                self.choose_pick(home::Pick::App(id))?;
+            }
+            MoreShelf => self.shelf_first += 3,
+            UpdateAll => {
+                let ids: Vec<u32> = self.arrived().iter().map(|r| r.id).collect();
+                self.start_batch(&ids, None)?;
+            }
+            UpdateOne(id) => self.start_batch(&[id], None)?,
+            StopBatch => {
+                if let Some(b) = &self.batch {
+                    b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            CloseBatch => {
+                self.batch = None;
+                self.reload()?;
+            }
+            Adopt(i) => {
+                let path = self.found.get(i).map(|f| f.path.clone());
+                self.choose(path.context(crate::language::msg(crate::language::Msg::PlacementSelectAgain))?, true)?;
+            }
             Clear => {
                 self.query.clear();
                 self.sync();
+                self.sync_pick();
                 self.focus = Some(Search)
             }
             Search => self.focus = Some(Search),
             Reload => {
-                if self.page == Page::Catalog {
+                if self.page == Page::Home {
                     self.sync_catalog(true)?;
-                    self.refresh()?;
-                } else if self.page == Page::Library {
                     self.refresh_all_library_feeds(true)?;
+                    if self.on_new() {
+                        self.refresh()?;
+                    }
                 } else {
                     self.refresh()?;
                 }
@@ -1150,7 +1128,7 @@ impl App {
                 self.done = false;
             }
             SetChannel(c) => {
-                if self.page == Page::Catalog {
+                if self.on_new() {
                     self.install_channel = c
                 } else {
                     let r = self.row().context(crate::language::msg(
@@ -1163,32 +1141,15 @@ impl App {
                 self.manual = None;
                 self.ack = false;
                 self.done = false;
-                self.update_tab = UpdateTab::Overview;
-                self.shrink_font_scratch();
-            }
-            Recommended => {
-                self.manual = None;
-                self.ack = false;
-                self.done = false;
-            }
-            SelectUpdateTab(tab) => {
-                let prev = self.update_tab;
-                self.update_tab = tab;
-                match tab {
-                    UpdateTab::Overview => {
-                        if prev != UpdateTab::Overview {
-                            self.shrink_font_scratch();
-                        }
-                    }
-                    UpdateTab::Versions => self.picker_scroll = 0,
-                    UpdateTab::ReleaseNotes => self.notes_scroll = 0,
-                }
             }
             OpenReleaseNotes => {
                 self.notes_scroll = 0;
+                self.notes_from = (self.page, self.update_tab);
+                self.page = Page::Update;
                 self.update_tab = UpdateTab::ReleaseNotes;
             }
             OpenVersionPicker => {
+                self.page = Page::Update;
                 self.picker_scroll = 0;
                 self.update_tab = UpdateTab::Versions;
             }
@@ -1203,12 +1164,10 @@ impl App {
                     self.manual = Some(idx);
                     self.ack = false;
                     self.done = false;
-                    self.update_tab = UpdateTab::Overview;
-                    self.shrink_font_scratch();
                 }
             }
             OpenUrlReleases => {
-                let url = if self.page == Page::Catalog {
+                let url = if self.on_new() {
                     self.current().map(|e| format!("https://github.com/{}/releases", e.repo))
                 } else if let Some(r) = self.row() {
                     let repo = self
@@ -1243,14 +1202,6 @@ impl App {
                     open_https_url(url)?;
                 }
             }
-            Pin(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                validate(r)?;
-                Index::edit(&self.base, &r.entry, false)?;
-                self.reload()?
-            }
             Launch(id) if self.selected == Some(id) => {
                 let r = self.row().context(crate::language::msg(
                     crate::language::Msg::ManagerNoInstallation,
@@ -1270,7 +1221,8 @@ impl App {
                 let pid = r.product.clone();
                 self.manual = None;
                 self.page = Page::Update;
-                self.update_tab = UpdateTab::Overview;
+                self.update_tab = UpdateTab::Versions;
+                self.picker_scroll = 0;
                 self.shrink_font_scratch();
                 if self.feed_state_for(&pid) == FeedState::Unverified {
                     self.feed_for(pid)?;
@@ -1282,11 +1234,14 @@ impl App {
                 if self.photo {
                     self.photo = false;
                     self.shrink_font_scratch();
+                } else if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes {
+                    (self.page, self.update_tab) = self.notes_from;
+                    self.shrink_font_scratch();
                 } else if self.bundled.is_some() {
                     el.exit()
                 } else {
                     self.manual = None;
-                    self.page = Page::Library;
+                    self.page = Page::Home;
                     self.update_tab = UpdateTab::Overview;
                     self.shrink_font_scratch();
                     self.sync();
@@ -1300,18 +1255,12 @@ impl App {
                     self.shrink_font_scratch();
                 }
             }
-            Details => {
-                self.details = !self.details;
-                if !self.details {
-                    self.shrink_font_scratch();
-                }
-            }
             Copy => {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let RawWindowHandle::Win32(h) =
                     self.win.as_ref().unwrap().window_handle()?.as_raw()
                 {
-                    let text = if self.details {
+                    let text = if self.page == Page::Log {
                         self.details_text()
                     } else {
                         self.notice.clone()
@@ -1322,9 +1271,7 @@ impl App {
             Ack => self.ack = !self.ack,
             ManagerUpdate => {
                 ensure!(
-                    self.page == Page::Catalog
-                        && ((self.catalog_id() == manager::ID && !self.manager_fetching)
-                            || (self.current().is_none() && self.cached_runtime.is_some())),
+                    self.page == Page::Settings && !self.manager_fetching,
                     crate::language::msg(crate::language::Msg::ManagerRefreshAndTryAgain)
                 );
                 let remote = self.runtime.clone();
@@ -1425,21 +1372,6 @@ impl App {
                     ledger_count,
                 })
             }
-            PathInfo(id) if self.selected == Some(id) => {
-                self.show_full_path = !self.show_full_path;
-            }
-            CopyPath(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let RawWindowHandle::Win32(h) =
-                    self.win.as_ref().unwrap().window_handle()?.as_raw()
-                {
-                    clipboard::write(h.hwnd.get() as _, &display(&r.path))?;
-                    self.record_notice(crate::language::msg(crate::language::Msg::ViewPathCopied));
-                }
-            }
             OpenFolder(id) if self.selected == Some(id) => {
                 let r = self.row().context(crate::language::msg(
                     crate::language::Msg::ManagerNoInstallation,
@@ -1451,22 +1383,6 @@ impl App {
                 std::process::Command::new("explorer.exe")
                     .arg(&r.path)
                     .spawn()?;
-            }
-            Turn(next) => {
-                let hits = self.hits();
-                let page = hits
-                    .iter()
-                    .position(|i| Some(*i) == self.selected)
-                    .unwrap_or(0)
-                    / 7;
-                let index = if next {
-                    page + 1
-                } else {
-                    page.saturating_sub(1)
-                } * 7;
-                if let Some(&id) = hits.get(index) {
-                    self.select(id)
-                }
             }
             PathPage(n) => {
                 if let Some(task) = &mut self.pending {
@@ -1659,7 +1575,19 @@ impl App {
                 self.pending = None;
                 self.shrink_font_scratch();
             }
-            Accept(id) if self.page == Page::Update && self.selected == Some(id) && self.ack => {
+            Accept(id) if self.bundled.is_none() => {
+                // The apps page shows the progress and waits while the app is open.
+                let offer = self.candidate().cloned().context(crate::language::msg(
+                    crate::language::Msg::ManagerNoVersionToSelect,
+                ))?;
+                self.start_batch(&[id], Some(offer))?;
+                self.manual = None;
+                self.ack = false;
+                self.page = Page::Home;
+                self.pick = home::Pick::App(id);
+                self.picked = true;
+            }
+            Accept(id) if self.page == Page::Update && self.selected == Some(id) => {
                 let r = self
                     .row()
                     .context(crate::language::msg(
@@ -1690,72 +1618,9 @@ impl App {
                 let rid = r.id;
 
                 self.ack = false;
+                self.update_tab = UpdateTab::Overview;
                 self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
-                    // R3-03: hold external placement lock for the entire update operation.
-                    let _ext_lock = portable::placement_lock(&base, rid)?;
-                    let expected = validate(&r)?;
-                    verify_offer(&src, &offer)?;
-                    ensure!(
-                        channels::load(&r.path)? == r.channel,
-                        crate::language::msg(crate::language::Msg::ManagerChannelChangedRefreshAndTryAgain)
-                    );
-                    let mut closed = false;
-                    let result = portable::apply_with_shutdown_progress(
-                        &r.path,
-                        &expected,
-                        &src,
-                        &offer,
-                        Some(cancel),
-                        on_progress,
-                        || {
-                            ensure!(
-                                channels::load(&r.path)? == r.channel
-                                    && Index::load(&base)?.entries.iter().any(|e| e.id == r.id
-                                        && e.product == r.product
-                                        && e.path == r.path
-                                        && e.version == r.version
-                                        && e.digest == r.digest),
-                                crate::language::msg(crate::language::Msg::ManagerChannelOrRegistrationChangedDuringReview)
-                            );
-                            if let Some(p) = origin {
-                                closed = p.close()?
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Err(e) = result {
-                        if closed {
-                            return match portable::resume_previous(&r.path, &expected, || {
-                                launch(&r.path)
-                            }) {
-                                Ok(()) => Err(e.context(crate::language::msg(crate::language::Msg::ManagerRestartedThePreviousVersion))),
-                                Err(f) => Err(e.context(crate::language::format(crate::language::Msg::AutoRecoveryFailed, &[("error", &format!("{:#}", f))]))),
-                            };
-                        }
-                        return Err(e);
-                    }
-                    let new = Manifest::load(&r.path)?;
-                    ensure!(new.version == offer.version, crate::language::msg(crate::language::Msg::ManagerInstalledVersionMismatch));
-                    new.verify(&r.path)?;
-                    let registered = Index::change(&base, |data| {
-                        let current = data
-                            .entries
-                            .iter_mut()
-                            .find(|e| {
-                                e.path == r.path
-                                    && e.product == r.product
-                                    && e.version == r.version
-                                    && e.digest == r.digest
-                            })
-                            .context(crate::language::msg(crate::language::Msg::ManagerUpdatedRegisterAgain))?;
-                        current.version = new.version.clone();
-                        current.digest = new.executable_digest()?.to_owned();
-                        Ok(())
-                    });
-                    if closed {
-                        launch(&r.path).context(crate::language::msg(crate::language::Msg::ManagerUpdatedButStartupFailed))?;
-                    }
-                    registered.context(crate::language::msg(crate::language::Msg::ManagerUpdatedButLibrarySyncFailed))?;
+                    let closed = home::update_one(&base, &src, &r, &offer, origin, cancel, on_progress)?;
                     Ok((
                         if closed {
                             crate::language::msg(crate::language::Msg::ManagerUpdatedLaunchRequested)
@@ -1770,6 +1635,39 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+    /// Open the first-run review after an install or update that declares actions.
+    fn offer_first_run(&mut self, id: u32, is_update: bool) {
+        if self.first_run_prompt.is_some() || self.pending.is_some() {
+            return;
+        }
+        let Some(row) = self.rows.iter().find(|r| r.id == id).cloned() else { return };
+        let Some(m) = row.manifest.as_ref().filter(|m| !m.first_run.is_empty()) else { return };
+        match un_packagemanager::first_run::prepare_disclosures(
+            &self.base,
+            row.id,
+            &row.path,
+            m,
+            is_update,
+        ) {
+            Ok(prepared) if !prepared.is_empty() => {
+                self.first_run_prompt = Some(FirstRunPrompt {
+                    placement_id: row.id,
+                    root: row.path.clone(),
+                    manifest: m.clone(),
+                    items: prepared,
+                    idx: 0,
+                    consented: false,
+                    scroll: std::cell::Cell::new(0),
+                    max_scroll: std::cell::Cell::new(0),
+                });
+                if let Err(e) = self.reload() {
+                    self.record_notice(format!("{e:#}"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.record_notice(format!("{}  /  first-run warning: {e:#}", self.notice)),
+        }
     }
     fn spawn(
         &mut self,
@@ -1823,17 +1721,7 @@ impl App {
 #[cfg(test)]
 mod ui_gate_tests {
     use super::*;
-    use winit::event_loop::EventLoop;
-
-    #[test]
-    fn feed_state_distinguishes_unverified_checking_failed_and_ready() {
-        assert_eq!(FeedState::Unverified.tone(false), Tone::Unverified);
-        assert_eq!(FeedState::Checking.tone(false), Tone::Working);
-        assert_eq!(FeedState::Failed.tone(false), Tone::Warning);
-        assert_eq!(FeedState::Ready.tone(true), Tone::Good);
-        assert_eq!(FeedState::Ready.tone(false), Tone::Neutral);
-        let _ = std::mem::size_of::<EventLoop<Completion>>();
-    }
+    use unuit::layout::{RowWindow, SplitRule};
 
     #[test]
     fn layout_primitives_snap_and_stack_cleanly() {
@@ -1988,16 +1876,6 @@ mod ui_gate_tests {
         let status = f.color_emoji_status();
         let _ = status.available();
         f.shrink_scratch();
-    }
-
-    #[test]
-    fn update_tab_navigation_skips_disabled_tabs() {
-        use unuit_ui::tab_sheet::{TabNav, navigate};
-        assert_eq!(navigate(3, Some(0), TabNav::Next, |i| i != 2), Some(1));
-        assert_eq!(navigate(3, Some(1), TabNav::Next, |i| i != 2), Some(0));
-        assert_eq!(navigate(3, Some(0), TabNav::Prev, |i| i != 2), Some(1));
-        assert_eq!(navigate(3, Some(2), TabNav::First, |i| i != 2), Some(0));
-        assert_eq!(navigate(3, Some(0), TabNav::Last, |i| i != 2), Some(1));
     }
 }
 include!("events.rs");
@@ -2357,22 +2235,14 @@ fn run_notify_host(base: &Path, hide_on_blur: bool) -> Result<()> {
         published_at: offer.published_at.clone(),
         notes_body: offer.body.clone(),
     };
-    let mut ui_font = font("segoeui.ttf", "meiryo.ttc")?;
     let base_cb = base.to_path_buf();
     let pid_cb = manifest.id.clone();
     let ver_cb = target_ver;
-    let outcome = notify_shell::run_notify_popup(
-        &spec,
-        notify_shell::NotifyHostConfig {
-            hide_on_blur,
-            width: 480,
-        },
-        &mut ui_font,
-        paint::branded_window(),
-        None,
-        move || record_notified(&base_cb, &pid_cb, &ver_cb),
-    )?;
-    if outcome.decision == notify_shell::NotifyDecision::ReviewUpdate {
+    let icon = media::icon_of(base, &manifest.id);
+    let decision = paint::popup::run(&spec, icon, hide_on_blur, ui_fonts()?, move || {
+        record_notified(&base_cb, &pid_cb, &ver_cb)
+    })?;
+    if decision == notify_shell::NotifyDecision::ReviewUpdate {
         let launch_res = (|| -> Result<()> {
             let launcher_exe = manager::launcher()?;
             verify_bundled_launcher(&dir, &launcher_exe)?;

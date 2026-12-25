@@ -210,9 +210,9 @@ pub fn label() -> &'static str {
     match PREF.load(Relaxed) {
         SYSTEM => {
             if is_ja(locale()) {
-                "System · JA"
+                "自動（日本語）"
             } else {
-                "System · EN"
+                "Auto (English)"
             }
         }
         JA => {

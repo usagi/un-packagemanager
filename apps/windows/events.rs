@@ -75,6 +75,7 @@ impl App {
                     }
                     if self.query.value() != old {
                         self.sync();
+                        self.sync_pick();
                         self.notice.clear();
                         self.pressed = None;
                     }
@@ -83,21 +84,6 @@ impl App {
             }
         }
         match key {
-            Key::Named(N::Tab) if self.mods.control_key() && self.page == Page::Update && self.first_run_prompt.is_none() && self.pending.is_none() && !self.details && !self.photo => {
-                let nav = if self.mods.shift_key() {
-                    unuit_ui::tab_sheet::TabNav::Prev
-                } else {
-                    unuit_ui::tab_sheet::TabNav::Next
-                };
-                if let Some(next_i) = unuit_ui::tab_sheet::navigate(
-                    3,
-                    Some(self.update_tab.index()),
-                    nav,
-                    |i| self.update_tab_enabled(i),
-                ) {
-                    self.dispatch(el, Act::SelectUpdateTab(UpdateTab::from_index(next_i)));
-                }
-            }
             Key::Named(N::Tab) if !self.regions.is_empty() => {
                 let n = self.regions.len();
                 let prev = self
@@ -116,20 +102,18 @@ impl App {
                     self.dispatch(el, Act::FirstRunDismiss)
                 } else if self.pending.is_some() {
                     self.dispatch(el, Act::Cancel)
-                } else if self.details {
-                    self.details = false;
-                    self.shrink_font_scratch();
                 } else if self.photo {
                     self.dispatch(el, Act::Back)
-                } else if self.page == Page::Update && self.update_tab != UpdateTab::Overview {
-                    self.update_tab = UpdateTab::Overview;
-                    self.shrink_font_scratch();
+                } else if self.bundled.is_some()
+                    && (self.page == Page::Log || self.update_tab == UpdateTab::Versions)
+                {
+                    self.dispatch(el, Act::Home)
                 } else if self.page == Page::Update {
                     self.dispatch(el, Act::Back)
-                } else if self.page == Page::Library && !self.query.value().is_empty() {
+                } else if self.page != Page::Home {
+                    self.dispatch(el, Act::Home)
+                } else if !self.query.value().is_empty() {
                     self.dispatch(el, Act::Clear)
-                } else {
-                    el.exit()
                 }
             }
             Key::Named(N::Enter | N::Space) if !e.repeat => {
@@ -144,7 +128,6 @@ impl App {
                 if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes
                     && self.first_run_prompt.is_none()
                     && self.pending.is_none()
-                    && !self.details
                     && !self.photo =>
             {
                 let step: isize = match key {
@@ -159,14 +142,9 @@ impl App {
                 if self.page == Page::Update && self.update_tab == UpdateTab::Versions
                     && self.first_run_prompt.is_none()
                     && self.pending.is_none()
-                    && !self.details
                     && !self.photo =>
             {
-                if key == Key::Named(N::ArrowUp) {
-                    self.picker_scroll = self.picker_scroll.saturating_sub(1);
-                } else {
-                    self.picker_scroll = self.picker_scroll.saturating_add(1);
-                }
+                self.step_version(key == Key::Named(N::ArrowDown));
             }
             Key::Named(N::ArrowUp | N::ArrowDown | N::PageUp | N::PageDown)
                 if self.first_run_prompt.is_some() =>
@@ -185,57 +163,48 @@ impl App {
             }
             _ if self.first_run_prompt.is_some()
                 || self.pending.is_some()
-                || self.details
                 || self.photo => {}
-            Key::Named(N::ArrowLeft | N::ArrowRight) if self.page == Page::Update => {
-                let nav = if key == Key::Named(N::ArrowLeft) {
-                    unuit_ui::tab_sheet::TabNav::Prev
-                } else {
-                    unuit_ui::tab_sheet::TabNav::Next
-                };
-                if let Some(next_i) = unuit_ui::tab_sheet::navigate(
-                    3,
-                    Some(self.update_tab.index()),
-                    nav,
-                    |i| self.update_tab_enabled(i),
-                ) {
-                    self.dispatch(el, Act::SelectUpdateTab(UpdateTab::from_index(next_i)));
-                }
-            }
             Key::Named(N::ArrowLeft | N::ArrowUp | N::ArrowRight | N::ArrowDown) => {
                 self.step(matches!(key, Key::Named(N::ArrowRight | N::ArrowDown)))
             }
-            Key::Character("f" | "F") if self.mods.control_key() && self.page == Page::Library => {
+            Key::Character("f" | "F" | "k" | "K") if self.mods.control_key() && self.page == Page::Home => {
                 self.focus = Some(Act::Search)
             }
             _ => {}
         }
     }
+    /// Move the choice in the version list, over the installed one.
+    fn step_version(&mut self, next: bool) {
+        let Some(r) = self.row() else { return };
+        let offers = self.offers_for_product(&r.product);
+        let free: Vec<usize> = (0..offers.len()).filter(|i| offers[*i].version != r.version).collect();
+        let at = self.manual.or_else(|| channels::candidate(offers, Some(&r.version), r.channel));
+        let at = at.and_then(|i| free.iter().position(|f| *f == i));
+        let to = at.map_or(0, |i| if next { (i + 1).min(free.len().saturating_sub(1)) } else { i.saturating_sub(1) });
+        let Some(&i) = free.get(to) else { return };
+        let mut rw = unuit::layout::RowWindow::new(offers.len(), self.picker_rows, self.picker_scroll);
+        rw.reveal(i);
+        self.picker_scroll = rw.first();
+        self.manual = Some(i);
+        self.ack = false;
+        self.done = false;
+    }
     fn step(&mut self, next: bool) {
-        if self.page == Page::Catalog {
-            self.browse_step(next);
-            self.focus = None;
-        } else if self.page == Page::Library {
-            let hits = self.hits();
-            if hits.is_empty() {
-                return;
-            }
-            let pos = hits
-                .iter()
-                .position(|id| Some(*id) == self.selected)
-                .unwrap_or(0);
-            let i = if next {
-                (pos + 1).min(hits.len() - 1)
-            } else {
-                pos.saturating_sub(1)
-            };
-            self.select(hits[i]);
-            let mut rw = RowWindow::new(hits.len(), 7, self.list_scroll);
-            rw.reveal(i);
-            self.list_scroll = rw.first();
-            if self.focus != Some(Act::Search) {
-                self.focus = Some(Act::Row(hits[i]))
-            }
+        if self.page != Page::Home {
+            return;
+        }
+        let items = self.shelf_items();
+        let Some(last) = items.len().checked_sub(1) else { return };
+        let at = items.iter().position(|p| *p == self.pick);
+        let i = at.map_or(0, |i| if next { (i + 1).min(last) } else { i.saturating_sub(1) });
+        self.picked = true;
+        if let Err(e) = self.choose_pick(items[i]) {
+            self.record_notice(format!("{e:#}"));
+        }
+        // Drawing limits this to the end of the row.
+        self.shelf_first = if i < self.shelf_first { i } else { self.shelf_first.max(i.saturating_sub(5)) };
+        if self.focus != Some(Act::Search) {
+            self.focus = Some(Act::Shelf(items[i]));
         }
         self.pressed = None;
     }
@@ -273,12 +242,21 @@ impl ApplicationHandler<Completion> for App {
             return;
         }
         use winit::platform::windows::WindowAttributesExtWindows;
+        // The bundled window shows one app; the apps page needs more room, within the screen.
+        let (mut ww, mut wh) = if self.bundled.is_some() { (W, H) } else { (1180., 760.) };
+        if let Some(m) = el.primary_monitor() {
+            let s = m.size().to_logical::<f32>(m.scale_factor());
+            if s.width > 0. && s.height > 0. {
+                ww = ww.min(s.width - 40.).max(760.);
+                wh = wh.min(s.height - 110.).max(520.);
+            }
+        }
         let w = Arc::new(
             el.create_window(
                 paint::branded_window()
                     .with_title("UNPackageManager")
                     .with_drag_and_drop(false)
-                    .with_inner_size(winit::dpi::LogicalSize::new(W, H))
+                    .with_inner_size(winit::dpi::LogicalSize::new(ww, wh))
                     .with_min_inner_size(winit::dpi::LogicalSize::new(760., 520.)),
             )
             .unwrap(),
@@ -359,26 +337,19 @@ impl ApplicationHandler<Completion> for App {
                 self.shelf.loading = !done;
                 match result {
                     Ok(list) if self.pending.is_none() && !self.photo && !self.busy => {
-                        let current = if self.page == Page::Catalog {
-                            self.catalog_id().to_owned()
-                        } else {
-                            self.row().map(|r| r.product.clone()).unwrap_or_default()
-                        };
-                        self.product = list
-                            .iter()
-                            .position(|e| e.product.id == current)
-                            .unwrap_or(0);
+                        let current = self.catalog_id().to_owned();
+                        self.product = list.iter().position(|e| e.product.id == current).unwrap_or(0);
                         self.shelf.entries = list;
                         self.shelf.message.clear();
-                        if self.page == Page::Catalog
-                            && !self.catalog_id().is_empty()
-                            && self.feed_state_for(self.catalog_id()) == FeedState::Unverified
-                            && let Err(e) = self.refresh()
-                        {
-                            self.record_notice(e.to_string());
+                        // Positions may have moved: keep the same product, not the same number.
+                        if let home::Pick::New(_) = self.pick {
+                            self.pick = home::Pick::New(self.product);
                         }
-                        self.shelf.art.clear();
-                        self.load_art();
+                        self.sync_pick();
+                        self.load_icons();
+                        if self.on_new() {
+                            self.load_art();
+                        }
                         if let Some(uri) = self.pending_open_uri.clone() {
                             let found = self
                                 .shelf
@@ -390,7 +361,7 @@ impl ApplicationHandler<Completion> for App {
                                 self.focus_uri_product(&uri);
                             }
                         }
-                        if self.page == Page::Catalog {
+                        if self.page != Page::Update {
                             self.pressed = None;
                             self.focus = None;
                             self.regions.clear();
@@ -423,6 +394,46 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
+            Completion::Icon(id, digest, icon) => {
+                self.shelf.add_icon(id, digest, icon);
+                if let Some(w) = &self.win {
+                    w.request_redraw()
+                }
+                return;
+            }
+            Completion::Job(seq, i, step) => {
+                if seq == self.batch_seq {
+                    let job = self.batch.as_mut().and_then(|b| b.jobs.get_mut(i));
+                    let done = job.and_then(|j| {
+                        let done = step == home::Step::Done;
+                        j.step = step;
+                        done.then_some(j.row)
+                    });
+                    if let Some(id) = done
+                        && let Ok(index) = Index::load(&self.base)
+                        && let Some(entry) = index.entries.into_iter().find(|e| e.id == id)
+                        && let Some(at) = self.rows.iter().position(|r| r.id == id)
+                    {
+                        self.rows[at] = self.read_install(entry);
+                    }
+                    self.regions.clear();
+                    if let Some(w) = &self.win {
+                        w.request_redraw()
+                    }
+                }
+                return;
+            }
+            Completion::BatchEnd(seq) => {
+                if seq == self.batch_seq {
+                    self.end_batch();
+                    self.pressed = None;
+                    self.regions.clear();
+                    if let Some(w) = &self.win {
+                        w.request_redraw()
+                    }
+                }
+                return;
+            }
             Completion::Progress(prog) => {
                 self.progress = Some(prog);
                 if let Some(w) = &self.win {
@@ -443,6 +454,15 @@ impl ApplicationHandler<Completion> for App {
                     self.push_history(&msg);
                 }
                 self.recompute_row_updates(&pid);
+                if self.feed_state_for(&pid) == FeedState::Ready {
+                    self.checked_at = Some(std::time::Instant::now());
+                }
+                if !self.picked
+                    && self.page == Page::Home
+                    && let Some(id) = self.arrived().first().map(|r| r.id)
+                {
+                    let _ = self.choose_pick(home::Pick::App(id));
+                }
                 self.pressed = None;
                 self.regions.clear();
                 if let Some(w) = &self.win {
@@ -501,9 +521,14 @@ impl ApplicationHandler<Completion> for App {
         let next_notice = match &msg {
             Ok((text, id)) => {
                 if let Some(id) = id {
-                    self.page = Page::Library;
-                    self.query.clear();
+                    // The bundled window shows its own app only, so it stays where it is.
+                    if self.bundled.is_none() {
+                        self.page = Page::Home;
+                    }
                     self.selected = Some(*id);
+                    self.query.clear();
+                    self.picked = true;
+                    self.pick = home::Pick::App(*id);
                 }
                 text.clone()
             }
@@ -520,39 +545,9 @@ impl ApplicationHandler<Completion> for App {
         }
         // F-10 / FR-03: auto-open first-run gate ONLY on successful Install or Update.
         if matches!(origin, ActionOrigin::Install | ActionOrigin::Update)
-            && let Ok((_, Some(pid))) = &msg
-            && self.first_run_prompt.is_none()
-            && self.pending.is_none()
-            && let Some(row) = self.rows.iter().find(|r| r.id == *pid).cloned()
-            && let Some(ref m) = row.manifest
-            && !m.first_run.is_empty()
+            && let Ok((_, Some(id))) = &msg
         {
-            let is_update = origin == ActionOrigin::Update;
-            match un_packagemanager::first_run::prepare_disclosures(
-                &self.base,
-                row.id,
-                &row.path,
-                m,
-                is_update,
-            ) {
-                Ok(prepared) if !prepared.is_empty() => {
-                    self.first_run_prompt = Some(FirstRunPrompt {
-                        placement_id: row.id,
-                        root: row.path.clone(),
-                        manifest: m.clone(),
-                        items: prepared,
-                        idx: 0,
-                        consented: false,
-                        scroll: std::cell::Cell::new(0),
-                        max_scroll: std::cell::Cell::new(0),
-                    });
-                    if let Err(e) = self.reload() {
-                        self.record_notice(format!("{e:#}"));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.record_notice(format!("{}  /  first-run warning: {e:#}", self.notice)),
-            }
+            self.offer_first_run(*id, origin == ActionOrigin::Update);
         }
         self.pressed = None;
         self.focus = None;
@@ -562,7 +557,15 @@ impl ApplicationHandler<Completion> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: E) {
         let w = self.win.as_ref().unwrap().clone();
         match e {
-            E::CloseRequested if !self.busy => el.exit(),
+            E::CloseRequested if self.batch.as_ref().is_some_and(home::Batch::busy) => {
+                self.record_notice(language::msg(language::Msg::HomeUpdatingSub));
+            }
+            E::CloseRequested if !self.busy => {
+                if let Some(b) = &self.batch {
+                    b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                el.exit()
+            }
             E::Resized(_) | E::ScaleFactorChanged { .. } => {
                 self.pressed = None;
                 self.regions.clear();
@@ -598,7 +601,6 @@ impl ApplicationHandler<Completion> for App {
             E::MouseWheel { delta, .. }
                 if !self.busy
                     && self.pending.is_none()
-                    && !self.details
                     && !self.photo
                     && !self.query.composing() =>
             {
@@ -619,19 +621,8 @@ impl ApplicationHandler<Completion> for App {
                     } else if self.page == Page::Update && self.update_tab == UpdateTab::Versions {
                         self.picker_scroll =
                             (self.picker_scroll as isize + step).max(0) as usize;
-                    } else if self.page == Page::Library {
-                        let hits = self.hits();
-                        let cap = ((self.win_h - 270.) / 42.).floor().max(1.) as usize;
-                        let mut rw = RowWindow::new(hits.len(), cap, self.list_scroll);
-                        rw.scroll(step);
-                        self.list_scroll = rw.first();
-                        self.regions.clear();
-                    } else if self.page == Page::Catalog && self.pos.0 < 220. {
-                        let cap = ((self.win_h - 420.) / 35.).floor().max(1.) as usize;
-                        let mut rw =
-                            RowWindow::new(self.shelf.entries.len(), cap, self.catalog_scroll);
-                        rw.scroll(step);
-                        self.catalog_scroll = rw.first();
+                    } else if self.page == Page::Home {
+                        self.shelf_first = self.shelf_first.saturating_add_signed(step);
                         self.regions.clear();
                     }
                 }
@@ -654,14 +645,10 @@ impl ApplicationHandler<Completion> for App {
                 if self.page != Page::Update
                     && !self.busy
                     && self.pending.is_none()
-                    && !self.details
                     && !self.photo =>
             {
-                let selected = self.row().map(|r| r.path.clone());
                 if let Err(e) = self.reload() {
                     self.record_notice(format!("{e:#}"));
-                } else if let Some(path) = selected {
-                    self.selected = self.rows.iter().find(|r| r.path == path).map(|r| r.id);
                 }
                 self.regions.clear();
                 self.pressed = None;
@@ -693,6 +680,7 @@ impl ApplicationHandler<Completion> for App {
                 Ime::Commit(t) => {
                     let _ = self.query.commit(&t);
                     self.sync();
+                    self.sync_pick();
                     self.skip_enter = true;
                 }
                 Ime::Disabled => self.query.blur(),

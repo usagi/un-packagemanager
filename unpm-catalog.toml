@@ -20,7 +20,7 @@ files = ["un-packagemanager", "UNPM-NOTICES.md", "RUST-COPYRIGHT.html", "un-pack
 [[media]]
 role = "icon"
 path = "apps/windows/un-packagemanager.png"
-sha256 = "eb6e91d9bc09e51843b9791a864e132f3d7a2045d43d21fe1245ca0d29a743e8"
+sha256 = "3936ba673051726aca4f96936c6be1dba5b2a6b4394e0d0d6c98a3afe77f97ae"
 credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
 license = "MIT"
 usage = ["unpm-cache-display-resize", "official-web-republish-resize"]

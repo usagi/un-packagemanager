@@ -25,6 +25,8 @@ struct Install {
     channel: Channel,
     name: String,
     update: bool,
+    /// The app was open when the library was last read.
+    in_use: bool,
     problem: Option<String>,
     first_run_attention: std::result::Result<usize, String>,
 }
