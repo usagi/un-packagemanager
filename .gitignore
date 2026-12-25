@@ -104,6 +104,7 @@
 !/apps/windows/main.rs
 !/apps/windows/media.rs
 !/apps/windows/messages.rs
+!/apps/windows/notify_shell.rs
 !/apps/windows/package_io.rs
 !/apps/windows/paint.rs
 !/apps/windows/placement.rs

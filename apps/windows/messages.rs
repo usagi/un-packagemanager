@@ -686,4 +686,9 @@ messages! {
     ViewFirstRunSkipped => ("view.first_run_skipped", "Skipped first-run action: %{id}", "初回処理をスキップしました: %{id}"),
     ViewPlanTabOverview => ("view.plan_tab_overview", "Overview", "概要"),
     ViewPlanTabVersions => ("view.plan_tab_versions", "Versions", "バージョン一覧"),
+    ViewNotifyTitle => ("view.notify_title", "Update available", "新しいバージョンがあります"),
+    ViewNotifySummaryCopied => ("view.notify_summary_copied", "Update details copied", "更新情報をコピーしました"),
+    ViewNotifyCopySummary => ("view.notify_copy_summary", "Copy details", "情報をコピー"),
+    ViewNotifyLater => ("view.notify_later", "Later", "今はしない"),
+    ViewNotifyClipboardFailed => ("view.notify_clipboard_failed", "Clipboard unavailable", "クリップボードを利用できません"),
 }

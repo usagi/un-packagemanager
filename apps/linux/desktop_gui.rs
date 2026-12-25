@@ -110,13 +110,9 @@ enum Act {
     CopyPath(u32),
     OpenFolder(u32),
     SetChannel(Channel),
-    OpenVersionPicker,
-    CloseVersionPicker,
     SelectUpdateTab(UpdateTab),
     SelectVersion(usize),
     UseSuggested,
-    OpenReleaseNotes,
-    CloseReleaseNotes,
     Ack,
     Apply(u32),
     CancelTransfer,
@@ -858,13 +854,13 @@ impl DesktopApp {
                         std::thread::spawn(move || {
                             let res = (|| -> Result<(String, Option<PlacementId>)> {
                                 let _dir_lock = if row.entry.root.is_dir() {
-                                    Some(crate::real_dir(&row.entry.root)?)
+                                    Some(crate::lock_exclusive(
+                                        crate::real_dir(&row.entry.root)?,
+                                        "placement busy",
+                                    )?)
                                 } else {
                                     None
                                 };
-                                if let Some(f) = &_dir_lock {
-                                    f.try_lock().context("placement busy")?;
-                                }
                                 if opts.move_to_trash {
                                     crate::uninstall::validate_target_only(&paths, &row.entry.root, &others)?;
                                 }
@@ -948,14 +944,6 @@ impl DesktopApp {
                     UpdateTab::ReleaseNotes => self.notes_scroll = 0,
                 }
             }
-            Act::OpenVersionPicker => {
-                self.picker_scroll = 0;
-                self.update_tab = UpdateTab::Versions;
-            }
-            Act::CloseVersionPicker => {
-                self.update_tab = UpdateTab::Overview;
-                self.shrink_font_scratch();
-            }
             Act::SelectVersion(idx) => {
                 self.manual = Some(idx);
                 self.ack = false;
@@ -965,14 +953,6 @@ impl DesktopApp {
             Act::UseSuggested => {
                 self.manual = None;
                 self.ack = false;
-                self.update_tab = UpdateTab::Overview;
-                self.shrink_font_scratch();
-            }
-            Act::OpenReleaseNotes => {
-                self.notes_scroll = 0;
-                self.update_tab = UpdateTab::ReleaseNotes;
-            }
-            Act::CloseReleaseNotes => {
                 self.update_tab = UpdateTab::Overview;
                 self.shrink_font_scratch();
             }
@@ -2374,6 +2354,10 @@ impl ApplicationHandler<Event> for DesktopApp {
             _ => {}
         }
     }
+}
+
+pub(crate) fn branded_window_attrs() -> winit::window::WindowAttributes {
+    branded_window()
 }
 
 pub fn run(start_mode: StartMode) -> Result<()> {

@@ -42,9 +42,29 @@ fn real_dir(p: &Path) -> Result<File> {
     );
     Ok(File::open(p)?)
 }
+/// Releases an `flock` deterministically on drop across any duplicated descriptors
+/// created concurrently by `fork()` before `execve()`.
+pub(crate) struct FlockGuard(File);
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock_exclusive(file: File, ctx: &'static str) -> Result<FlockGuard> {
+    file.try_lock().context(ctx)?;
+    Ok(FlockGuard(file))
+}
+
+pub(crate) fn lock_shared(file: File, ctx: &'static str) -> Result<FlockGuard> {
+    file.try_lock_shared().context(ctx)?;
+    Ok(FlockGuard(file))
+}
+
 /// Prepares a placement directory with mode `0700` safely under any process umask
 /// (`022`/`002`/`077`), then verifies it via `real_dir` and acquires an exclusive flock.
-pub(crate) fn prepare_and_lock_root(root: &Path) -> Result<File> {
+pub(crate) fn prepare_and_lock_root(root: &Path) -> Result<FlockGuard> {
     use std::os::unix::fs::DirBuilderExt;
     ensure!(root.is_absolute(), "absolute root required");
     match root.symlink_metadata() {
@@ -75,8 +95,7 @@ pub(crate) fn prepare_and_lock_root(root: &Path) -> Result<File> {
         Err(e) => return Err(e.into()),
     }
     let f = real_dir(root)?;
-    f.try_lock().context("placement is busy")?;
-    Ok(f)
+    lock_exclusive(f, "placement is busy")
 }
 fn exists(p: &Path) -> Result<bool> {
     match p.symlink_metadata() {
@@ -430,6 +449,9 @@ mod ipc;
 #[path = "../windows/language.rs"]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod language;
+#[cfg(feature = "gui")]
+#[path = "../windows/notify_shell.rs"]
+mod notify_shell;
 mod post_process;
 mod self_install;
 #[path = "../windows/self_update.rs"]
@@ -446,95 +468,286 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn parse_notify_args(args: &[String]) -> std::result::Result<(Option<String>, Option<PathBuf>), &'static str> {
+    let mut want_product: Option<String> = None;
+    let mut want_root: Option<PathBuf> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--product" => {
+                if want_product.is_some() || i + 1 >= args.len() {
+                    return Err("invalid --product argument");
+                }
+                let val = &args[i + 1];
+                if val.is_empty() || val.starts_with('-') {
+                    return Err("invalid --product value");
+                }
+                want_product = Some(val.clone());
+                i += 2;
+            }
+            "--root" => {
+                if want_root.is_some() || i + 1 >= args.len() {
+                    return Err("invalid --root argument");
+                }
+                let val = &args[i + 1];
+                if val.is_empty() || val.starts_with('-') {
+                    return Err("invalid --root value");
+                }
+                want_root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            _ => return Err("unknown argument"),
+        }
+    }
+    Ok((want_product, want_root))
 }
 
-fn handle_notify(args: &[String]) -> Result<()> {
+fn acquire_notify_lock(paths: &unpm_engine::paths::UserPaths) -> Result<Option<FlockGuard>> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    match paths.state_dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = paths.state_dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b.create(&paths.state_dir)?;
+            fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "invalid state directory: {}",
+                paths.state_dir.display()
+            );
+            ensure!(
+                meta.uid() == rustix::process::geteuid().as_raw(),
+                "state directory not owned by current user: {}",
+                paths.state_dir.display()
+            );
+            if meta.mode() & 0o077 != 0 {
+                fs::set_permissions(&paths.state_dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let lock_path = paths.state_dir.join("notify-v1.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FlockGuard(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn resolve_review_launcher(paths: &unpm_engine::paths::UserPaths) -> Result<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && !exe.to_string_lossy().ends_with(" (deleted)")
+        && exe.is_file()
+    {
+        return Ok(exe);
+    }
+    if let self_install::SelfInstallHealth::Installed(exe) = self_install::check_health(paths) {
+        return Ok(exe);
+    }
+    let lp = paths.data_dir.join("launcher.json");
+    if let Ok(bytes) = fs::read(&lp)
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && let (Some(p), Some(expected)) = (v["path"].as_str(), v["sha256"].as_str())
+    {
+        let cand = PathBuf::from(p);
+        if cand.is_absolute()
+            && let Ok(data) = bounded(&cand, 64 << 20)
+            && hash(&data).eq_ignore_ascii_case(expected)
+        {
+            return Ok(cand);
+        }
+    }
+    bail!("cannot locate a verified un-packagemanager executable for update review")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_notify_candidate(
+    paths: &unpm_engine::paths::UserPaths,
+    notify: &unpm_engine::placement::NotifyCooldownStore,
+    catalog: &store::LinuxCatalogStore,
+    library: &unpm_engine::placement::LibraryStore,
+    product_id: &str,
+    installed_ver: &semver::Version,
+    installed_digest: &str,
+    root: &Path,
+    existing_placement_id: Option<u32>,
+    offer: &store::LinuxOffer,
+    hide_on_blur: bool,
+) -> Result<()> {
+    let Some(nlock) = acquire_notify_lock(paths)? else {
+        return Ok(());
+    };
+    let target_ver = offer.version.to_string();
+    let now = unix_now_secs();
+    let recs = notify.load().unwrap_or_default();
+    if !unpm_engine::placement::NotifyCooldownStore::due_at(&recs, product_id, &target_ver, now) {
+        return Ok(());
+    }
+    #[cfg(feature = "gui")]
+    if terminal::display_requested() {
+        let product_name = catalog
+            .entry_for(product_id)
+            .ok()
+            .flatten()
+            .map(|e| e.product.name)
+            .unwrap_or_else(|| product_id.to_owned());
+        let spec = notify_shell::NotifySpec {
+            product_id: product_id.to_owned(),
+            product_name,
+            repo: Some(offer.repo.clone()),
+            installed_version: installed_ver.to_string(),
+            target_version: target_ver.clone(),
+            prerelease: offer.prerelease,
+            megabytes: offer.megabytes(),
+            published_at: offer.published_at.clone(),
+            notes_body: offer.body.clone(),
+        };
+        if let Ok(mut fonts) = unuit_ui::software::Fonts::system() {
+            let _ = fonts.ensure_color_emoji();
+            let notify_cb = unpm_engine::placement::NotifyCooldownStore::new(&paths.state_dir);
+            let pid_cb = product_id.to_owned();
+            let ver_cb = target_ver.clone();
+            let copy_fn: Box<dyn Fn(&str) -> std::result::Result<(), ()>> = Box::new(|s: &str| {
+                use unpm_engine::backend::ShellIntegration;
+                backend::LinuxShell.copy_text(s).map_err(|_| ())
+            });
+            let popup = notify_shell::run_notify_popup(
+                &spec,
+                notify_shell::NotifyHostConfig {
+                    hide_on_blur,
+                    width: 480,
+                },
+                &mut fonts,
+                desktop_gui::branded_window_attrs(),
+                Some(copy_fn),
+                || {
+                    let _ = notify_cb.record_at(&pid_cb, &ver_cb, unix_now_secs());
+                },
+            );
+            match popup {
+                Ok(outcome) => {
+                    if outcome.decision == notify_shell::NotifyDecision::ReviewUpdate {
+                        let pid = match existing_placement_id {
+                            Some(id) => id,
+                            None => library
+                                .register(
+                                    product_id,
+                                    &unpm_engine::placement::LogicalRoot(root.to_path_buf()),
+                                    installed_ver,
+                                    installed_digest,
+                                    Some("linux-local-1"),
+                                )
+                                .context("failed to register placement for update review")?
+                                .0,
+                        };
+                        let launcher = resolve_review_launcher(paths)?;
+                        drop(nlock);
+                        std::process::Command::new(launcher)
+                            .arg("--review-update")
+                            .arg(pid.to_string())
+                            .spawn()
+                            .context("failed to launch update review window")?;
+                    }
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Fall through to headless stdout notification on display/init failure.
+                }
+            }
+        }
+    }
+    {
+        use std::io::Write;
+        writeln!(
+            std::io::stdout(),
+            "UPDATE {product_id} {installed_ver} -> {target_ver}"
+        )
+        .context("failed to write update notification to stdout")?;
+    }
+    notify
+        .record_at(product_id, &target_ver, now)
+        .context("failed to record notification cooldown")?;
+    Ok(())
+}
+
+fn handle_notify(args: &[String], hide_on_blur: bool) -> Result<()> {
+    let (want_product, want_root) = match parse_notify_args(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("usage: un-packagemanager {} [--product <id>] [--root <path>] ({msg})", args[0]);
+            std::process::exit(2);
+        }
+    };
     let paths = unpm_engine::paths::UserPaths::from_env()?;
     let library = unpm_engine::placement::LibraryStore::new(&paths.data_dir);
     let channels = unpm_engine::placement::ChannelStore::new(&paths.config_dir);
     let notify = unpm_engine::placement::NotifyCooldownStore::new(&paths.state_dir);
     let catalog = store::LinuxCatalogStore::open(&paths)?;
     let source = store::LinuxSource::from_env()?;
-    let want_product = parse_flag_value(args, "--product");
-    let want_root = parse_flag_value(args, "--root").map(PathBuf::from);
     let rows = library.load()?;
     let target = rows.into_iter().find(|r| {
         want_product.as_deref().is_none_or(|p| r.product == p)
             && want_root.as_ref().is_none_or(|p| &r.root == p)
     });
     let Some(row) = target else {
-        if let (Some(pid), Some(root)) = (want_product, want_root)
-            && let Ok((repo, spec)) = catalog.spec_for(&pid)
-            && let Ok(offers) = source.offers_for(&repo, &spec)
-            && let Ok((_, installed)) = backend::inspect_any(&root, false)
-            && let Some(idx) = store::candidate_index(
+        if let (Some(pid), Some(root)) = (want_product, want_root) {
+            let (repo, spec) = catalog.spec_for(&pid)?;
+            let offers = source.offers_for(&repo, &spec)?;
+            let (_, installed) = backend::inspect_any(&root, false)?;
+            if let Some(idx) = store::candidate_index(
                 &offers,
                 Some(&installed.version),
                 unpm_engine::placement::Channel::Stable,
-            )
-        {
-            let cand = &offers[idx];
-            let now = unix_now_secs();
-            let recs = notify.load().unwrap_or_default();
-            if unpm_engine::placement::NotifyCooldownStore::due_at(
-                &recs,
-                &pid,
-                &cand.version.to_string(),
-                now,
             ) {
-                let _ = notify.record_at(&pid, &cand.version.to_string(), now);
-                #[cfg(feature = "gui")]
-                if terminal::display_requested() {
-                    let placement_id = library
-                        .register(
-                            &pid,
-                            &unpm_engine::placement::LogicalRoot(root),
-                            &installed.version,
-                            &installed.digest,
-                            Some("linux-local-1"),
-                        )
-                        .ok();
-                    return desktop_gui::run(desktop_gui::StartMode::NotifyPlan(placement_id));
-                }
-                println!("UPDATE {} {} -> {}", pid, installed.version, cand.version);
+                return present_notify_candidate(
+                    &paths,
+                    &notify,
+                    &catalog,
+                    &library,
+                    &pid,
+                    &installed.version,
+                    &installed.digest,
+                    &root,
+                    None,
+                    &offers[idx],
+                    hide_on_blur,
+                );
             }
         }
         return Ok(());
     };
-    let Ok((repo, spec)) = catalog.spec_for(&row.product) else {
-        return Ok(());
-    };
-    let Ok(offers) = source.offers_for(&repo, &spec) else {
-        return Ok(());
-    };
+    let (repo, spec) = catalog.spec_for(&row.product)?;
+    let offers = source.offers_for(&repo, &spec)?;
     let ch = channels
         .load(&row.product, &unpm_engine::placement::LogicalRoot(row.root.clone()))
         .unwrap_or(unpm_engine::placement::Channel::Stable);
     let Some(idx) = store::candidate_index(&offers, Some(&row.version), ch) else {
         return Ok(());
     };
-    let cand = &offers[idx];
-    let now = unix_now_secs();
-    let recs = notify.load().unwrap_or_default();
-    if !unpm_engine::placement::NotifyCooldownStore::due_at(
-        &recs,
+    present_notify_candidate(
+        &paths,
+        &notify,
+        &catalog,
+        &library,
         &row.product,
-        &cand.version.to_string(),
-        now,
-    ) {
-        return Ok(());
-    }
-    let _ = notify.record_at(&row.product, &cand.version.to_string(), now);
-    #[cfg(feature = "gui")]
-    if terminal::display_requested() {
-        return desktop_gui::run(desktop_gui::StartMode::NotifyPlan(Some(
-            unpm_engine::placement::PlacementId(row.id),
-        )));
-    }
-    println!("UPDATE {} {} -> {}", row.product, row.version, cand.version);
-    Ok(())
+        &row.version,
+        &row.digest,
+        &row.root,
+        Some(row.id),
+        &offers[idx],
+        hide_on_blur,
+    )
 }
 
 fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
@@ -584,9 +797,7 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .find(|r| r.id == id)
                 .context("placement not found")?;
             let _plock = if row.root.exists() {
-                let f = real_dir(&row.root)?;
-                f.try_lock().context("placement is busy")?;
-                Some(f)
+                Some(lock_exclusive(real_dir(&row.root)?, "placement is busy")?)
             } else {
                 None
             };
@@ -617,9 +828,7 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .cloned()
                 .context("placement not found")?;
             let _plock = if row.root.exists() {
-                let f = real_dir(&row.root)?;
-                f.try_lock().context("placement is busy")?;
-                Some(f)
+                Some(lock_exclusive(real_dir(&row.root)?, "placement is busy")?)
             } else {
                 None
             };
@@ -707,10 +916,9 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                         .find(|r| r.id == id)
                         .context("placement not found")?;
                     let store = unpm_engine::first_run::FirstRunStore::new(&paths.data_dir);
-                    let file = match real_dir(&row.root).and_then(|f| {
-                        f.try_lock()?;
-                        Ok(f)
-                    }) {
+                    let file = match real_dir(&row.root)
+                        .and_then(|f| lock_exclusive(f, "placement is busy"))
+                    {
                         Ok(_lock) => store.recover_stale(row.id, &row.root)?,
                         Err(_) => store.load(row.id, &row.root)?,
                     };
@@ -976,8 +1184,7 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 &offers[idx]
             };
             let bytes = src.download_offer_bytes(offer, None, |_, _| {})?;
-            let plock = real_dir(&row.root)?;
-            plock.try_lock().context("placement is busy")?;
+            let plock = lock_exclusive(real_dir(&row.root)?, "placement is busy")?;
             src.stage_offer_bytes(&row.root, offer, &bytes)?;
             backend::activate_spec(&spec, &row.root, &offer.version.to_string())?;
             let (_, state) = backend::inspect_any(&row.root, false)?;
@@ -1072,8 +1279,34 @@ fn main() -> Result<()> {
         println!("un-packagemanager {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if a.first().is_some_and(|s| s == "--notify-if-available") {
-        return handle_notify(&a);
+    if let Some(flag) = a.first().map(String::as_str)
+        && matches!(flag, "--notify-if-available" | "--notify-popup")
+    {
+        return handle_notify(&a, flag == "--notify-popup");
+    }
+    if a.first().is_some_and(|s| s == "--review-update") {
+        if a.len() != 2 {
+            eprintln!("usage: un-packagemanager --review-update <id>");
+            std::process::exit(2);
+        }
+        let Ok(id) = a[1].parse::<u32>() else {
+            eprintln!("usage: un-packagemanager --review-update <id>");
+            std::process::exit(2);
+        };
+        let paths = unpm_engine::paths::UserPaths::from_env()?;
+        let library = unpm_engine::placement::LibraryStore::new(&paths.data_dir);
+        ensure!(
+            library.load()?.iter().any(|r| r.id == id),
+            "placement id {id} not found"
+        );
+        #[cfg(feature = "gui")]
+        if terminal::display_requested() {
+            return desktop_gui::run(desktop_gui::StartMode::NotifyPlan(Some(
+                unpm_engine::placement::PlacementId(id),
+            )));
+        }
+        println!("REVIEW_UPDATE {id}");
+        return Ok(());
     }
     if a.first().is_some_and(|s| s == "--open-uri") {
         let Some(raw) = a.get(1) else {
@@ -1107,7 +1340,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let usage = format!(
-        "{}: un-packagemanager [--catalog | --library | --notify-if-available | --open-uri URI] | install ID [ROOT] | library | register ROOT | forget ID | uninstall ID [--cleanup] [--trash] | cleanup ID | check-updates | update ID [VERSION] | launch ID | self-install [--register-uri] [--desktop-entry] | self-install-status | self-uninstall | self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
+        "{}: un-packagemanager [--catalog | --library | --notify-if-available | --notify-popup | --review-update ID | --open-uri URI] | install ID [ROOT] | library | register ROOT | forget ID | uninstall ID [--cleanup] [--trash] | cleanup ID | check-updates | update ID [VERSION] | launch ID | self-install [--register-uri] [--desktop-entry] | self-install-status | self-uninstall | self-check | self-update | self-stage VERSION ARCHIVE SHA256 | self-activate | self-recover | self-reset | gui|tui ROOT STATE ACTOR OPERATOR | ssh HOST deploy ARCHIVE REMOTE_DIR | stage ROOT VERSION ARCHIVE SHA256 | activate ROOT VERSION | recover ROOT | verify ROOT [VERSION] | catalog-discover | catalog-check | catalog-build | catalog-stage | catalog-fetch | agent-unit | agent-unit-name | agent-start | agent-stop | agent-update | agent-recover | agent-resume",
         crate::language::msg(crate::language::Msg::ManagerUsage)
     );
     if a == ["--help"] {
@@ -1164,23 +1397,24 @@ fn main() -> Result<()> {
     if a[0].starts_with("agent-") {
         return service::dispatch(&a);
     }
-    let lock = real_dir(root)?;
-    match (a[0].as_str(), a.len()) {
-        ("stage", 5) | ("verify", 2 | 3) => lock.try_lock_shared()?,
+    let _lock = match (a[0].as_str(), a.len()) {
+        ("stage", 5) | ("verify", 2 | 3) => lock_shared(real_dir(root)?, "placement is busy")?,
         ("activate", 3) | ("recover", 2) => {
-            lock.try_lock().context(crate::language::msg(
-                crate::language::Msg::ManagerInstallationBusy,
-            ))?;
+            let guard = lock_exclusive(
+                real_dir(root)?,
+                crate::language::msg(crate::language::Msg::ManagerInstallationBusy),
+            )?;
             ensure!(
                 !exists(&root.join(service::INTENT))?,
                 crate::language::msg(crate::language::Msg::ManagerAgentRecoverRequired)
             );
             recover(root)?;
+            guard
         }
         _ => bail!(crate::language::msg(
             crate::language::Msg::ManagerInvalidCommand
         )),
-    }
+    };
     ensure!(
         !exists(&root.join(MARK))?,
         crate::language::msg(crate::language::Msg::ManagerRecoveryRequired)

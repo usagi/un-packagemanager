@@ -396,6 +396,40 @@ fn dispatch(path: PathBuf, args: &[String]) -> Result<()> {
             if !st.success() {
                 std::process::exit(st.code().unwrap_or(1));
             }
+        } else if args
+            .first()
+            .is_some_and(|a| matches!(a.as_str(), "--notify-if-available" | "--notify-popup"))
+        {
+            // Keep background notify calls silent (no inherited pipes) while preserving exit codes (0/1/2).
+            use std::process::Stdio;
+            use windows_sys::Win32::{
+                Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+                Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+                System::Console::{
+                    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+                },
+            };
+            for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: borrowed standard handles, no ownership transfer.
+                unsafe {
+                    let h = GetStdHandle(stream);
+                    if !h.is_null()
+                        && h != INVALID_HANDLE_VALUE
+                        && GetFileType(h) == FILE_TYPE_PIPE
+                        && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) == 0
+                    {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+            }
+            let st = c
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if !st.success() {
+                std::process::exit(st.code().unwrap_or(1));
+            }
         } else {
             // The detached GUI must not hold a caller's redirected pipes open.
             use std::process::Stdio;

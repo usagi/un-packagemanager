@@ -69,33 +69,64 @@ fn parent_id() -> Option<u32> {
     }
 }
 
+fn open_and_check_exe(
+    root: &Path,
+    executable: &str,
+    pid: u32,
+    expected_created: Option<u64>,
+) -> Option<OwnedHandle> {
+    if pid == 0 {
+        return None;
+    }
+    // Keep the process handle through confirmation. A recycled PID is not a parent.
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw_handle(h);
+        let ts = created(h)?;
+        match expected_created {
+            Some(expected) if ts != expected => return None,
+            None if ts > created(GetCurrentProcess())? => return None,
+            _ => {}
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut n = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) == 0 {
+            return None;
+        }
+        let exe = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
+        if exe.canonicalize().ok()? != root.join(executable).canonicalize().ok()? {
+            return None;
+        }
+        Some(handle)
+    }
+}
+
 impl Origin {
     pub fn detect(root: &Path, executable: &str) -> Option<Self> {
-        // Keep the process handle through confirmation. A recycled PID is not a parent.
-        unsafe {
-            let h = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                parent_id()?,
-            );
-            if h.is_null() {
-                return None;
-            }
-            let handle = OwnedHandle::from_raw_handle(h);
-            if created(h)? > created(GetCurrentProcess())? {
-                return None;
-            }
-            let mut buf = vec![0u16; 32768];
-            let mut n = buf.len() as u32;
-            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) == 0 {
-                return None;
-            }
-            let exe = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
-            if exe.canonicalize().ok()? != root.join(executable).canonicalize().ok()? {
-                return None;
-            }
-            Some(Self(handle))
+        open_and_check_exe(root, executable, parent_id()?, None).map(Self)
+    }
+    pub fn identity(&self) -> Option<(u32, u64)> {
+        let handle = self.0.as_raw_handle();
+        let pid = unsafe { GetProcessId(handle) };
+        if pid == 0 {
+            return None;
         }
+        Some((pid, created(handle)?))
+    }
+    pub fn verify_handoff(
+        root: &Path,
+        executable: &str,
+        pid: u32,
+        expected_created: u64,
+    ) -> Option<Self> {
+        open_and_check_exe(root, executable, pid, Some(expected_created)).map(Self)
     }
     pub fn running(&self) -> bool {
         unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
@@ -239,4 +270,27 @@ fn distinguish_cancel_exit_and_timeout() {
         assert!(wait_close(proc.as_raw_handle(), &event, 5000).unwrap());
         proc.wait().unwrap();
     }
+}
+
+#[test]
+fn verify_handoff_validates_pid_creation_time_and_executable() {
+    let me = std::env::current_exe().unwrap();
+    let root = me.parent().unwrap();
+    let exe_name = me.file_name().unwrap().to_str().unwrap();
+    let pid = std::process::id();
+    let self_created = unsafe { created(GetCurrentProcess()) }.unwrap();
+
+    let verified = Origin::verify_handoff(root, exe_name, pid, self_created)
+        .expect("matching pid, creation time, and exe should verify");
+    assert_eq!(verified.identity(), Some((pid, self_created)));
+
+    assert!(Origin::verify_handoff(root, exe_name, 0, self_created).is_none());
+    assert!(
+        Origin::verify_handoff(root, exe_name, pid, self_created.wrapping_add(1)).is_none(),
+        "mismatched creation time must fail"
+    );
+    assert!(
+        Origin::verify_handoff(root, "nonexistent-app.exe", pid, self_created).is_none(),
+        "mismatched executable must fail"
+    );
 }

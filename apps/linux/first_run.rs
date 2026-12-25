@@ -105,10 +105,7 @@ fn ensure_app_data_dir(paths: &UserPaths, product_id: &str) -> Result<PathBuf> {
 }
 
 fn load_safely(store: &FirstRunStore, placement_id: u32, logical_root: &Path) -> Result<unpm_engine::first_run::FirstRunPlacementFile> {
-    match crate::real_dir(logical_root).and_then(|f| {
-        f.try_lock()?;
-        Ok(f)
-    }) {
+    match crate::real_dir(logical_root).and_then(|f| crate::lock_exclusive(f, "placement is busy")) {
         Ok(_lock) => store.recover_stale(placement_id, logical_root).map_err(|e| anyhow::anyhow!("{e}")),
         Err(_) => store.load(placement_id, logical_root).map_err(|e| anyhow::anyhow!("{e}")),
     }
@@ -504,8 +501,7 @@ pub fn execute_action(
     if action.kind == FirstRunKind::PowerShellScript {
         bail!("power-shell-script first-run action is not supported on Linux");
     }
-    let dir_lock = crate::real_dir(logical_root)?;
-    dir_lock.try_lock().context("placement is busy")?;
+    let _dir_lock = crate::lock_exclusive(crate::real_dir(logical_root)?, "placement is busy")?;
 
     // R2-02 / R2-03: unconditionally verify live installation, manifest, and exact action under lock.
     let (_, live_state) = crate::backend::inspect_any(logical_root, false)?;

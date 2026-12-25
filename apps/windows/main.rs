@@ -35,6 +35,7 @@ mod folder;
 mod origin;
 include!("placement.rs");
 mod media;
+mod notify_shell;
 mod paint;
 use paint::*;
 use unpm_engine::feed::{FeedState, ProductFeed as EngineProductFeed, apply_product_feed};
@@ -315,7 +316,7 @@ fn font(latin: &str, jp: &str) -> Result<Fonts> {
 impl App {
     fn new(
         proxy: winit::event_loop::EventLoopProxy<Completion>,
-        prefetched: Option<(String, Vec<Offer>)>,
+        handoff_origin: Option<(u32, u64)>,
         initial_uri: Option<unpm_engine::ipc::UnpmUri>,
         ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
@@ -409,7 +410,11 @@ impl App {
             notice: recovery_notes.join(" / "),
             history: recovery_notes.into_iter().filter(|s| !s.is_empty()).collect(),
             origin: if bundled {
-                origin::Origin::detect(&dir, &Manifest::load(&dir)?.executable()?).map(Arc::new)
+                let exe_name = Manifest::load(&dir)?.executable()?;
+                handoff_origin
+                    .and_then(|(pid, ts)| origin::Origin::verify_handoff(&dir, &exe_name, pid, ts))
+                    .or_else(|| origin::Origin::detect(&dir, &exe_name))
+                    .map(Arc::new)
             } else {
                 None
             },
@@ -458,19 +463,7 @@ impl App {
             }
         }
         h.sync_catalog(false)?;
-        if let Some((pid, offers)) = prefetched {
-            h.feed_id = pid.clone();
-            h.feeds.insert(
-                pid.clone(),
-                ProductFeed {
-                    seq: 1,
-                    state: FeedState::Ready,
-                    offers,
-                    error: None,
-                },
-            );
-            h.recompute_row_updates(&pid);
-        } else if bundled {
+        if bundled {
             h.refresh()?;
         } else if h.page == Page::Library {
             h.refresh_all_library_feeds(false)?;
@@ -1865,6 +1858,7 @@ mod ui_gate_tests {
             single_instance::AcquireResult::Primary(p) => p,
             single_instance::AcquireResult::AlreadyRunning => panic!("expected primary"),
         };
+        assert!(single_instance::is_running(&unique));
         assert!(matches!(
             single_instance::SingleInstance::acquire(&unique).unwrap(),
             single_instance::AcquireResult::AlreadyRunning
@@ -1874,6 +1868,7 @@ mod ui_gate_tests {
         };
         assert_eq!(wait_res, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
         drop(primary);
+        assert!(!single_instance::is_running(&unique));
     }
 
     #[test]
@@ -2013,8 +2008,8 @@ mod single_instance {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
         System::Threading::{
-            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
-            WaitForSingleObject,
+            CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenMutexW,
+            SetEvent, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow},
     };
@@ -2040,6 +2035,18 @@ mod single_instance {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn is_running(scope: &str) -> bool {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let mname = wide(&format!("{scope}-Mutex"));
+        let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, mname.as_ptr()) };
+        if h.is_null() {
+            false
+        } else {
+            unsafe { CloseHandle(h) };
+            true
+        }
     }
 
     impl SingleInstance {
@@ -2203,31 +2210,192 @@ fn record_notified(base: &Path, product: &str, version: &str) {
     }
 }
 
-fn check_notify_offers() -> Option<(String, Vec<Offer>)> {
-    let dir = manager::launcher().ok()?.parent()?.to_owned();
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("UNPackageManager");
-    if !dir.join(portable::META).try_exists().ok()? {
-        return None;
+fn peek_notify_offer(base: &Path) -> Result<Option<(Manifest, Vec<Offer>, usize)>> {
+    let dir = manager::launcher()?.parent().context("missing launcher directory")?.to_owned();
+    if !dir.join(portable::META).try_exists()? {
+        return Ok(None);
     }
-    ensure_binding(&base, &dir);
-    let manifest = inspect(&dir).ok()?;
-    let channel = channels::load(&dir).ok()?;
+    ensure_binding(base, &dir);
+    let manifest = inspect(&dir)?;
+    let channel = channels::load(&dir)?;
     if channel == Channel::Manual {
-        return None;
+        return Ok(None);
     }
-    let offers = source().ok()?.offers_for(&manifest.id).ok()?;
-    let best = channels::candidate(&offers, Some(&manifest.version), channel)
-        .and_then(|i| offers.get(i))?;
+    let offers = source()?.offers_for(&manifest.id)?;
+    let Some(idx) = channels::candidate(&offers, Some(&manifest.version), channel) else {
+        return Ok(None);
+    };
+    let Some(best) = offers.get(idx) else {
+        return Ok(None);
+    };
     let ver = best.version.to_string();
-    if !notify_due(&base, &manifest.id, &ver) {
-        return None;
+    if !notify_due(base, &manifest.id, &ver) {
+        return Ok(None);
     }
-    record_notified(&base, &manifest.id, &ver);
-    Some((manifest.id, offers))
+    Ok(Some((manifest, offers, idx)))
+}
+
+fn verify_bundled_launcher(dir: &Path, exe: &Path) -> Result<()> {
+    ensure!(
+        exe.file_name() == Some(std::ffi::OsStr::new(portable::MANAGER)),
+        "unexpected launcher filename: {}",
+        exe.display()
+    );
+    let manifest = Manifest::load(dir)?;
+    let expected = manifest
+        .files
+        .get(portable::MANAGER)
+        .context("bundled manifest missing manager digest")?;
+    let actual = portable::hash(exe)?;
+    ensure!(
+        actual.eq_ignore_ascii_case(expected),
+        "bundled launcher digest mismatch"
+    );
+    Ok(())
+}
+
+fn show_error_dialog(err: &anyhow::Error) {
+    let msg: Vec<_> = format!("{err:#}\0").encode_utf16().collect();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            msg.as_ptr(),
+            std::ptr::null(),
+            16,
+        );
+    }
+}
+
+fn validate_review_or_notify_args(args: &[String]) -> Option<Option<(u32, u64)>> {
+    let flag = args.first().map(String::as_str)?;
+    if matches!(flag, "--notify-if-available" | "--notify-popup") {
+        if args.len() != 1 {
+            eprintln!("usage: un-packagemanager {flag}");
+            std::process::exit(2);
+        }
+        return Some(None);
+    }
+    if flag == "--review-update" {
+        let handoff = match args {
+            [f] if f == "--review-update" => None,
+            [f, k1, v1, k2, v2]
+                if f == "--review-update"
+                    && k1 == "--origin-pid"
+                    && k2 == "--origin-created" =>
+            {
+                let (Ok(pid), Ok(ts)) = (v1.parse::<u32>(), v2.parse::<u64>()) else {
+                    eprintln!("usage: un-packagemanager --review-update [--origin-pid <pid> --origin-created <filetime>]");
+                    std::process::exit(2);
+                };
+                if pid == 0 {
+                    eprintln!("usage: un-packagemanager --review-update [--origin-pid <pid> --origin-created <filetime>]");
+                    std::process::exit(2);
+                }
+                Some((pid, ts))
+            }
+            _ => {
+                eprintln!("usage: un-packagemanager --review-update [--origin-pid <pid> --origin-created <filetime>]");
+                std::process::exit(2);
+            }
+        };
+        return Some(handoff);
+    }
+    None
+}
+
+fn run_notify_host(base: &Path, hide_on_blur: bool) -> Result<()> {
+    let dir = manager::launcher()?.parent().unwrap().to_owned();
+    if !dir.join(portable::META).try_exists()? {
+        return Ok(());
+    }
+    let Some((manifest, offers, idx)) = peek_notify_offer(base)? else {
+        return Ok(());
+    };
+    let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+    let main_scope = single_instance::scope_name("Bundled", &canon);
+    if single_instance::is_running(&main_scope) {
+        return Ok(());
+    }
+    let notify_scope = single_instance::scope_name("BundledNotify", &canon);
+    let instance = match single_instance::SingleInstance::acquire(&notify_scope)? {
+        single_instance::AcquireResult::Primary(p) => p,
+        single_instance::AcquireResult::AlreadyRunning => return Ok(()),
+    };
+    let target_ver = offers[idx].version.to_string();
+    if !notify_due(base, &manifest.id, &target_ver) || single_instance::is_running(&main_scope) {
+        return Ok(());
+    }
+    let origin_guard = manifest
+        .executable()
+        .ok()
+        .and_then(|exe_name| origin::Origin::detect(&dir, &exe_name));
+    let origin_id = origin_guard.as_ref().and_then(origin::Origin::identity);
+    let offer = &offers[idx];
+    let product_name = un_packagemanager::store::Store::open(base)
+        .ok()
+        .and_then(|s| s.cached().ok())
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|e| e.product.id == manifest.id)
+                .map(|e| e.product.name)
+        })
+        .unwrap_or_else(|| manifest.id.clone());
+    let spec = notify_shell::NotifySpec {
+        product_id: manifest.id.clone(),
+        product_name,
+        repo: Some(offer.policy.repo.clone()),
+        installed_version: manifest.version.to_string(),
+        target_version: target_ver.clone(),
+        prerelease: offer.prerelease,
+        megabytes: offer.megabytes(),
+        published_at: offer.published_at.clone(),
+        notes_body: offer.body.clone(),
+    };
+    let mut ui_font = font("segoeui.ttf", "meiryo.ttc")?;
+    let base_cb = base.to_path_buf();
+    let pid_cb = manifest.id.clone();
+    let ver_cb = target_ver;
+    let outcome = notify_shell::run_notify_popup(
+        &spec,
+        notify_shell::NotifyHostConfig {
+            hide_on_blur,
+            width: 480,
+        },
+        &mut ui_font,
+        paint::branded_window(),
+        None,
+        move || record_notified(&base_cb, &pid_cb, &ver_cb),
+    )?;
+    if outcome.decision == notify_shell::NotifyDecision::ReviewUpdate {
+        let launch_res = (|| -> Result<()> {
+            let launcher_exe = manager::launcher()?;
+            verify_bundled_launcher(&dir, &launcher_exe)?;
+            drop(instance);
+            let mut cmd = std::process::Command::new(launcher_exe);
+            cmd.env_remove("UNPM_LAUNCHER_V1").arg("--review-update");
+            if let Some((pid, ts)) = origin_id {
+                cmd.arg("--origin-pid")
+                    .arg(pid.to_string())
+                    .arg("--origin-created")
+                    .arg(ts.to_string());
+            }
+            cmd.spawn()
+                .context("failed to launch update review window")?;
+            Ok(())
+        })();
+        if let Err(e) = launch_res {
+            show_error_dialog(&e);
+            drop(origin_guard);
+            return Err(e);
+        }
+    }
+    drop(origin_guard);
+    Ok(())
 }
 
 fn run(
-    prefetched: Option<(String, Vec<Offer>)>,
+    handoff_origin: Option<(u32, u64)>,
     initial_uri: Option<(String, unpm_engine::ipc::UnpmUri)>,
 ) -> Result<()> {
     let dir = manager::launcher()?.parent().unwrap().to_owned();
@@ -2268,7 +2436,7 @@ fn run(
     }
     let mut app = App::new(
         proxy,
-        prefetched,
+        handoff_origin,
         initial_uri.map(|(_, u)| u),
         ipc_blocked,
     )?;
@@ -2283,6 +2451,7 @@ fn run(
 mod service_gui;
 fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let review_handoff = validate_review_or_notify_args(&args);
     if manager::bootstrap(&args)? {
         return Ok(());
     }
@@ -2441,11 +2610,13 @@ fn entry() -> Result<()> {
         let parsed = unpm_engine::ipc::parse_unpm_uri(&raw)?;
         return run(None, Some((raw, parsed)));
     }
-    if args.first().map(String::as_str) == Some("--notify-if-available") {
-        if let Some(prefetched) = check_notify_offers() {
-            return run(Some(prefetched), None);
-        }
-        return Ok(());
+    if let Some(flag) = args.first().map(String::as_str)
+        && matches!(flag, "--notify-if-available" | "--notify-popup")
+    {
+        return run_notify_host(&base, flag == "--notify-popup");
+    }
+    if let Some(handoff) = review_handoff {
+        return run(handoff, None);
     }
     if let Some(flag) = std::env::args().nth(1)
         && matches!(flag.as_str(), "--agent-gui" | "--agent-login")
@@ -2481,9 +2652,9 @@ fn main() {
     if let Err(e) = entry() {
         if std::env::args()
             .nth(1)
-            .is_some_and(|a| a == "--notify-if-available")
+            .is_some_and(|a| matches!(a.as_str(), "--notify-if-available" | "--notify-popup"))
         {
-            return;
+            std::process::exit(1);
         }
         if std::env::args()
             .nth(1)
@@ -2492,14 +2663,6 @@ fn main() {
             eprintln!("{e:#}");
             std::process::exit(1)
         }
-        let msg: Vec<_> = format!("{e:#}\0").encode_utf16().collect();
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                std::ptr::null_mut(),
-                msg.as_ptr(),
-                std::ptr::null(),
-                16,
-            );
-        }
+        show_error_dialog(&e);
     }
 }
