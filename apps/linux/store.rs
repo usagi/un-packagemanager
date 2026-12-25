@@ -39,6 +39,16 @@ impl LinuxOffer {
     pub fn megabytes(&self) -> f64 {
         self.size as f64 / 1_048_576.0
     }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn product(&self) -> &str {
+        &self.spec.id
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
 }
 
 #[derive(Deserialize)]
@@ -399,6 +409,37 @@ impl LinuxCatalogStore {
         f.as_file().sync_all()?;
         f.persist(self.cache_dir.join("index.json"))?;
         Ok(accepted)
+    }
+
+    /// The list was fetched recently enough to skip the network.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn fresh(&self) -> bool {
+        self.cache_dir
+            .join("index.json")
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(86_400)))
+    }
+
+    /// A listed picture, checked against its digest and kept for the next start.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn image(&self, e: &Entry, m: &data::Media) -> Result<Vec<u8>> {
+        let path = self.cache_dir.join(format!("{}.png", m.sha256));
+        if let Ok(b) = bounded(&path, data::MAX_IMAGE)
+            && m.verify(&b).is_ok()
+        {
+            return Ok(b);
+        }
+        let b = http_get(
+            &format!("https://raw.githubusercontent.com/{}/HEAD/{}", e.repo, m.path),
+            data::MAX_IMAGE,
+            0,
+        )?;
+        m.verify(&b)?;
+        let mut f = tempfile::NamedTempFile::new_in(&self.cache_dir)?;
+        f.write_all(&b)?;
+        f.persist(&path)?;
+        Ok(b)
     }
 
     pub fn spec_and_min_unpm(&self, id: &str) -> Result<(String, LinuxSpec, Option<Version>)> {

@@ -53,7 +53,7 @@ impl Sheet<'_> {
         }
         let y = plan.act_y;
         let service = LaunchMode::for_product(&r.product) != LaunchMode::Application;
-        let launchable = a.origin.is_none() && !service && r.problem.is_none();
+        let launchable = !a.opened_by_app() && !service && r.problem.is_none();
         if a.busy {
             self.next_step(a, &plan);
         } else if let Some(o) = &offer {
@@ -80,7 +80,7 @@ impl Sheet<'_> {
 
     /// What one version means for this app, from `y` down to `end`.
     #[allow(clippy::too_many_arguments)]
-    fn about(&mut self, a: &App, r: &crate::Install, offer: Option<&Offer>, x: f32, y: f32, w: f32, end: f32) {
+    fn about(&mut self, a: &App, r: &home::Row, offer: Option<&Offer>, x: f32, y: f32, w: f32, end: f32) {
         self.tile_icon(a, &r.product, x, y, 54., 255);
         self.txt(x + 68., y + 2., w - 68., 19., 1, TEXT, &a.app_name(r));
         let line = match offer {
@@ -333,14 +333,13 @@ impl Sheet<'_> {
 
     /// A question about one folder: add, install, migrate or remove.
     pub(super) fn confirm(&mut self, a: &App, task: &Pending) {
-        use un_packagemanager::catalog::PostProcessMode;
         let (w, h) = (self.w, self.h);
         let small = h < 620.;
         let cw = (w - MARGIN * 2.).min(680.);
         let x = (w - cw) * 0.5;
         self.brand(MARGIN, 11., false);
         let (id, version) = match &task.intent {
-            Intent::New(o) | Intent::Migrate(o) => (o.policy.id.as_str(), &o.version),
+            Intent::New(o) | Intent::Migrate(o) => (o.product(), &o.version),
             Intent::Register(m) => (m.id.as_str(), &m.version),
             Intent::Forget(e) => (e.product.as_str(), &e.version),
         };
@@ -380,12 +379,13 @@ impl Sheet<'_> {
         self.line(x, y, cw, LINE);
         self.txt(x, y + 12., cw, 13., 1, DIM, msg(Msg::HomePlace));
         let new = matches!(task.intent, Intent::New(_));
-        if new {
+        let new_folder = new && FOLDER_DIALOG;
+        if new_folder {
             let t = msg(Msg::PageOtherFolder);
             let bw = self.chip_width(t);
             self.chip(ChangeFolder, x + cw - bw, y + 8., bw, t, &a.gate_state(ChangeFolder));
         }
-        let room = if new { cw - self.chip_width(msg(Msg::PageOtherFolder)) - 20. } else { cw };
+        let room = if new_folder { cw - self.chip_width(msg(Msg::PageOtherFolder)) - 20. } else { cw };
         let path = display(&task.path);
         let parts = self
             .canvas(0)
@@ -502,7 +502,7 @@ impl Sheet<'_> {
     }
 
     /// Everything a declared first-run action would do, before the user allows it.
-    pub(super) fn first_run(&mut self, a: &App, fr: &FirstRunPrompt, item: &un_packagemanager::first_run::PreparedFirstRun) {
+    pub(super) fn first_run(&mut self, a: &App, fr: &FirstRunPrompt, item: &PreparedFirstRun) {
         let (w, h) = (self.w, self.h);
         let cw = (w - MARGIN * 2.).min(860.);
         let cx = (w - cw) * 0.5;
@@ -574,7 +574,7 @@ impl Sheet<'_> {
             }
             logical_lines.push("--- END SCRIPT ---".to_owned());
         } else {
-            logical_lines.push("(binary executable — MZ header & full SHA-256 verified)".into());
+            logical_lines.push("(binary executable — header & full SHA-256 verified)".into());
         }
         // R2-01 / R2-04 / R3-07: font-measured wrap with zero ellipsis truncation; block Run if layout fails.
         let mut layout_ok = true;
@@ -652,8 +652,8 @@ impl Sheet<'_> {
     }
 }
 
-fn accept_label(a: &App, r: &crate::Install, o: &Offer) -> String {
-    let restart = a.origin.as_ref().is_some_and(|p| p.running());
+fn accept_label(a: &App, r: &home::Row, o: &Offer) -> String {
+    let restart = a.will_restart();
     let key = match (o.version < r.version, restart) {
         (false, false) => Msg::PageUpdateTo,
         (false, true) => Msg::PageUpdateRestart,
@@ -663,20 +663,22 @@ fn accept_label(a: &App, r: &crate::Install, o: &Offer) -> String {
     format(key, &[("version", &o.version.to_string())])
 }
 /// What happens to the running app, when that matters for the next step.
-fn close_note(a: &App, r: &crate::Install) -> Option<String> {
+fn close_note(a: &App, r: &home::Row) -> Option<String> {
     let name = a.app_name(r);
     let key = if LaunchMode::for_product(&r.product) == LaunchMode::AgentLink {
         if !r.in_use {
             return None;
         }
         return Some(msg(Msg::ViewPauseIntakeAndStopTheService).to_owned());
-    } else if a.origin.as_ref().is_some_and(|p| p.running()) {
+    } else if a.will_restart() {
         if r.product == portable::PRODUCT {
             return Some(msg(Msg::ViewCloseTheGameUnpmWillAsk).to_owned());
         }
         Msg::PageWillRestart
     } else if !r.in_use {
         return None;
+    } else if UPDATES_WHILE_OPEN {
+        Msg::PageReopenNote
     } else if a.bundled.is_some() {
         Msg::PageCloseFirst
     } else {

@@ -1,6 +1,6 @@
 //! Drawing of the apps page, the history and the settings.
 use super::*;
-use crate::home::{Pick, Step};
+use super::home::{Pick, Step};
 use crate::language::{Msg, format, msg};
 use crate::notify_shell::changes;
 use std::sync::OnceLock;
@@ -389,7 +389,8 @@ impl Sheet<'_> {
         let open: Vec<_> = arrived.iter().filter(|r| r.in_use).map(|r| a.app_name(r)).collect();
         if !open.is_empty() {
             note.push_str(if language::japanese() { "" } else { " " });
-            note.push_str(&format(Msg::HomeInUseNote, &[("name", &open.join(", "))]));
+            let key = if UPDATES_WHILE_OPEN { Msg::PageReopenNote } else { Msg::HomeInUseNote };
+            note.push_str(&format(key, &[("name", &open.join(", "))]));
         }
         self.mid(plan.cx, note_y, plan.width, 13., 0, DIM, &note);
     }
@@ -715,17 +716,25 @@ impl Sheet<'_> {
             None if a.feed_state_for(manager::ID) == FeedState::Failed => format!("{now}  {}", msg(Msg::HomeOffline)),
             None => format!("{now}  {}", a.status_for(manager::ID)),
         };
+        let menu = if cfg!(target_os = "linux") {
+            (Msg::PageMenuText, Msg::PageMenuDone)
+        } else {
+            (Msg::HomeSetStartText, Msg::HomeSetStartDone)
+        };
         let rows: [(&str, String, Option<(Act, &str)>); 4] = [
             (msg(Msg::HomeSetLanguage), String::new(), Some((Act::Language, language::label()))),
             (msg(Msg::HomeSetUnpm), version, next.is_some().then(|| (Act::ManagerUpdate, msg(Msg::HomeSetUnpmUpdate)))),
             (
-                msg(Msg::HomeSetStart),
-                msg(if a.self_installed { Msg::HomeSetStartDone } else { Msg::HomeSetStartText }).into(),
+                msg(if cfg!(target_os = "linux") { Msg::PageMenu } else { Msg::HomeSetStart }),
+                msg(if a.self_installed { menu.1 } else { menu.0 }).into(),
                 (!a.self_installed).then(|| (Act::SelfInstall, msg(Msg::HomeSetStartButton))),
             ),
             (msg(Msg::HomeSetFolder), msg(Msg::HomeSetFolderText).into(), Some((Act::Register, msg(Msg::HomeSetFolderButton)))),
         ];
         for (name, text, act) in rows {
+            if !FOLDER_DIALOG && act.is_some_and(|(act, _)| act == Act::Register) {
+                continue;
+            }
             self.line(MARGIN, y, w, LINE);
             let mut room = w;
             if let Some((act, t)) = act {

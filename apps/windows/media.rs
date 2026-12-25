@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::HashMap;
-use un_packagemanager::{catalog::Entry as Listing, store::Store};
 use unuit_ui::software::Canvas;
 
 pub struct Bitmap {

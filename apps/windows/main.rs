@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use un_packagemanager::catalog::LaunchMode;
+use un_packagemanager::catalog::{Entry as Listing, LaunchMode, PostProcess, PostProcessMode};
+use un_packagemanager::first_run::PreparedFirstRun;
+use un_packagemanager::post_process::PostProcessChoice;
+use un_packagemanager::store::Store;
 use un_packagemanager::channels::{self, Channel};
 use un_packagemanager::language;
 use un_packagemanager::portable::{self, Manifest, Offer, Source};
@@ -32,16 +35,16 @@ mod folder;
 #[path = "center/origin_windows.rs"]
 mod origin;
 include!("placement.rs");
+include!("ui.rs");
 mod home;
 mod media;
-// Linux uses all of it; here the window is drawn by `paint::popup`.
-#[allow(dead_code)]
+mod update;
+use update::*;
 mod notify_shell;
 mod paint;
 use paint::*;
 use unpm_engine::feed::{FeedState, ProductFeed as EngineProductFeed, apply_product_feed};
 use unpm_engine::sanitize::https_url_ok;
-type ProductFeed = EngineProductFeed<Offer>;
 fn open_https_url(url: &str) -> Result<()> {
     ensure!(https_url_ok(url), "invalid HTTPS URL");
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SHOW_WINDOW_CMD};
@@ -52,93 +55,49 @@ fn open_https_url(url: &str) -> Result<()> {
     ensure!((ret.0 as isize) > 32, "failed to open browser");
     Ok(())
 }
-const HISTORY_CAP: usize = 32;
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Page {
-    Home,
-    Log,
-    Settings,
-    Update,
+/// What only Windows needs.
+struct Os {
+    /// The running app that opened this window.
+    origin: Option<Arc<origin::Origin>>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum UpdateTab {
-    /// The first page of the bundled window.
-    Overview,
-    Versions,
-    ReleaseNotes,
+type FirstRunJob = Box<dyn FnOnce() -> Result<un_packagemanager::first_run::FirstRunOutcome> + Send>;
+/// A folder can be chosen in a dialog.
+const FOLDER_DIALOG: bool = true;
+/// An open program cannot be replaced; its update waits.
+const UPDATES_WHILE_OPEN: bool = false;
+/// The folder name of a product that runs on this system.
+fn product_folder(p: &un_packagemanager::catalog::Product) -> Option<&str> {
+    p.platform.windows.as_ref().map(|w| w.directory.as_str())
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Act {
-    Language,
-    Home,
-    Log,
-    Settings,
-    Shelf(home::Pick),
-    Gift(u32),
-    MoreShelf,
-    UpdateAll,
-    UpdateOne(u32),
-    StopBatch,
-    CloseBatch,
-    Adopt(usize),
-    Search,
-    Clear,
-    Launch(u32),
-    Review(u32),
-    Accept(u32),
-    Ack,
-    Back,
-    Reload,
-    SetChannel(Channel),
-    Copy,
-    Register,
-    ChangeFolder,
-    Forget(u32),
-    PathPage(usize),
-    Confirm,
-    Cancel,
-    OpenFolder(u32),
-    OpenReleaseNotes,
-    OpenVersionPicker,
-    SelectVersion(usize),
-    OpenUrlReleases,
-    OpenUrlHomepage,
-    CancelTransfer,
-    TogglePostProcess(u8),
-    ToggleRemoveOption(u8),
-    FirstRunToggleConsent,
-    FirstRunRun,
-    FirstRunSkip,
-    FirstRunDismiss,
-    OpenFirstRunReview(u32),
-    OpenDeferredUri,
-    DismissDeferredUri,
-    SelfInstall,
-    Install,
-    Photo,
-    ManagerUpdate,
+fn start_app(r: &Install) -> Result<()> {
+    validate(r)?.verify(&r.path)?;
+    launch(&r.path)
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ActionOrigin {
-    Install,
-    Update,
-    FirstRun,
-    Other,
+fn open_folder(path: &Path) -> Result<()> {
+    std::process::Command::new("explorer.exe").arg(path).spawn()?;
+    Ok(())
 }
-enum Completion {
-    Wake,
-    OpenUri(unpm_engine::ipc::UnpmUri),
-    SelfUpdated(semver::Version),
-    Manager(u64, Result<Option<manager::Asset>, String>),
-    Switched(Result<(), String>),
-    Catalog(Result<Vec<un_packagemanager::catalog::Entry>, String>, bool),
-    Images(u64, String, media::Art, Option<String>),
-    Icon(String, String, media::Bitmap),
-    Job(u64, usize, home::Step),
-    BatchEnd(u64),
-    Action(ActionOrigin, std::result::Result<(String, Option<u32>), String>),
-    Progress(portable::TransferProgress),
-    ProductFeed(String, u64, std::result::Result<Vec<Offer>, String>),
+fn clipboard_text() -> Result<String> {
+    clipboard::read()
+}
+fn window_attributes() -> winit::window::WindowAttributes {
+    use winit::platform::windows::WindowAttributesExtWindows;
+    paint::branded_window().with_drag_and_drop(false)
+}
+fn raise(w: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(h) = w.window_handle()
+        && let RawWindowHandle::Win32(win32) = h.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        }
+    }
 }
 fn verify_offer(src: &Source, expected: &Offer) -> Result<()> {
     ensure!(
@@ -167,83 +126,6 @@ fn source() -> Result<Source> {
     }
     #[cfg(not(feature = "rehearsal"))]
     Ok(Source::Github)
-}
-struct App {
-    win: Option<Arc<Window>>,
-    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-    fonts: Option<[Fonts; 4]>,
-    page: Page,
-    base: PathBuf,
-    pending: Option<Pending>,
-    install_channel: Channel,
-    manual: Option<usize>,
-    source: Source,
-    rows: Vec<Install>,
-    selected: Option<u32>,
-    feeds: std::collections::HashMap<String, ProductFeed>,
-    shelf: media::Shelf,
-    feed_id: String,
-    runtime: Option<manager::Asset>,
-    cached_runtime: Option<semver::Version>,
-    manager_seq: u64,
-    manager_fetching: bool,
-    manager_error: Option<String>,
-    art_seq: u64,
-    product: usize,
-    query: Field,
-    ack: bool,
-    busy: bool,
-    done: bool,
-    notice: String,
-    history: std::collections::VecDeque<String>,
-    origin: Option<Arc<origin::Origin>>,
-    bundled: Option<PathBuf>,
-    update_tab: UpdateTab,
-    notes_scroll: usize,
-    picker_scroll: usize,
-    picker_rows: usize,
-    /// Where the full notes were opened from.
-    notes_from: (Page, UpdateTab),
-    progress: Option<portable::TransferProgress>,
-    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    photo: bool,
-    pick: home::Pick,
-    /// The user chose something, so new arrivals no longer move the choice.
-    picked: bool,
-    found: Vec<home::Found>,
-    batch: Option<home::Batch>,
-    batch_seq: u64,
-    checked_at: Option<std::time::Instant>,
-    shelf_first: usize,
-    backdrop: Option<Backdrop>,
-    win_w: f32,
-    win_h: f32,
-    pos: (f32, f32),
-    scale: f32,
-    offset: (f32, f32),
-    regions: Vec<(Act, Bounds)>,
-    pressed: Option<Act>,
-    focus: Option<Act>,
-    mods: ModifiersState,
-    proxy: winit::event_loop::EventLoopProxy<Completion>,
-    skip_enter: bool,
-    deferred_uris: unpm_engine::ipc::DeferredUriQueue,
-    pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
-    ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
-    self_installed: bool,
-    first_run_prompt: Option<FirstRunPrompt>,
-}
-/// The still part of a page: size, row length and whether the box is open.
-type Backdrop = ((usize, usize, Option<bool>, bool), Vec<u32>);
-struct FirstRunPrompt {
-    placement_id: u32,
-    root: PathBuf,
-    manifest: Manifest,
-    items: Vec<un_packagemanager::first_run::PreparedFirstRun>,
-    idx: usize,
-    consented: bool,
-    scroll: std::cell::Cell<usize>,
-    max_scroll: std::cell::Cell<usize>,
 }
 #[cfg(feature = "rehearsal")]
 fn trial_config(root: &Path) -> Result<()> {
@@ -363,35 +245,7 @@ impl App {
         } else {
             None
         };
-        let mut h = Self {
-            win: None,
-            surface: None,
-            fonts: Some(fonts),
-            page: if bundled { Page::Update } else { Page::Home },
-            base,
-            pending: None,
-            install_channel: Channel::Stable,
-            manual: None,
-            source,
-            rows: vec![],
-            selected: id,
-            feeds: std::collections::HashMap::new(),
-            product: 0,
-            shelf: Default::default(),
-            feed_id: String::new(),
-            runtime: None,
-            cached_runtime: manager::ready().unwrap_or_default(),
-            manager_seq: 0,
-            manager_fetching: false,
-            manager_error: None,
-            art_seq: 0,
-            query: Field::default(),
-            ack: false,
-            busy: false,
-            done: false,
-            notice: recovery_notes.join(" / "),
-            history: recovery_notes.into_iter().filter(|s| !s.is_empty()).collect(),
-            origin: if bundled {
+        let origin = if bundled {
                 let exe_name = Manifest::load(&dir)?.executable()?;
                 handoff_origin
                     .or_else(manager::origin_hint)
@@ -400,41 +254,19 @@ impl App {
                     .map(Arc::new)
             } else {
                 None
-            },
-            bundled: bundled.then(|| dir.canonicalize()).transpose()?,
-            update_tab: UpdateTab::Overview,
-            notes_scroll: 0,
-            picker_scroll: 0,
-            picker_rows: 1,
-            notes_from: (Page::Home, UpdateTab::Overview),
-            progress: None,
-            cancel_flag: None,
-            photo: false,
-            pick: home::Pick::App(0),
-            picked: false,
-            found: vec![],
-            batch: None,
-            batch_seq: 0,
-            checked_at: None,
-            shelf_first: 0,
-            backdrop: None,
-            win_w: W,
-            win_h: H,
-            pos: (-1., -1.),
-            scale: 1.,
-            offset: (0., 0.),
-            regions: vec![],
-            pressed: None,
-            focus: None,
-            mods: ModifiersState::empty(),
-            proxy,
-            skip_enter: false,
-            deferred_uris: unpm_engine::ipc::DeferredUriQueue::default(),
-            pending_open_uri: initial_uri,
+            };
+        let bundled_root = bundled.then(|| dir.canonicalize()).transpose()?;
+        let mut h = Self::with(proxy, Setup {
+            os: Os { origin },
+            base,
+            source,
+            fonts,
+            bundled: bundled_root,
+            selected: id,
+            notes: recovery_notes,
+            initial_uri,
             ipc_blocked,
-            self_installed: false,
-            first_run_prompt: None,
-        };
+        });
         h.self_installed = un_packagemanager::self_install::is_healthy_installed(&h.base);
         h.reload()?;
         h.sync_catalog(false)?;
@@ -452,153 +284,6 @@ impl App {
             });
         }
         Ok(h)
-    }
-    fn shrink_font_scratch(&mut self) {
-        if let Some(fonts) = &mut self.fonts {
-            for f in fonts.iter_mut() {
-                f.shrink_scratch();
-            }
-        }
-    }
-    fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
-        let id = uri.product_id();
-        self.photo = false;
-        self.shrink_font_scratch();
-        if id == manager::ID {
-            self.page = Page::Settings;
-        } else if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
-            self.page = Page::Home;
-            self.update_tab = UpdateTab::Overview;
-            self.query.clear();
-            self.picked = true;
-            let row = self.rows.iter().find(|r| r.product == id).map(|r| r.id);
-            let pick = row.map_or(home::Pick::New(pos), home::Pick::App);
-            if let Err(e) = self.choose_pick(pick) {
-                self.record_notice(format!("{e:#}"));
-            }
-        } else {
-            self.record_notice(crate::language::format(
-                crate::language::Msg::ManagerUriProductNotFound,
-                &[("id", id)],
-            ));
-        }
-    }
-    fn offers_for_product(&self, id: &str) -> &[Offer] {
-        self.feeds.get(id).map_or(&[], |f| f.offers.as_slice())
-    }
-    fn recompute_row_updates(&mut self, pid: &str) {
-        let (state, offers) = match self.feeds.get(pid) {
-            Some(f) => (f.state, f.offers.as_slice()),
-            None => (FeedState::Unverified, &[][..]),
-        };
-        for r in &mut self.rows {
-            if r.product == pid {
-                r.update = state == FeedState::Ready
-                    && r.problem.is_none()
-                    && channels::candidate(offers, Some(&r.version), r.channel).is_some();
-            }
-        }
-    }
-    fn refresh(&mut self) -> Result<()> {
-        let id = if self.on_new() {
-            self.catalog_id().to_owned()
-        } else {
-            self.row()
-                .map(|r| r.product.clone())
-                .unwrap_or_else(|| portable::PRODUCT.to_owned())
-        };
-        self.feed_for(id)
-    }
-    fn refresh_all_library_feeds(&mut self, force: bool) -> Result<()> {
-        let mut queue = Vec::new();
-        let mut queued_ids = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for r in &self.rows {
-            if r.problem.is_some() || !seen.insert(r.product.clone()) {
-                continue;
-            }
-            if !force
-                && matches!(
-                    self.feed_state_for(&r.product),
-                    FeedState::Ready | FeedState::Checking
-                )
-            {
-                continue;
-            }
-            if self.feed_state_for(&r.product) == FeedState::Checking {
-                continue;
-            }
-            let entry = self.feeds.entry(r.product.clone()).or_default();
-            entry.seq += 1;
-            entry.state = FeedState::Checking;
-            entry.error = None;
-            queue.push((r.product.clone(), entry.seq));
-            queued_ids.push(r.product.clone());
-            if self.row().is_some_and(|sel| sel.product == r.product) {
-                self.manual = None;
-                self.ack = false;
-            }
-        }
-        for pid in queued_ids {
-            self.recompute_row_updates(&pid);
-        }
-        if queue.is_empty() {
-            return Ok(());
-        }
-        let workers = queue.len().min(4);
-        let shared = Arc::new(std::sync::Mutex::new(queue));
-        for _ in 0..workers {
-            let shared = shared.clone();
-            let src = self.source.clone();
-            let proxy = self.proxy.clone();
-            std::thread::Builder::new().spawn(move || {
-                loop {
-                    let next = shared.lock().ok().and_then(|mut q| q.pop());
-                    let Some((pid, seq)) = next else { break };
-                    let res = src.offers_for(&pid).map_err(|e| format!("{e:#}"));
-                    let _ = proxy.send_event(Completion::ProductFeed(pid, seq, res));
-                }
-            })?;
-        }
-        Ok(())
-    }
-    fn feed_for(&mut self, id: String) -> Result<()> {
-        if id.is_empty() {
-            return Ok(());
-        }
-        self.feed_id = id.clone();
-        let src = self.source.clone();
-        let proxy = self.proxy.clone();
-        if id == manager::ID {
-            self.runtime = None;
-            self.cached_runtime = manager::ready()?;
-            self.manager_seq += 1;
-            let seq = self.manager_seq;
-            self.manager_fetching = true;
-            self.manager_error = None;
-            let offline = self.cached_runtime.is_some();
-            std::thread::Builder::new().spawn(move || {
-                let result = if offline { Ok(None) } else { manager::latest() };
-                let _ = proxy.send_event(Completion::Manager(
-                    seq,
-                    result.map_err(|e| format!("{e:#}")),
-                ));
-            })?;
-            return Ok(());
-        }
-        let entry = self.feeds.entry(id.clone()).or_default();
-        entry.seq += 1;
-        entry.state = FeedState::Checking;
-        entry.error = None;
-        let seq = entry.seq;
-        self.manual = None;
-        self.ack = false;
-        self.recompute_row_updates(&id);
-        std::thread::Builder::new().spawn(move || {
-            let res = src.offers_for(&id).map_err(|e| format!("{e:#}"));
-            let _ = proxy.send_event(Completion::ProductFeed(id, seq, res));
-        })?;
-        Ok(())
     }
     fn read_install(&self, entry: Entry) -> Install {
         let check = (|| -> Result<_> {
@@ -632,7 +317,7 @@ impl App {
         )
         .map(|v| v.len())
         .map_err(|e| format!("{e:#}"));
-        let in_use = manifest.as_ref().is_some_and(|m| home::in_use(&entry.path, m));
+        let in_use = manifest.as_ref().is_some_and(|m| in_use(&entry.path, m));
         Install {
             name: label(&entry.path),
             entry,
@@ -644,1078 +329,128 @@ impl App {
             first_run_attention,
         }
     }
-    fn reload(&mut self) -> Result<()> {
-        // Folders change under a running batch; it reports each finished app itself.
-        if self.batch_running() {
-            return Ok(());
-        }
-        let mut rows = vec![];
-        for entry in Index::load(&self.base)?.entries {
-            if self
-                .bundled
-                .as_ref()
-                .is_some_and(|root| root != &entry.path)
-            {
-                continue;
-            }
-            rows.push(self.read_install(entry));
-        }
-        if self.bundled.is_some() {
-            ensure!(
-                rows.len() == 1,
-                crate::language::msg(
-                    crate::language::Msg::ManagerThisInstallationWasRemovedFromThe
-                )
+    fn registrations(&self) -> Result<Vec<Entry>> {
+        Ok(Index::load(&self.base)?.entries)
+    }
+    fn still_registered(&self, r: &Install) -> Result<bool> {
+        Ok(Index::load(&self.base)?.entries.iter().any(|e| e.id == r.id
+            && e.product == r.product
+            && e.path == r.path
+            && e.version == r.version
+            && e.digest == r.digest))
+    }
+    fn save_channel(&self, r: &Install, channel: Channel) -> Result<()> {
+        channels::save(&r.path, channel)
+    }
+    /// The app that opened this window is running and will be closed and started again.
+    fn will_restart(&self) -> bool {
+        self.os.origin.as_ref().is_some_and(|p| p.running())
+    }
+    fn opened_by_app(&self) -> bool {
+        self.os.origin.is_some()
+    }
+    fn updater(&self) -> home::Updater {
+        let (base, src) = (self.base.clone(), self.source.clone());
+        Box::new(move |r, offer, cancel, tell| update_one(&base, &src, r, offer, None, cancel, tell).map(|_| ()))
+    }
+    fn accept_bundled(&mut self, _: u32) -> Result<()> {
+        let r = self
+            .row()
+            .context(crate::language::msg(
+                crate::language::Msg::ManagerNoInstallation,
+            ))?
+            .clone();
+        let offer = self
+            .candidate()
+            .context(crate::language::msg(
+                crate::language::Msg::ManagerNoVersionToSelect,
+            ))?
+            .clone();
+        let src = self.source.clone();
+        let origin = self.os.origin.clone();
+        ensure!(
+            origin.is_none()
+                || LaunchMode::for_product(&r.product) == LaunchMode::Application,
+            crate::language::msg(crate::language::Msg::ManagerStopTheServiceAndUpdateFrom)
+        );
+        if let Some(entry) = self.shelf.entries.iter().find(|e| e.product.id == r.product) {
+            unpm_engine::first_run::check_min_unpm(
+                entry.product.min_unpm().as_ref(),
+                &manager::current(),
             )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
-        // A filtered result may disappear after the version changes. Never slide a
-        // confirmation to the next hit or to a reused numeric ID.
-        if self.page == Page::Update {
-            let fixed = self
-                .bundled
-                .as_ref()
-                .or_else(|| self.row().map(|r| &r.path))
-                .context(crate::language::msg(
-                    crate::language::Msg::ManagerSelectAnInstallationAgain,
-                ))?;
-            let row = rows
-                .iter()
-                .find(|r| &r.path == fixed)
-                .context(crate::language::msg(
-                    crate::language::Msg::ManagerRegistrationRemovedSelectAnotherInstallation,
-                ))?;
-            self.selected = Some(row.id);
-            self.rows = rows;
-        } else {
-            self.rows = rows;
-            let known: Vec<_> = self.rows.iter().map(|r| r.path.as_path()).collect();
-            if self.bundled.is_none() {
-                self.found = home::discover(&self.default_install_root(), &known);
-            }
-            self.sync();
-            self.sync_pick();
+        let base = self.base.clone();
+        let rid = r.id;
+
+        self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
+            let closed = update_one(&base, &src, &r, &offer, origin, cancel, on_progress)?;
+            Ok((
+                if closed {
+                    crate::language::msg(crate::language::Msg::ManagerUpdatedLaunchRequested)
+                } else {
+                    crate::language::msg(crate::language::Msg::ManagerUpdatedFilesVerified)
+                }
+                .into(),
+                Some(rid),
+            ))
+        })?;
+        Ok(())
+    }
+    fn copy_text(&self, text: &str) -> Result<()> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let RawWindowHandle::Win32(h) = self.win.as_ref().context("window")?.window_handle()?.as_raw() {
+            clipboard::write(h.hwnd.get() as _, text)?
         }
         Ok(())
     }
-    fn install_offer(&self) -> Option<&Offer> {
-        let id = self.catalog_id();
-        let offers = self.offers_for_product(id);
-        offers.get(channels::candidate(offers, None, self.install_channel)?)
+    fn change_folder(&mut self) -> Result<()> {
+        let dir = self.current().and_then(|e| product_folder(&e.product)).unwrap_or("").to_owned();
+        let initial = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.path.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.default_install_root());
+        if let Some(path) = folder::choose(self.win.as_ref().unwrap(), false, &dir, Some(initial.as_path()))? {
+            self.choose(path, false)?
+        }
+        Ok(())
     }
-    fn push_history(&mut self, msg: &str) {
-        let trimmed = msg.trim();
-        if trimmed.is_empty() {
-            return;
+    fn register_folder(&mut self) -> Result<()> {
+        let apps = self.default_install_root();
+        let initial = if apps.is_dir() { Some(apps) } else { std::env::var_os("USERPROFILE").map(PathBuf::from) };
+        if let Some(path) = folder::choose(self.win.as_ref().unwrap(), true, "", initial.as_deref())? {
+            self.choose(path, true)?
         }
-        if self.history.back().is_some_and(|last| last == trimmed) {
-            return;
-        }
-        if self.history.len() >= HISTORY_CAP {
-            self.history.pop_front();
-        }
-        self.history.push_back(trimmed.to_owned());
+        Ok(())
     }
-    fn record_notice(&mut self, msg: impl Into<String>) {
-        let s = msg.into();
-        self.push_history(&s);
-        self.notice = s;
-    }
-    fn details_text(&self) -> String {
-        let mut sections = Vec::new();
-        if !self.notice.is_empty() {
-            sections.push(self.notice.clone());
-        }
-        if !self.history.is_empty() {
-            sections.push(format!(
-                "── {} ──",
-                crate::language::msg(crate::language::Msg::ViewRecentHistory)
-            ));
-            for item in self.history.iter().rev() {
-                sections.push(format!("• {item}"));
-            }
-        }
-        if sections.is_empty() {
-            crate::language::msg(crate::language::Msg::ViewNoHistoryYet).into()
+    fn install_unpm(&self) -> Result<String> {
+        let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;
+        let msg = crate::language::format(
+            crate::language::Msg::ViewSelfInstallDone,
+            &[("path", &display(&report.launcher_exe))],
+        );
+        Ok(if report.legacy_references.is_empty() {
+            msg
         } else {
-            sections.join("\n")
-        }
-    }
-    fn feed_state_for(&self, product_id: &str) -> FeedState {
-        if product_id == manager::ID {
-            if self.manager_fetching {
-                FeedState::Checking
-            } else if self.manager_error.is_some() {
-                FeedState::Failed
-            } else if self.manager_seq > 0 || self.cached_runtime.is_some() {
-                FeedState::Ready
-            } else {
-                FeedState::Unverified
-            }
-        } else {
-            self.feeds
-                .get(product_id)
-                .map_or(FeedState::Unverified, |f| f.state)
-        }
-    }
-    fn status_for(&self, product_id: &str) -> &'static str {
-        match self.feed_state_for(product_id) {
-            FeedState::Unverified => crate::language::msg(crate::language::Msg::ManagerUnverified),
-            FeedState::Checking => crate::language::msg(crate::language::Msg::ManagerChecking),
-            FeedState::Failed => crate::language::msg(crate::language::Msg::ManagerFetchFailed),
-            FeedState::Ready if self.offers_for_product(product_id).is_empty() => {
-                crate::language::msg(crate::language::Msg::ManagerNoRelease)
-            }
-            FeedState::Ready => crate::language::msg(crate::language::Msg::ManagerNone),
-        }
-    }
-    #[allow(dead_code)]
-    fn status(&self) -> &'static str {
-        let id = if self.on_new() {
-            self.catalog_id()
-        } else {
-            self.row().map_or(self.feed_id.as_str(), |r| r.product.as_str())
-        };
-        self.status_for(id)
-    }
-    fn gate_state(&self, act: Act) -> GateState {
-        use Act::*;
-        if act == CancelTransfer {
-            return if matches!(
-                self.progress,
-                Some(portable::TransferProgress::Downloading { .. })
-            ) {
-                GateState::Ready
-            } else {
-                GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ViewApplyingProgress).into(),
-                )
-            };
-        }
-        if self.busy {
-            return GateState::Running(
-                crate::language::msg(crate::language::Msg::ViewWorkingWait).into(),
-            );
-        }
-        if self.batch_blocks(act) {
-            return GateState::Running(
-                crate::language::msg(crate::language::Msg::HomeUpdating).into(),
-            );
-        }
-        match act {
-            Reload => {
-                let any_checking =
-                    self.shelf.loading || self.feeds.values().any(|f| f.state == FeedState::Checking);
-                if any_checking {
-                    GateState::Running(
-                        crate::language::msg(crate::language::Msg::ManagerChecking).into(),
-                    )
-                } else {
-                    GateState::Ready
-                }
-            }
-            ManagerUpdate => {
-                let has_offer = self.cached_runtime.is_some() || self.runtime.is_some();
-                if self.manager_fetching {
-                    GateState::Running(
-                        crate::language::msg(crate::language::Msg::ManagerChecking).into(),
-                    )
-                } else if self.page == Page::Settings && has_offer {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled(
-                        crate::language::msg(crate::language::Msg::ManagerNoNewerVersion).into(),
-                    )
-                }
-            }
-            Install => {
-                if self.feed_state_for(self.catalog_id()) == FeedState::Checking {
-                    GateState::Running(
-                        crate::language::msg(crate::language::Msg::ManagerChecking).into(),
-                    )
-                } else if self.install_offer().is_some() {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled(self.status_for(self.catalog_id()).into())
-                }
-            }
-            Accept(id) => {
-                if self.page != Page::Update || self.selected != Some(id) {
-                    GateState::Disabled(
-                        crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
-                    )
-                } else if self.candidate().is_none() {
-                    let prod = self.row().map_or("", |r| r.product.as_str());
-                    GateState::Disabled(self.status_for(prod).into())
-                } else if self.needs_ack() && !self.ack {
-                    GateState::Disabled(
-                        crate::language::msg(crate::language::Msg::ViewConfirmToEnable).into(),
-                    )
-                } else {
-                    GateState::Ready
-                }
-            }
-            Launch(id) => match self.rows.iter().find(|r| r.id == id) {
-                Some(r)
-                    if r.problem.is_none()
-                        && LaunchMode::for_product(&r.product) == LaunchMode::Application =>
-                {
-                    GateState::Ready
-                }
-                Some(r) if r.problem.is_some() => GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ViewInstallationUnavailable)
-                        .into(),
-                ),
-                Some(_) => GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ViewServiceUseDedicatedSettings)
-                        .into(),
-                ),
-                None => GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
-                ),
-            },
-            Review(id) | OpenFolder(id) => match self.rows.iter().find(|r| r.id == id) {
-                Some(r) if r.problem.is_none() => GateState::Ready,
-                Some(_) => GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ViewInstallationUnavailable)
-                        .into(),
-                ),
-                None => GateState::Disabled(
-                    crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
-                ),
-            },
-            OpenReleaseNotes => {
-                if self.candidate().is_some() {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled(
-                        crate::language::msg(crate::language::Msg::ManagerNoOtherVersionAvailable)
-                            .into(),
-                    )
-                }
-            }
-            OpenVersionPicker => {
-                let prod = self.row().map_or("", |r| r.product.as_str());
-                let offers = self.offers_for_product(prod);
-                let has_other = self
-                    .row()
-                    .is_some_and(|r| offers.iter().any(|o| o.version != r.version));
-                if self.feed_state_for(prod) == FeedState::Checking {
-                    GateState::Running(
-                        crate::language::msg(crate::language::Msg::ManagerChecking).into(),
-                    )
-                } else if has_other {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled(
-                        crate::language::msg(crate::language::Msg::ManagerNoOtherVersionAvailable)
-                            .into(),
-                    )
-                }
-            }
-            OpenUrlHomepage => {
-                if self
-                    .current()
-                    .and_then(|e| e.product.homepage.as_deref())
-                    .is_some_and(https_url_ok)
-                {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled("".into())
-                }
-            }
-            _ => GateState::Ready,
-        }
-    }
-    #[allow(dead_code)]
-    fn command_catalog(&self) -> CommandCatalog<Act, ()> {
-        let mut entries = vec![
-            CommandEntry::new(Act::Reload, "reload", ()),
-            CommandEntry::new(Act::ManagerUpdate, "manager-update", ()),
-            CommandEntry::new(Act::Install, "install", ()),
-            CommandEntry::new(Act::Back, "back", ()),
-        ];
-        if let Some(id) = self.selected {
-            entries.push(CommandEntry::new(Act::Accept(id), "accept", ()));
-            entries.push(CommandEntry::new(Act::Launch(id), "launch", ()));
-            entries.push(CommandEntry::new(Act::Review(id), "review", ()));
-        }
-        let mut cat = CommandCatalog::new(entries).expect("unique command ids");
-        cat.apply_gate(|id, _| self.gate_state(id));
-        cat
-    }
-    fn hits(&self) -> Vec<u32> {
-        let q = self.query.value().trim().to_lowercase();
-        self.rows
-            .iter()
-            .filter(|r| {
-                format!(
-                    "{} {} {} {} {} {}",
-                    display(&r.path),
-                    r.product,
-                    self.shelf.title(&r.product),
-                    r.name,
-                    r.version,
-                    if r.pinned {
-                        "お気に入り favorite"
-                    } else {
-                        ""
-                    }
-                )
-                .to_lowercase()
-                .contains(&q)
-            })
-            .map(|r| r.id)
-            .collect()
-    }
-    fn sync(&mut self) {
-        let ids = self.hits();
-        if !self.selected.is_some_and(|id| ids.contains(&id)) {
-            self.selected = ids.first().copied()
-        }
-    }
-    fn row(&self) -> Option<&Install> {
-        self.rows.iter().find(|r| Some(r.id) == self.selected)
-    }
-    fn candidate(&self) -> Option<&Offer> {
-        let r = self.row()?;
-        if r.problem.is_some() {
-            return None;
-        }
-        let feed = self.feeds.get(&r.product)?;
-        if feed.state != FeedState::Ready {
-            return None;
-        }
-        let index = self
-            .manual
-            .or_else(|| channels::candidate(&feed.offers, Some(&r.version), r.channel))?;
-        feed.offers.get(index).filter(|o| o.version != r.version)
-    }
-    fn target(&self) -> Option<Act> {
-        self.regions.iter().rev().find_map(|(a, b)| {
-            (self.pos.0 >= b.x
-                && self.pos.0 < b.x + b.w
-                && self.pos.1 >= b.y
-                && self.pos.1 < b.y + b.h)
-                .then_some(*a)
+            format!("{msg} ({} legacy shortcuts preserved)", report.legacy_references.len())
         })
     }
-    fn select(&mut self, id: u32) {
-        let Some(product) = self.rows.iter().find(|r| r.id == id).map(|r| r.product.clone()) else {
-            return;
-        };
-        if !self.hits().contains(&id) {
-            self.query.clear();
-            self.record_notice(crate::language::msg(
-                crate::language::Msg::ManagerSearchClearedToShowSelection,
-            ));
-        }
-        self.selected = Some(id);
-        self.feed_id = product.clone();
-        if self.page == Page::Home
-            && !self.busy
-            && self.feed_state_for(&product) == FeedState::Unverified
-        {
-            let _ = self.feed_for(product);
-        }
+    fn first_run_prepare(&self, r: &Install, m: &Manifest, is_update: bool) -> Result<Vec<PreparedFirstRun>> {
+        un_packagemanager::first_run::prepare_disclosures(&self.base, r.id, &r.path, m, is_update)
     }
-    fn activate(&mut self, el: &ActiveEventLoop, a: Act) -> Result<()> {
-        use Act::*;
-        if a == CancelTransfer {
-            if let Some(flag) = &self.cancel_flag {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            return Ok(());
-        }
-        if self.busy || self.query.composing() {
-            return Ok(());
-        }
-        if a == Language {
-            return Ok(language::cycle()?);
-        }
-        match self.gate_state(a) {
-            GateState::Ready => {}
-            GateState::Disabled(reason) | GateState::Running(reason) => {
-                self.record_notice(reason.into_owned());
-                return Ok(());
-            }
-        }
-        if a != Copy {
-            self.notice.clear()
-        }
-        if a != Search {
-            self.query.blur();
-        }
-        self.focus = None;
-        if matches!(a, Launch(_) | Review(_) | Accept(_) | SetChannel(_) if !self.on_new())
-        {
-            let r = self.row().context(crate::language::msg(
-                crate::language::Msg::ManagerNoInstallation,
-            ))?;
-            ensure!(
-                Index::load(&self.base)?.entries.iter().any(|e| e.id == r.id
-                    && e.product == r.product
-                    && e.path == r.path
-                    && e.version == r.version
-                    && e.digest == r.digest),
-                crate::language::msg(
-                    crate::language::Msg::ManagerRegistrationChangedRefreshAndTryAgain
-                )
-            );
-        }
-        match a {
-            Language => unreachable!(),
-            Home if self.bundled.is_some() => {
-                self.page = Page::Update;
-                self.update_tab = UpdateTab::Overview;
-                self.manual = None;
-            }
-            Home => {
-                self.page = Page::Home;
-                self.sync_pick();
-            }
-            Log => self.page = Page::Log,
-            Settings => {
-                self.page = Page::Settings;
-                if self.feed_state_for(manager::ID) == FeedState::Unverified {
-                    self.feed_for(manager::ID.to_owned())?;
-                }
-            }
-            Shelf(pick) => {
-                self.picked = true;
-                self.choose_pick(pick)?;
-            }
-            Gift(id) => {
-                self.picked = true;
-                self.choose_pick(home::Pick::App(id))?;
-            }
-            MoreShelf => self.shelf_first += 3,
-            UpdateAll => {
-                let ids: Vec<u32> = self.arrived().iter().map(|r| r.id).collect();
-                self.start_batch(&ids, None)?;
-            }
-            UpdateOne(id) => self.start_batch(&[id], None)?,
-            StopBatch => {
-                if let Some(b) = &self.batch {
-                    b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            CloseBatch => {
-                self.batch = None;
-                self.reload()?;
-            }
-            Adopt(i) => {
-                let path = self.found.get(i).map(|f| f.path.clone());
-                self.choose(path.context(crate::language::msg(crate::language::Msg::PlacementSelectAgain))?, true)?;
-            }
-            Clear => {
-                self.query.clear();
-                self.sync();
-                self.sync_pick();
-                self.focus = Some(Search)
-            }
-            Search => self.focus = Some(Search),
-            Reload => {
-                if self.page == Page::Home {
-                    self.sync_catalog(true)?;
-                    self.refresh_all_library_feeds(true)?;
-                    if self.on_new() {
-                        self.refresh()?;
-                    }
-                } else {
-                    self.refresh()?;
-                }
-                self.reload()?;
-                self.done = false;
-            }
-            SetChannel(c) => {
-                if self.on_new() {
-                    self.install_channel = c
-                } else {
-                    let r = self.row().context(crate::language::msg(
-                        crate::language::Msg::ManagerNoInstallation,
-                    ))?;
-                    validate(r)?;
-                    channels::save(&r.path, c)?;
-                    self.reload()?;
-                }
-                self.manual = None;
-                self.ack = false;
-                self.done = false;
-            }
-            OpenReleaseNotes => {
-                self.notes_scroll = 0;
-                self.notes_from = (self.page, self.update_tab);
-                self.page = Page::Update;
-                self.update_tab = UpdateTab::ReleaseNotes;
-            }
-            OpenVersionPicker => {
-                self.page = Page::Update;
-                self.picker_scroll = 0;
-                self.update_tab = UpdateTab::Versions;
-            }
-            SelectVersion(idx) => {
-                let prod = self
-                    .row()
-                    .map(|r| (r.product.clone(), r.version.clone()));
-                if let Some((pid, cur_ver)) = prod
-                    && let Some(o) = self.offers_for_product(&pid).get(idx)
-                    && o.version != cur_ver
-                {
-                    self.manual = Some(idx);
-                    self.ack = false;
-                    self.done = false;
-                }
-            }
-            OpenUrlReleases => {
-                let url = if self.on_new() {
-                    self.current().map(|e| format!("https://github.com/{}/releases", e.repo))
-                } else if let Some(r) = self.row() {
-                    let repo = self
-                        .candidate()
-                        .map(|o| o.policy.repo.clone())
-                        .or_else(|| {
-                            self.shelf
-                                .entries
-                                .iter()
-                                .find(|e| e.product.id == r.product)
-                                .map(|e| e.repo.clone())
-                        });
-                    repo.map(|repo| {
-                        if let Some(o) = self.candidate() {
-                            format!("https://github.com/{repo}/releases/tag/{}", o.tag)
-                        } else {
-                            format!("https://github.com/{repo}/releases")
-                        }
-                    })
-                } else {
-                    None
-                };
-                if let Some(url) = url {
-                    open_https_url(&url)?;
-                }
-            }
-            OpenUrlHomepage => {
-                if let Some(url) = self
-                    .current()
-                    .and_then(|e| e.product.homepage.as_deref())
-                {
-                    open_https_url(url)?;
-                }
-            }
-            Launch(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                validate(r)?.verify(&r.path)?;
-                launch(&r.path)?;
-                self.record_notice(crate::language::format(
-                    crate::language::Msg::LaunchRequested,
-                    &[("name", &r.name.to_string())],
-                ))
-            }
-            Review(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                validate(r)?;
-                let pid = r.product.clone();
-                self.manual = None;
-                self.page = Page::Update;
-                self.update_tab = UpdateTab::Versions;
-                self.picker_scroll = 0;
-                self.shrink_font_scratch();
-                if self.feed_state_for(&pid) == FeedState::Unverified {
-                    self.feed_for(pid)?;
-                }
-                self.ack = false;
-                self.done = false;
-            }
-            Back => {
-                if self.photo {
-                    self.photo = false;
-                    self.shrink_font_scratch();
-                } else if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes {
-                    (self.page, self.update_tab) = self.notes_from;
-                    self.shrink_font_scratch();
-                } else if self.bundled.is_some() {
-                    el.exit()
-                } else {
-                    self.manual = None;
-                    self.page = Page::Home;
-                    self.update_tab = UpdateTab::Overview;
-                    self.shrink_font_scratch();
-                    self.sync();
-                    self.ack = false;
-                    self.done = false
-                }
-            }
-            Photo => {
-                self.photo = !self.photo;
-                if !self.photo {
-                    self.shrink_font_scratch();
-                }
-            }
-            Copy => {
-                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let RawWindowHandle::Win32(h) =
-                    self.win.as_ref().unwrap().window_handle()?.as_raw()
-                {
-                    let text = if self.page == Page::Log {
-                        self.details_text()
-                    } else {
-                        self.notice.clone()
-                    };
-                    clipboard::write(h.hwnd.get() as _, &text)?
-                }
-            }
-            Ack => self.ack = !self.ack,
-            ManagerUpdate => {
-                ensure!(
-                    self.page == Page::Settings && !self.manager_fetching,
-                    crate::language::msg(crate::language::Msg::ManagerRefreshAndTryAgain)
-                );
-                let remote = self.runtime.clone();
-                let v = self
-                    .cached_runtime
-                    .clone()
-                    .or_else(|| remote.as_ref().map(|a| a.version.clone()))
-                    .context(crate::language::msg(
-                        crate::language::Msg::ManagerNoNewerVersion,
-                    ))?;
-                let proxy = self.proxy.clone();
-                std::thread::Builder::new().spawn(move || {
-                    let result = (|| -> Result<()> {
-                        if let Some(a) = remote {
-                            manager::download(&a)?;
-                        }
-                        manager::activate(&v)?;
-                        manager::restart(&[])
-                    })();
-                    let _ = proxy
-                        .send_event(Completion::Switched(result.map_err(|e| format!("{e:#}"))));
-                })?;
-                self.busy = true;
-                self.notice =
-                    crate::language::msg(crate::language::Msg::ManagerVerifyingAndRestartingUnpm)
-                        .into();
-            }
-            Install => {
-                let dir = self
-                    .current()
-                    .and_then(|e| e.product.platform.windows.as_ref())
-                    .map(|p| p.directory.as_str())
-                    .unwrap_or("");
-                let path = self.default_install_path(dir)?;
-                self.choose(path, false)?
-            }
-            ChangeFolder
-                if matches!(self.pending.as_ref().map(|p| &p.intent), Some(Intent::New(_))) =>
-            {
-                let dir = self
-                    .current()
-                    .and_then(|e| e.product.platform.windows.as_ref())
-                    .map(|p| p.directory.as_str())
-                    .unwrap_or("");
-                let initial = self
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.path.parent())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| self.default_install_root());
-                if let Some(path) =
-                    folder::choose(self.win.as_ref().unwrap(), false, dir, Some(initial.as_path()))?
-                {
-                    self.choose(path, false)?
-                }
-            }
-            Register => {
-                let apps = self.default_install_root();
-                let initial = if apps.is_dir() {
-                    Some(apps)
-                } else {
-                    std::env::var_os("USERPROFILE").map(PathBuf::from)
-                };
-                if let Some(path) =
-                    folder::choose(self.win.as_ref().unwrap(), true, "", initial.as_deref())?
-                {
-                    self.choose(path, true)?
-                }
-            }
-            Forget(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                let ledger_count = unpm_engine::ledger::LedgerStore::new(&self.base)
-                    .load(
-                        &r.product,
-                        &unpm_engine::placement::LogicalRoot(r.path.clone()),
-                    )
-                    .map(|recs| {
-                        recs.iter()
-                            .filter(|rec| {
-                                matches!(
-                                    rec.phase,
-                                    unpm_engine::ledger::EffectPhase::Applying
-                                        | unpm_engine::ledger::EffectPhase::Applied
-                                )
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                self.pending = Some(Pending {
-                    path: r.path.clone(),
-                    page: 0,
-                    intent: Intent::Forget(r.entry.clone()),
-                    post_spec: Default::default(),
-                    post_choice: Default::default(),
-                    remove_opts: unpm_engine::uninstall::UninstallOptions::default(),
-                    ledger_count,
-                })
-            }
-            OpenFolder(id) if self.selected == Some(id) => {
-                let r = self.row().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoInstallation,
-                ))?;
-                ensure!(
-                    r.path.is_dir(),
-                    crate::language::msg(crate::language::Msg::PlacementDestinationMissing)
-                );
-                std::process::Command::new("explorer.exe")
-                    .arg(&r.path)
-                    .spawn()?;
-            }
-            PathPage(n) => {
-                if let Some(task) = &mut self.pending {
-                    task.page = n
-                }
-            }
-            TogglePostProcess(bit) => {
-                if let Some(task) = &mut self.pending {
-                    match bit {
-                        0 => task.post_choice.shortcut_desktop = !task.post_choice.shortcut_desktop,
-                        1 => task.post_choice.shortcut_start_menu = !task.post_choice.shortcut_start_menu,
-                        2 => task.post_choice.add_to_path = !task.post_choice.add_to_path,
-                        3 => task.post_choice.open_manual = !task.post_choice.open_manual,
-                        4 => task.post_choice.launch = !task.post_choice.launch,
-                        _ => {}
-                    }
-                    task.post_choice.clamp_to(&task.post_spec);
-                }
-            }
-            ToggleRemoveOption(bit) => {
-                if let Some(task) = &mut self.pending {
-                    match bit {
-                        0 => task.remove_opts.unregister = !task.remove_opts.unregister,
-                        1 => task.remove_opts.remove_side_effects = !task.remove_opts.remove_side_effects,
-                        2 => task.remove_opts.move_to_trash = !task.remove_opts.move_to_trash,
-                        _ => {}
-                    }
-                    task.remove_opts.enforce_invariants();
-                }
-            }
-            FirstRunToggleConsent => {
-                if let Some(p) = &mut self.first_run_prompt {
-                    p.consented = !p.consented;
-                }
-            }
-            FirstRunDismiss => {
-                self.first_run_prompt = None;
-                self.shrink_font_scratch();
-                let _ = self.reload();
-            }
-            FirstRunSkip => {
-                if let Some(mut p) = self.first_run_prompt.take() {
-                    if let Some(item) = p.items.get(p.idx) {
-                        let is_terminal = matches!(
-                            item.previous_state,
-                            Some(
-                                unpm_engine::first_run::FirstRunState::Unknown { .. }
-                                    | unpm_engine::first_run::FirstRunState::Completed { .. }
-                                    | unpm_engine::first_run::FirstRunState::Failed { .. }
-                            )
-                        );
-                        if !is_terminal {
-                            match un_packagemanager::first_run::record_declined(
-                                &self.base,
-                                p.placement_id,
-                                &p.root,
-                                &p.manifest,
-                                &item.action,
-                                &item.consent,
-                            ) {
-                                Ok(true) => {
-                                    self.record_notice(crate::language::format(
-                                        crate::language::Msg::ViewFirstRunSkipped,
-                                        &[("id", &item.action.id)],
-                                    ));
-                                }
-                                Ok(false) => {
-                                    self.record_notice(format!(
-                                        "Preserved active/terminal state for: {}",
-                                        item.action.id
-                                    ));
-                                }
-                                Err(e) => {
-                                    // F-16 / FR-05: keep prompt open and surface save failure.
-                                    self.record_notice(format!("{e:#}"));
-                                    self.first_run_prompt = Some(p);
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                    p.idx += 1;
-                    p.consented = false;
-                    p.scroll.set(0);
-                    if p.idx < p.items.len() {
-                        self.first_run_prompt = Some(p);
-                    } else {
-                        self.shrink_font_scratch();
-                    }
-                    let _ = self.reload();
-                }
-            }
-            FirstRunRun => {
-                if self.busy {
-                    return Ok(());
-                }
-                if let Some(mut p) = self.first_run_prompt.take()
-                    && p.consented
-                    && let Some(item) = p.items.get(p.idx).cloned()
-                {
-                    let base = self.base.clone();
-                    let pid = p.placement_id;
-                    let root = p.root.clone();
-                    let manifest = p.manifest.clone();
-                    p.idx += 1;
-                    p.consented = false;
-                    p.scroll.set(0);
-                    if p.idx < p.items.len() {
-                        self.first_run_prompt = Some(p);
-                    }
-                    self.spawn(ActionOrigin::FirstRun, move || {
-                        let outcome = un_packagemanager::first_run::execute_action(
-                            &base,
-                            pid,
-                            &root,
-                            &manifest,
-                            &item.action,
-                            &item.consent,
-                        )?;
-                        let msg = match outcome.state {
-                            unpm_engine::first_run::FirstRunState::Completed { .. } => {
-                                crate::language::format(
-                                    crate::language::Msg::ViewFirstRunCompleted,
-                                    &[("id", &outcome.action_id)],
-                                )
-                            }
-                            _ => crate::language::format(
-                                crate::language::Msg::ViewFirstRunFailed,
-                                &[("id", &outcome.action_id)],
-                            ),
-                        };
-                        Ok((msg, Some(pid)))
-                    })?;
-                }
-            }
-            OpenFirstRunReview(id) => {
-                if let Some(row) = self.rows.iter().find(|r| r.id == id).cloned()
-                    && let Some(ref m) = row.manifest
-                {
-                    match un_packagemanager::first_run::review_items(
-                        &self.base,
-                        row.id,
-                        &row.path,
-                        m,
-                    ) {
-                        Ok(items) if !items.is_empty() => {
-                            self.first_run_prompt = Some(FirstRunPrompt {
-                                placement_id: row.id,
-                                root: row.path.clone(),
-                                manifest: m.clone(),
-                                items,
-                                idx: 0,
-                                consented: false,
-                                scroll: std::cell::Cell::new(0),
-                                max_scroll: std::cell::Cell::new(0),
-                            });
-                        }
-                        Ok(_) => {
-                            let _ = self.reload();
-                        }
-                        Err(e) => self.record_notice(format!("{e:#}")),
-                    }
-                }
-            }
-            OpenDeferredUri => {
-                if !self.busy
-                    && self.pending.is_none()
-                    && let Some(uri) = self.deferred_uris.pop_front()
-                {
-                    self.focus_uri_product(&uri);
-                }
-            }
-            DismissDeferredUri => {
-                let _ = self.deferred_uris.pop_front();
-            }
-            SelfInstall => {
-                let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;
-                self.self_installed = true;
-                let mut msg = crate::language::format(
-                    crate::language::Msg::ViewSelfInstallDone,
-                    &[("path", &display(&report.launcher_exe))],
-                );
-                if !report.legacy_references.is_empty() {
-                    msg = format!("{msg} ({} legacy shortcuts preserved)", report.legacy_references.len());
-                }
-                self.record_notice(msg);
-            }
-            Confirm => self.confirm()?,
-            Cancel => {
-                self.pending = None;
-                self.shrink_font_scratch();
-            }
-            Accept(id) if self.bundled.is_none() => {
-                // The apps page shows the progress and waits while the app is open.
-                let offer = self.candidate().cloned().context(crate::language::msg(
-                    crate::language::Msg::ManagerNoVersionToSelect,
-                ))?;
-                self.start_batch(&[id], Some(offer))?;
-                self.manual = None;
-                self.ack = false;
-                self.page = Page::Home;
-                self.pick = home::Pick::App(id);
-                self.picked = true;
-            }
-            Accept(id) if self.page == Page::Update && self.selected == Some(id) => {
-                let r = self
-                    .row()
-                    .context(crate::language::msg(
-                        crate::language::Msg::ManagerNoInstallation,
-                    ))?
-                    .clone();
-                let offer = self
-                    .candidate()
-                    .context(crate::language::msg(
-                        crate::language::Msg::ManagerNoVersionToSelect,
-                    ))?
-                    .clone();
-                let src = self.source.clone();
-                let origin = self.origin.clone();
-                ensure!(
-                    origin.is_none()
-                        || LaunchMode::for_product(&r.product) == LaunchMode::Application,
-                    crate::language::msg(crate::language::Msg::ManagerStopTheServiceAndUpdateFrom)
-                );
-                if let Some(entry) = self.shelf.entries.iter().find(|e| e.product.id == r.product) {
-                    unpm_engine::first_run::check_min_unpm(
-                        entry.product.min_unpm().as_ref(),
-                        &manager::current(),
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                }
-                let base = self.base.clone();
-                let rid = r.id;
-
-                self.ack = false;
-                self.update_tab = UpdateTab::Overview;
-                self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
-                    let closed = home::update_one(&base, &src, &r, &offer, origin, cancel, on_progress)?;
-                    Ok((
-                        if closed {
-                            crate::language::msg(crate::language::Msg::ManagerUpdatedLaunchRequested)
-                        } else {
-                            crate::language::msg(crate::language::Msg::ManagerUpdatedFilesVerified)
-                        }
-                        .into(),
-                        Some(rid),
-                    ))
-                })?;
-            }
-            _ => {}
-        }
-        Ok(())
+    fn first_run_review(&self, r: &Install, m: &Manifest) -> Result<Vec<PreparedFirstRun>> {
+        un_packagemanager::first_run::review_items(&self.base, r.id, &r.path, m)
     }
-    /// Open the first-run review after an install or update that declares actions.
-    fn offer_first_run(&mut self, id: u32, is_update: bool) {
-        if self.first_run_prompt.is_some() || self.pending.is_some() {
-            return;
-        }
-        let Some(row) = self.rows.iter().find(|r| r.id == id).cloned() else { return };
-        let Some(m) = row.manifest.as_ref().filter(|m| !m.first_run.is_empty()) else { return };
-        match un_packagemanager::first_run::prepare_disclosures(
-            &self.base,
-            row.id,
-            &row.path,
-            m,
-            is_update,
-        ) {
-            Ok(prepared) if !prepared.is_empty() => {
-                self.first_run_prompt = Some(FirstRunPrompt {
-                    placement_id: row.id,
-                    root: row.path.clone(),
-                    manifest: m.clone(),
-                    items: prepared,
-                    idx: 0,
-                    consented: false,
-                    scroll: std::cell::Cell::new(0),
-                    max_scroll: std::cell::Cell::new(0),
-                });
-                if let Err(e) = self.reload() {
-                    self.record_notice(format!("{e:#}"));
-                }
-            }
-            Ok(_) => {}
-            Err(e) => self.record_notice(format!("{}  /  first-run warning: {e:#}", self.notice)),
-        }
+    fn first_run_decline(&self, p: &FirstRunPrompt, item: &PreparedFirstRun) -> Result<bool> {
+        un_packagemanager::first_run::record_declined(&self.base, p.placement_id, &p.root, &p.manifest, &item.action, &item.consent)
     }
-    fn spawn(
-        &mut self,
-        origin: ActionOrigin,
-        op: impl FnOnce() -> Result<(String, Option<u32>)> + Send + 'static,
-    ) -> Result<()> {
-        let proxy = self.proxy.clone();
-        std::thread::Builder::new().spawn(move || {
-            let _ = proxy.send_event(Completion::Action(origin, op().map_err(|e| format!("{e:#}"))));
-        })?;
-        self.busy = true;
-        self.progress = None;
-        self.cancel_flag = None;
-        self.record_notice(crate::language::msg(
-            crate::language::Msg::ManagerVerifyingAndApplyingThePackageKeep,
-        ));
-        Ok(())
-    }
-    fn spawn_with_progress(
-        &mut self,
-        origin: ActionOrigin,
-        op: impl FnOnce(
-                &std::sync::atomic::AtomicBool,
-                &mut dyn FnMut(portable::TransferProgress),
-            ) -> Result<(String, Option<u32>)>
-            + Send
-            + 'static,
-    ) -> Result<()> {
-        let proxy = self.proxy.clone();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancel_worker = cancel.clone();
-        let progress_proxy = proxy.clone();
-        std::thread::Builder::new().spawn(move || {
-            let mut emit = |p: portable::TransferProgress| {
-                let _ = progress_proxy.send_event(Completion::Progress(p));
-            };
-            let _ = proxy.send_event(Completion::Action(
-                origin,
-                op(&cancel_worker, &mut emit).map_err(|e| format!("{e:#}")),
-            ));
-        })?;
-        self.busy = true;
-        self.progress = Some(portable::TransferProgress::Downloading { done: 0, total: 0 });
-        self.cancel_flag = Some(cancel);
-        self.record_notice(crate::language::msg(
-            crate::language::Msg::ManagerVerifyingAndApplyingThePackageKeep,
-        ));
-        Ok(())
+    fn first_run_job(&self, p: &FirstRunPrompt, item: PreparedFirstRun) -> FirstRunJob {
+        let (base, id, root, manifest) = (self.base.clone(), p.placement_id, p.root.clone(), p.manifest.clone());
+        Box::new(move || {
+            un_packagemanager::first_run::execute_action(&base, id, &root, &manifest, &item.action, &item.consent)
+        })
     }
 }
 #[cfg(test)]
@@ -2227,7 +962,6 @@ fn run_notify_host(base: &Path, hide_on_blur: bool) -> Result<()> {
     let spec = notify_shell::NotifySpec {
         product_id: manifest.id.clone(),
         product_name,
-        repo: Some(offer.policy.repo.clone()),
         installed_version: manifest.version.to_string(),
         target_version: target_ver.clone(),
         prerelease: offer.prerelease,

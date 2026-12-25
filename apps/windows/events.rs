@@ -48,7 +48,7 @@ impl App {
                             Key::Character("a" | "A") => {
                                 self.query.key(K::SelectAll, false);
                             }
-                            Key::Character("v" | "V") => match clipboard::read() {
+                            Key::Character("v" | "V") => match clipboard_text() {
                                 Ok(t) if t.chars().count() <= 160 && !t.contains(['\r', '\n']) => {
                                     let _ = self.query.insert(&t);
                                 }
@@ -241,7 +241,6 @@ impl ApplicationHandler<Completion> for App {
         if self.win.is_some() {
             return;
         }
-        use winit::platform::windows::WindowAttributesExtWindows;
         // The bundled window shows one app; the apps page needs more room, within the screen.
         let (mut ww, mut wh) = if self.bundled.is_some() { (W, H) } else { (1180., 760.) };
         if let Some(m) = el.primary_monitor() {
@@ -253,9 +252,8 @@ impl ApplicationHandler<Completion> for App {
         }
         let w = Arc::new(
             el.create_window(
-                paint::branded_window()
+                window_attributes()
                     .with_title("UNPackageManager")
-                    .with_drag_and_drop(false)
                     .with_inner_size(winit::dpi::LogicalSize::new(ww, wh))
                     .with_min_inner_size(winit::dpi::LogicalSize::new(760., 520.)),
             )
@@ -272,19 +270,7 @@ impl ApplicationHandler<Completion> for App {
                 if let Some(w) = self.win.clone() {
                     w.set_minimized(false);
                     w.focus_window();
-                    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                    if let Ok(h) = w.window_handle()
-                        && let RawWindowHandle::Win32(win32) = h.as_raw()
-                    {
-                        let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                        unsafe {
-                            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                                hwnd,
-                                windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-                        }
-                    }
+                    raise(&w);
                     if !self.busy {
                         if let Err(e) = self.reload() {
                             self.record_notice(format!("{e:#}"));
@@ -301,19 +287,7 @@ impl ApplicationHandler<Completion> for App {
                     if let Some(w) = self.win.clone() {
                         w.set_minimized(false);
                         w.focus_window();
-                        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                        if let Ok(h) = w.window_handle()
-                            && let RawWindowHandle::Win32(win32) = h.as_raw()
-                        {
-                            let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-                            unsafe {
-                                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                                    hwnd,
-                                    windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                                );
-                                windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-                            }
-                        }
+                        raise(&w);
                     }
                     self.focus_uri_product(&uri);
                 }
@@ -410,8 +384,8 @@ impl ApplicationHandler<Completion> for App {
                         done.then_some(j.row)
                     });
                     if let Some(id) = done
-                        && let Ok(index) = Index::load(&self.base)
-                        && let Some(entry) = index.entries.into_iter().find(|e| e.id == id)
+                        && let Ok(entries) = self.registrations()
+                        && let Some(entry) = entries.into_iter().find(|e| e.id == id)
                         && let Some(at) = self.rows.iter().position(|r| r.id == id)
                     {
                         self.rows[at] = self.read_install(entry);
@@ -542,6 +516,12 @@ impl ApplicationHandler<Completion> for App {
             self.record_notice(format!("{}  /  {e:#}", self.notice));
             self.rows.clear();
             self.selected = None;
+        }
+        // A placement that has just been added has not been checked yet.
+        if self.bundled.is_none()
+            && let Err(e) = self.refresh_all_library_feeds(false)
+        {
+            self.record_notice(format!("{e:#}"));
         }
         // F-10 / FR-03: auto-open first-run gate ONLY on successful Install or Update.
         if matches!(origin, ActionOrigin::Install | ActionOrigin::Update)

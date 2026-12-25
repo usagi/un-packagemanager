@@ -839,4 +839,8 @@ messages! {
     PageNotifyTitle => ("page.notify_title", "%{name} has a new version", "%{name} の新しい版が届いています"),
     PageNotifyOpen => ("page.notify_open", "See what is new", "内容を見る"),
     PageLogReturned => ("page.log_returned", "Returned %{name} to %{version}", "%{name} を %{version} に戻しました"),
+    PageReopenNote => ("page.reopen_note", "%{name} is open. The new version is used after you open it again.", "%{name} は使用中です。新しい版は、開き直すと使えます。"),
+    PageMenu => ("page.menu", "App menu", "アプリの一覧"),
+    PageMenuText => ("page.menu_text", "Keep UNPM in one place and open it from the app menu.", "UNPM を決まった場所に置き、アプリの一覧から開けるようにします。"),
+    PageMenuDone => ("page.menu_done", "UNPM is in the app menu.", "アプリの一覧から開けます。"),
 }

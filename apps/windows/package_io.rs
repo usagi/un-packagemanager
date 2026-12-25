@@ -234,6 +234,12 @@ pub struct Offer {
     size: u64,
 }
 impl Offer {
+    pub fn product(&self) -> &str {
+        &self.policy.id
+    }
+    pub fn repo(&self) -> &str {
+        &self.policy.repo
+    }
     pub fn megabytes(&self) -> f64 {
         self.size as f64 / 1048576.0
     }

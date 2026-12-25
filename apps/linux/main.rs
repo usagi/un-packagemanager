@@ -648,7 +648,6 @@ fn present_notify_candidate(
         let spec = notify_shell::NotifySpec {
             product_id: product_id.to_owned(),
             product_name,
-            repo: Some(offer.repo.clone()),
             installed_version: installed_ver.to_string(),
             target_version: target_ver.clone(),
             prerelease: offer.prerelease,
@@ -656,40 +655,21 @@ fn present_notify_candidate(
             published_at: offer.published_at.clone(),
             notes_body: offer.body.clone(),
         };
-        if let Ok(mut fonts) = unuit_ui::software::Fonts::system() {
-            let _ = fonts.ensure_color_emoji();
+        {
             let notify_cb = unpm_engine::placement::NotifyCooldownStore::new(&paths.state_dir);
             let state_cb = paths.state_dir.clone();
             let pid_cb = product_id.to_owned();
             let ver_cb = target_ver.clone();
-            let copy_fn: Box<dyn Fn(&str) -> std::result::Result<(), ()>> = Box::new(|s: &str| {
-                use unpm_engine::backend::ShellIntegration;
-                backend::LinuxShell.copy_text(s).map_err(|_| ())
+            let popup = desktop_gui::notify(&spec, &paths.data_dir, hide_on_blur, || {
+                if let Err(e) =
+                    record_notify_cooldown_locked(&state_cb, &notify_cb, &pid_cb, &ver_cb, unix_now_secs())
+                {
+                    eprintln!("notify cooldown write failed: {e:#}");
+                }
             });
-            let popup = notify_shell::run_notify_popup(
-                &spec,
-                notify_shell::NotifyHostConfig {
-                    hide_on_blur,
-                    width: 480,
-                },
-                &mut fonts,
-                desktop_gui::branded_window_attrs(),
-                Some(copy_fn),
-                || {
-                    if let Err(e) = record_notify_cooldown_locked(
-                        &state_cb,
-                        &notify_cb,
-                        &pid_cb,
-                        &ver_cb,
-                        unix_now_secs(),
-                    ) {
-                        eprintln!("notify cooldown write failed: {e:#}");
-                    }
-                },
-            );
             match popup {
-                Ok(outcome) => {
-                    if outcome.decision == notify_shell::NotifyDecision::ReviewUpdate {
+                Ok(decision) => {
+                    if decision == notify_shell::NotifyDecision::ReviewUpdate {
                         let pid = match existing_placement_id {
                             Some(id) => id,
                             None => library

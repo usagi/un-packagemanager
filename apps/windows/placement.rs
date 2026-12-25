@@ -1,55 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write};
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Entry {
-    #[serde(default = "default_product")]
-    product: String,
-    #[serde(default)]
-    id: u32,
-    #[serde(rename = "root")]
-    path: PathBuf,
-    pinned: bool,
-    version: semver::Version,
-    digest: String,
-}
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     last: u32,
     entries: Vec<Entry>,
-}
-#[derive(Clone)]
-struct Install {
-    entry: Entry,
-    manifest: Option<Manifest>,
-    channel: Channel,
-    name: String,
-    update: bool,
-    /// The app was open when the library was last read.
-    in_use: bool,
-    problem: Option<String>,
-    first_run_attention: std::result::Result<usize, String>,
-}
-impl std::ops::Deref for Install {
-    type Target = Entry;
-    fn deref(&self) -> &Entry {
-        &self.entry
-    }
-}
-enum Intent {
-    New(Offer),
-    Migrate(Offer),
-    Register(Manifest),
-    Forget(Entry),
-}
-struct Pending {
-    path: PathBuf,
-    intent: Intent,
-    page: usize,
-    post_spec: un_packagemanager::catalog::PostProcess,
-    post_choice: un_packagemanager::post_process::PostProcessChoice,
-    remove_opts: unpm_engine::uninstall::UninstallOptions,
-    ledger_count: usize,
 }
 fn display(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -98,9 +53,6 @@ fn validate(r: &Install) -> Result<Manifest> {
         crate::language::msg(crate::language::Msg::PlacementInstallationChangedRegisterItAgain)
     );
     Ok(current)
-}
-fn default_product() -> String {
-    portable::PRODUCT.into()
 }
 impl Index {
     fn load(base: &Path) -> Result<Self> {
@@ -309,12 +261,12 @@ impl App {
                 .get(self.product)
                 .map(|e| e.product.post_process.clone())
                 .unwrap_or_default();
-            let choice = un_packagemanager::post_process::PostProcessChoice::defaults_for(&spec);
+            let choice = PostProcessChoice::defaults_for(&spec);
             (spec, choice)
         } else {
             (
-                un_packagemanager::catalog::PostProcess::default(),
-                un_packagemanager::post_process::PostProcessChoice::default(),
+                PostProcess::default(),
+                PostProcessChoice::default(),
             )
         };
         self.pending = Some(Pending {

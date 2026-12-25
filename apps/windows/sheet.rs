@@ -134,7 +134,7 @@ impl Sheet<'_> {
             t,
             size,
             h,
-            if t.contains('\\') {
+            if t.contains('\\') || t.starts_with('/') {
                 Mode::Middle(w)
             } else {
                 Mode::End(w)

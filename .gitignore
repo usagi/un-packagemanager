@@ -123,7 +123,9 @@
 !/apps/windows/store.rs
 !/apps/windows/supervisor.rs
 !/apps/windows/un-packagemanager.png
+!/apps/windows/ui.rs
 !/apps/windows/uninstall.rs
+!/apps/windows/update.rs
 !/apps/windows/word.png
 
 /apps/linux/*

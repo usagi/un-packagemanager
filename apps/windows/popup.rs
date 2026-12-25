@@ -18,6 +18,8 @@ struct Popup<F: FnOnce()> {
     letter: String,
     height: f32,
     hide_on_blur: bool,
+    /// Some systems report a loss before the window ever had the focus.
+    focused: bool,
     fonts: [Fonts; 4],
     win: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
@@ -68,6 +70,7 @@ pub fn run(spec: &NotifySpec, icon: Option<media::Bitmap>, hide_on_blur: bool, f
         icon,
         letter: short.chars().next().unwrap_or('?').to_uppercase().to_string(),
         hide_on_blur,
+        focused: false,
         fonts,
         win: None,
         surface: None,
@@ -163,10 +166,8 @@ impl<F: FnOnce()> ApplicationHandler for Popup<F> {
             return;
         }
         let made = (|| -> Result<()> {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            let mut attrs = branded_window()
+            let mut attrs = window_attributes()
                 .with_title("UNPackageManager")
-                .with_drag_and_drop(false)
                 .with_resizable(false)
                 .with_inner_size(winit::dpi::LogicalSize::new(WIDTH, self.height));
             // Near the clock, where other notices appear.
@@ -192,7 +193,8 @@ impl<F: FnOnce()> ApplicationHandler for Popup<F> {
         let Some(w) = self.win.clone() else { return };
         match e {
             E::CloseRequested => return self.finish(el, Act::Back),
-            E::Focused(false) if self.hide_on_blur => return self.finish(el, Act::Back),
+            E::Focused(true) => self.focused = true,
+            E::Focused(false) if self.hide_on_blur && self.focused => return self.finish(el, Act::Back),
             E::RedrawRequested => {
                 if let Err(e) = self.redraw() {
                     self.error = Some(e);

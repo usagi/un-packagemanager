@@ -281,6 +281,22 @@ pub fn members_spec(
     Ok(())
 }
 
+/// Earlier versions stay in place. One that is still complete and came from the same
+/// archive is used again; anything else in its place is an error.
+fn already_staged(spec: &LinuxSpec, root: &Path, v: &str, digest: &str) -> Result<bool> {
+    let dir = root.join(spec.folder(v)?);
+    if !exists(&dir)? {
+        return Ok(false);
+    }
+    inspect_spec(spec, root, v, true)?;
+    let m: Value = serde_json::from_slice(&bounded(&dir.join(META), MAX_RECORD)?)?;
+    ensure!(
+        m["archive"] == digest,
+        crate::language::msg(crate::language::Msg::ManagerStoredArchiveMismatch)
+    );
+    Ok(true)
+}
+
 pub fn stage_spec(
     spec: &LinuxSpec,
     root: &Path,
@@ -290,6 +306,9 @@ pub fn stage_spec(
     compat: Option<bool>,
 ) -> Result<()> {
     if spec.is_legacy_agent_link() {
+        if already_staged(spec, root, v, digest)? {
+            return Ok(());
+        }
         return stage(root, v, path, digest, compat);
     }
     fs::create_dir_all(root)?;
@@ -305,8 +324,7 @@ pub fn stage_spec(
         crate::language::msg(crate::language::Msg::ManagerWrongFilename)
     );
     let target_dir = root.join(&name);
-    if exists(&target_dir)? {
-        inspect_spec(spec, root, v, true)?;
+    if already_staged(spec, root, v, digest)? {
         return Ok(());
     }
     let temp = tempfile::Builder::new()
@@ -971,5 +989,42 @@ fn linux_compat_241_manifest_and_update_adding_first_run() -> Result<()> {
     fs::write(&mpath, serde_json::to_vec(&m)?)?;
     inspect_spec(&v2_spec, &root, "1.1.0", false)?;
     assert!(load_first_run_info(&root).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_version_that_is_still_in_place_can_be_used_again() -> Result<()> {
+    let demo = LinuxSpec {
+        id: "demo".into(),
+        directory: "Demo".into(),
+        files: vec!["demo".into()],
+        executables: vec!["demo".into()],
+        launch: "demo".into(),
+    };
+    for spec in [demo, LinuxSpec::agent_link()] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("App");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let archive = |v: &str, body: &[u8]| -> Result<(PathBuf, String)> {
+            let (gz, digest) = build_test_tar_gz(&spec, v, body)?;
+            let dir = tempfile::tempdir_in(tmp.path())?.keep();
+            let path = dir.join(spec.archive_filename(v)?);
+            create(&path, &gz, 0o600)?;
+            Ok((path, digest))
+        };
+        let (new, new_sha) = archive("1.0.3", b"new")?;
+        let (old, old_sha) = archive("1.0.2", b"old")?;
+        // Update, return to the earlier version, and update again.
+        for (v, path, sha) in [("1.0.3", &new, &new_sha), ("1.0.2", &old, &old_sha), ("1.0.3", &new, &new_sha)] {
+            stage_spec(&spec, &root, v, path, sha, None)?;
+            activate_spec(&spec, &root, v)?;
+            assert_eq!(current_for(&spec, &root)?, v);
+        }
+        // The same version number with other contents is refused.
+        let (other, other_sha) = archive("1.0.3", b"other")?;
+        assert!(stage_spec(&spec, &root, "1.0.3", &other, &other_sha, None).is_err());
+        inspect_spec(&spec, &root, "1.0.3", true)?;
+    }
     Ok(())
 }
