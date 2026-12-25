@@ -709,13 +709,13 @@ fn unpack(bytes: &[u8], _: &Version) -> Result<Files> {
     for i in 0..2 {
         let mut f = z.by_index(i)?;
         ensure!(
-            matches!(f.name(), EXE | NOTICE) && f.is_file() && !f.is_symlink() && f.size() <= LIMIT,
+            matches!(f.name()?.as_ref(), EXE | NOTICE) && f.is_file() && !f.is_symlink() && f.size() <= LIMIT,
             crate::language::msg(crate::language::Msg::SelfUpdateInvalidZipEntry)
         );
         let mut b = Vec::new();
         (&mut f).take(LIMIT + 1).read_to_end(&mut b)?;
         ensure!(
-            b.len() as u64 == f.size() && files.insert(f.name().into(), b).is_none(),
+            b.len() as u64 == f.size() && files.insert(f.name()?.into(), b).is_none(),
             crate::language::msg(crate::language::Msg::SelfUpdateDuplicateOrTruncatedMember)
         );
     }

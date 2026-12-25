@@ -54,7 +54,8 @@ impl Product {
         let mut budget = MAX_ZIP;
         for i in 0..z.len() {
             let mut f = z.by_index(i)?;
-            let (dir, name) = f.name().split_once('/').context(crate::language::msg(
+            let full = f.name()?.into_owned();
+            let (dir, name) = full.split_once('/').context(crate::language::msg(
                 crate::language::Msg::DiagnosticMissingZipPrefix,
             ))?;
             ensure!(

@@ -8,7 +8,7 @@ Plan a release version and package a prebuilt app for [UNPackageManager](https:/
 
 ```toml
 [dev-dependencies]
-unpm-build = { version = "2.1.0", features = ["linux"] }
+unpm-build = { version = "2.1.1", features = ["linux"] }
 ```
 
 This enables both formats. For Windows ZIP only, omit `features`. For GNU/Linux tar.gz only, add `default-features = false`. For version planning alone, disable defaults and omit `features`. A separate packaging tool such as an xtask uses `[dependencies]` instead.
@@ -30,7 +30,7 @@ Include released and reserved versions. Choose the change level and release stag
 
 ## Windows x64 ZIP
 
-Copy [release.rs](https://docs.rs/crate/unpm-build/2.1.0/source/examples/release.rs) into your project's `examples/` directory. Replace `sample-app`, `example/sample-app` and the file list to match your app and its catalog entry.
+Copy [release.rs](https://docs.rs/crate/unpm-build/2.1.1/source/examples/release.rs) into your project's `examples/` directory. Replace `sample-app`, `example/sample-app` and the file list to match your app and its catalog entry.
 
 1. Create separate `stage` and `out` directories. For this example, put only `sample-app.exe`, `LICENSE` and `THIRD_PARTY_NOTICES.md` in `stage`. Include the text of `UNPM-NOTICES.md` in the notices.
 2. Extract the verified [Windows manager](https://github.com/usagi/un-packagemanager/releases/latest) outside both directories. Replace `MANAGER_EXE` with its executable path and `MANAGER_SHA256` with the trusted SHA-256 of the **executable**.
@@ -76,7 +76,7 @@ Executable files receive mode `0755`, other files `0644`. Check the target ABI s
 Enable the `gate` feature to use the `unpm-gate` CLI (or `unpm_build::gate`) for explicit pre-release vulnerability audits, SPDX license policy checks, and deterministic `THIRD_PARTY_NOTICES.md` / JSON notice generation. It is never hooked into `build.rs` or release builds and works for both UNPM-packaged Rust apps and standalone Web (npm) apps.
 
 ```sh
-cargo install unpm-build --version 2.1.0 --no-default-features --features gate --bin unpm-gate --locked
+cargo install unpm-build --version 2.1.1 --no-default-features --features gate --bin unpm-gate --locked
 unpm-gate init --profile web --output unpm-gate.json
 unpm-gate run --config unpm-gate.json --write
 unpm-gate run --config unpm-gate.json --check
@@ -96,7 +96,7 @@ Profiles: `web`, `rust`, `hybrid`, `unpm-win`, `unpm-linux`. Default mode is `--
 
 ### Windows x64 の ZIP
 
-1. [release.rs](https://docs.rs/crate/unpm-build/2.1.0/source/examples/release.rs) を製品の `examples/` にコピーし、製品 ID、リポジトリ、ファイル一覧をカタログの定義に合わせます。
+1. [release.rs](https://docs.rs/crate/unpm-build/2.1.1/source/examples/release.rs) を製品の `examples/` にコピーし、製品 ID、リポジトリ、ファイル一覧をカタログの定義に合わせます。
 2. `stage` と `out` を別々に作成します。例では `stage` に `sample-app.exe`、`LICENSE`、`THIRD_PARTY_NOTICES.md` のみを置き、権利表示に `UNPM-NOTICES.md` の全文を含めます。
 3. 検証済みの [UNPM 本体](https://github.com/usagi/un-packagemanager/releases/latest)を両フォルダーの外に展開します。上のコマンドの `MANAGER_EXE` と `MANAGER_SHA256` を実行ファイルのパスとその EXE の信頼済み SHA-256 に置き換えます。末尾は UNPM の版、製品の版の順です。
 
