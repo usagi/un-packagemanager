@@ -6,6 +6,8 @@
 
 UNPackageManager（UNPM）は、U.N. シリーズの対応アプリをインストールし、使いたいバージョンに切り替えるためのツールです。同じ製品を複数のフォルダーに置いている場合も、更新する場所を選べます。
 
+初めて使う方は [取扱説明書（3ステップ導入・実画面・FAQ）](docs/manual.ja.md)（[English](docs/manual.en.md)）からご覧ください。
+
 ## ダウンロード
 
 [GitHub Releases](https://github.com/usagi/un-packagemanager/releases/latest) の Assets から、お使いの OS に合うファイルを選んでください。

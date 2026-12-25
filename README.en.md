@@ -6,6 +6,8 @@
 
 UNPackageManager (UNPM) installs supported U.N. apps and lets you switch between versions. If you keep several copies of an app in different folders, you can choose which copy to update.
 
+New users can start with the [User Manual (3-step quick start, screenshots, FAQ)](docs/manual.en.md) ([日本語](docs/manual.ja.md)).
+
 ## Download
 
 Under **Assets** on [GitHub Releases](https://github.com/usagi/un-packagemanager/releases/latest), choose the file for your system.

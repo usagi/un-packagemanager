@@ -153,3 +153,11 @@
 !/docs/1.0.0/cover.png
 !/docs/1.0.0/library-en.png
 !/docs/1.0.0/library.png
+!/docs/manual.en.md
+!/docs/manual.ja.md
+!/docs/manual/
+/docs/manual/*
+!/docs/manual/catalog-en.png
+!/docs/manual/catalog-ja.png
+!/docs/manual/notify-popup-en.png
+!/docs/manual/notify-popup-ja.png
