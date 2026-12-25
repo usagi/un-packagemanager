@@ -78,6 +78,53 @@ impl Sheet<'_> {
             self.block(x - a, y - r * t, 2. * a, 2. * t * r + 0.8, 0.5, ink)
         }
     }
+    #[allow(dead_code)]
+    fn tab_sheet_colors() -> unuit_ui::tab_sheet::TabSheetColors {
+        unuit_ui::tab_sheet::TabSheetColors {
+            sheet_bg: CARD,
+            sheet_edge: 0x564c78,
+            inactive_bg: 0x131126,
+            inactive_hover_bg: 0x221d3b,
+            inactive_pressed_bg: 0x2c244a,
+            inactive_edge: LINE,
+            inactive_hover_edge: LILAC,
+            accent: Some(GOLD),
+        }
+    }
+    #[allow(dead_code)]
+    fn unoffset(&self, b: Bounds) -> Bounds {
+        area(b.x - self.off.0, b.y - self.off.1, b.w, b.h)
+    }
+    #[allow(dead_code)]
+    fn update_arc(&mut self, x: f32, y: f32, w: f32, has_target: bool) {
+        if w <= 0. {
+            return;
+        }
+        let (ox, oy) = self.off;
+        let end_color = if has_target { GOLD } else { LILAC };
+        let pts: Vec<unuit_ui::software::PolyPoint> = (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.;
+                unuit_ui::software::PolyPoint {
+                    x: x + ox + t * w,
+                    y: y + oy - 24. * (t * std::f32::consts::PI).sin(),
+                    color: mix(0x705a8f, end_color, t),
+                    alpha: 0.35 + 0.65 * t,
+                }
+            })
+            .collect();
+        {
+            let mut c = self.canvas(0);
+            c.polyline_additive(&pts, 5.5, if has_target { 0.28 } else { 0.14 }, false);
+            c.polyline_alpha(&pts, 1.8, false);
+            c.glow_disc_additive(x + ox, y + oy, 10., LILAC, 0.24);
+            if has_target {
+                c.glow_disc_additive(x + w + ox, y + oy, 16., GOLD, 0.36);
+            }
+        }
+        self.dot(x, y, 4.5, LILAC);
+        self.star(x + w, y, 9., if has_target { GOLD } else { SOFT });
+    }
     #[allow(clippy::too_many_arguments)]
     fn txt(&mut self, x: f32, y: f32, w: f32, size: f32, font: usize, color: u32, t: &str) {
         let h = size * 1.5;
@@ -94,6 +141,20 @@ impl Sheet<'_> {
             },
         ) {
             c.text(b, &p, color, 0.)
+        }
+    }
+    /// Draws a single line without ellipsis truncation (for full-disclosure consent text).
+    /// Returns `true` if text layout succeeded and drew cleanly.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    fn txt_nowrap(&mut self, x: f32, y: f32, w: f32, size: f32, font: usize, color: u32, t: &str) -> bool {
+        let h = size * 1.5;
+        let b = self.area(x, y, w + 8., h);
+        let mut c = self.canvas(font);
+        if let Ok(p) = c.prepare(t, size, h, Mode::Wrap(w + 8.)) {
+            c.text(b, &p, color, 0.);
+            true
+        } else {
+            false
         }
     }
     fn center(&mut self, b: Bounds, size: f32, col: u32, t: &str) {

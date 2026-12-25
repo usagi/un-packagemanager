@@ -42,6 +42,42 @@ fn real_dir(p: &Path) -> Result<File> {
     );
     Ok(File::open(p)?)
 }
+/// Prepares a placement directory with mode `0700` safely under any process umask
+/// (`022`/`002`/`077`), then verifies it via `real_dir` and acquires an exclusive flock.
+pub(crate) fn prepare_and_lock_root(root: &Path) -> Result<File> {
+    use std::os::unix::fs::DirBuilderExt;
+    ensure!(root.is_absolute(), "absolute root required");
+    match root.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = root.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b.create(root)?;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "invalid target directory: {}",
+                root.display()
+            );
+            ensure!(
+                meta.uid() == rustix::process::geteuid().as_raw(),
+                "target directory not owned by current user: {}",
+                root.display()
+            );
+            if meta.mode() & 0o077 != 0 && fs::read_dir(root)?.next().is_none() {
+                fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let f = real_dir(root)?;
+    f.try_lock().context("placement is busy")?;
+    Ok(f)
+}
 fn exists(p: &Path) -> Result<bool> {
     match p.symlink_metadata() {
         Ok(_) => Ok(true),
@@ -387,6 +423,7 @@ mod catalog;
 mod catalog_data;
 #[cfg(feature = "gui")]
 mod desktop_gui;
+mod first_run;
 #[cfg(feature = "gui")]
 mod gui;
 mod ipc;
@@ -546,6 +583,13 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .into_iter()
                 .find(|r| r.id == id)
                 .context("placement not found")?;
+            let _plock = if row.root.exists() {
+                let f = real_dir(&row.root)?;
+                f.try_lock().context("placement is busy")?;
+                Some(f)
+            } else {
+                None
+            };
             let notes = post_process::cleanup_placement(&paths, &row.product, &row.root, None)?;
             for n in notes {
                 println!("{n}");
@@ -572,6 +616,13 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .find(|r| r.id == id)
                 .cloned()
                 .context("placement not found")?;
+            let _plock = if row.root.exists() {
+                let f = real_dir(&row.root)?;
+                f.try_lock().context("placement is busy")?;
+                Some(f)
+            } else {
+                None
+            };
             let others: Vec<PathBuf> = rows
                 .iter()
                 .filter(|r| r.id != id)
@@ -629,12 +680,160 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             }
             Ok(true)
         }
+        _ if a.first().is_some_and(|s| s.starts_with("first-run-")) => {
+            let usage = || -> ! {
+                eprintln!(
+                    "usage: first-run-status <id> | first-run-exec <id> <action-id> [--confirm-sha256 <sha256>]"
+                );
+                std::process::exit(2);
+            };
+            let state_kebab = |s: &unpm_engine::first_run::FirstRunState| -> String {
+                serde_json::to_value(s)
+                    .ok()
+                    .and_then(|v| v["state"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".into())
+            };
+            match a[0].as_str() {
+                "first-run-status" => {
+                    if a.len() != 2 {
+                        usage();
+                    }
+                    let Ok(id) = a[1].parse::<u32>() else {
+                        usage();
+                    };
+                    let row = library
+                        .load()?
+                        .into_iter()
+                        .find(|r| r.id == id)
+                        .context("placement not found")?;
+                    let store = unpm_engine::first_run::FirstRunStore::new(&paths.data_dir);
+                    let file = match real_dir(&row.root).and_then(|f| {
+                        f.try_lock()?;
+                        Ok(f)
+                    }) {
+                        Ok(_lock) => store.recover_stale(row.id, &row.root)?,
+                        Err(_) => store.load(row.id, &row.root)?,
+                    };
+                    for r in file.records {
+                        println!(
+                            "{} {} {} {}",
+                            r.action_id,
+                            r.target,
+                            state_kebab(&r.state),
+                            r.target_sha256
+                        );
+                    }
+                    Ok(true)
+                }
+                "first-run-exec" => {
+                    if a.len() < 3 {
+                        usage();
+                    }
+                    let Ok(id) = a[1].parse::<u32>() else {
+                        usage();
+                    };
+                    let action_id = &a[2];
+                    let valid_action_id = !action_id.is_empty()
+                        && action_id.len() <= 64
+                        && !action_id.starts_with('-')
+                        && action_id
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+                    if !valid_action_id {
+                        usage();
+                    }
+                    let mut confirm_sha: Option<&str> = None;
+                    let mut i = 3usize;
+                    while i < a.len() {
+                        if a[i] == "--confirm-sha256" {
+                            if confirm_sha.is_some()
+                                || i + 1 >= a.len()
+                                || a[i + 1].starts_with('-')
+                            {
+                                usage();
+                            }
+                            confirm_sha = Some(a[i + 1].as_str());
+                            i += 2;
+                        } else {
+                            usage();
+                        }
+                    }
+                    let row = library
+                        .load()?
+                        .into_iter()
+                        .find(|r| r.id == id)
+                        .context("placement not found")?;
+                    let info = backend::load_first_run_info(&row.root)?;
+                    let action = info
+                        .actions
+                        .iter()
+                        .find(|x| x.id == *action_id)
+                        .context("first-run action not found")?;
+                    let bytes = fs::read(info.active_dir.join(&action.target))?;
+                    let inspected = unpm_engine::first_run::inspect_target_bytes(
+                        action.kind,
+                        unpm_engine::first_run::TargetOs::Linux,
+                        &action.target,
+                        &bytes,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    println!(
+                        "ACTION {} target={} sha256={}",
+                        action.id, action.target, inspected.sha256
+                    );
+                    println!("ARGS {:?}", action.args);
+                    if inspected.is_script {
+                        println!(
+                            "--- SCRIPT ---\n{}\n--- END SCRIPT ---",
+                            inspected.preview_text
+                        );
+                    }
+                    let Some(given) = confirm_sha else {
+                        bail!("refusing to execute without --confirm-sha256 {}", inspected.sha256);
+                    };
+                    ensure!(
+                        inspected.sha256.eq_ignore_ascii_case(given),
+                        "SHA-256 confirmation mismatch (expected {})",
+                        inspected.sha256
+                    );
+                    let consent = unpm_engine::first_run::ConsentBinding::for_action(
+                        &info.product_id,
+                        &info.version,
+                        action,
+                        &inspected.sha256,
+                    );
+                    let outcome = first_run::execute_action(
+                        &paths,
+                        row.id,
+                        &row.root,
+                        &info.active_dir,
+                        &info.product_id,
+                        &info.version,
+                        &info.files,
+                        action,
+                        &consent,
+                    )?;
+                    println!("{} {}", outcome.action_id, state_kebab(&outcome.state));
+                    if !matches!(
+                        outcome.state,
+                        unpm_engine::first_run::FirstRunState::Completed { .. }
+                    ) {
+                        std::process::exit(1);
+                    }
+                    Ok(true)
+                }
+                _ => usage(),
+            }
+        }
         "install" if a.len() >= 2 && a.len() <= 4 => {
             let no_post = a.iter().any(|x| x == "--no-post-process");
             let pos: Vec<&str> = a[1..].iter().map(String::as_str).filter(|x| *x != "--no-post-process").collect();
             ensure!(pos.len() == 1 || pos.len() == 2, "install ID [ROOT] [--no-post-process]");
             let catalog = store::LinuxCatalogStore::open(&paths)?;
-            let (repo, spec) = catalog.spec_for(pos[0])?;
+            let (repo, spec, min_unpm) = catalog.spec_and_min_unpm(pos[0])?;
+            let current = crate::self_update::current();
+            unpm_engine::first_run::check_min_unpm(min_unpm.as_ref(), &current)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let root = if let Some(custom) = pos.get(1) {
                 PathBuf::from(custom)
             } else {
@@ -659,7 +858,10 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
             )
             .context("no stable Linux release available")?;
             let offer = &offers[idx];
-            src.download_and_stage(&root, offer, None, |_, _| {})?;
+            let bytes = src.download_offer_bytes(offer, None, |_, _| {})?;
+            let plock = prepare_and_lock_root(&root)?;
+            let was_installed = backend::inspect_any(&root, false).is_ok();
+            src.stage_offer_bytes(&root, offer, &bytes)?;
             backend::activate_spec(&spec, &root, &offer.version.to_string())?;
             let (_, state) = backend::inspect_any(&root, false)?;
             let pid = library.register(
@@ -670,6 +872,34 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 Some("linux-local-1"),
             )?;
             println!("INSTALLED #{} {} {} {}", pid.0, state.product, state.version, root.display());
+            drop(plock);
+            match backend::load_first_run_info(&root) {
+                Ok(info) if !info.actions.is_empty() => {
+                    match first_run::prepare_disclosures(
+                        &paths,
+                        pid.0,
+                        &root,
+                        &info.active_dir,
+                        &info.product_id,
+                        &info.version,
+                        &info.files,
+                        &info.actions,
+                        was_installed,
+                    ) {
+                        Ok(prepared) => {
+                            for p in prepared {
+                                println!(
+                                    "FIRST_RUN_PENDING {} {} {}",
+                                    pid.0, p.action.id, p.inspected.sha256
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!("FIRST_RUN_WARNING {e:#}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("FIRST_RUN_WARNING {e:#}"),
+            }
             if !no_post
                 && let Ok(Some(entry)) = catalog.entry_for(&state.product)
                 && entry.product.post_process.has_visible_actions()
@@ -725,7 +955,10 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 .find(|r| r.id == id)
                 .context("placement not found")?;
             let catalog = store::LinuxCatalogStore::open(&paths)?;
-            let (repo, spec) = catalog.spec_for(&row.product)?;
+            let (repo, spec, min_unpm) = catalog.spec_and_min_unpm(&row.product)?;
+            let current = crate::self_update::current();
+            unpm_engine::first_run::check_min_unpm(min_unpm.as_ref(), &current)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let src = store::LinuxSource::from_env()?;
             let offers = src.offers_for(&repo, &spec)?;
             let offer = if let Some(ver) = a.get(2) {
@@ -742,7 +975,10 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                     .context("no update available")?;
                 &offers[idx]
             };
-            src.download_and_stage(&row.root, offer, None, |_, _| {})?;
+            let bytes = src.download_offer_bytes(offer, None, |_, _| {})?;
+            let plock = real_dir(&row.root)?;
+            plock.try_lock().context("placement is busy")?;
+            src.stage_offer_bytes(&row.root, offer, &bytes)?;
             backend::activate_spec(&spec, &row.root, &offer.version.to_string())?;
             let (_, state) = backend::inspect_any(&row.root, false)?;
             library.register(
@@ -753,6 +989,34 @@ fn dispatch_desktop_cli(a: &[String]) -> Result<bool> {
                 Some("linux-local-1"),
             )?;
             println!("UPDATED #{} {} -> {}", row.id, row.product, state.version);
+            drop(plock);
+            match backend::load_first_run_info(&row.root) {
+                Ok(info) if !info.actions.is_empty() => {
+                    match first_run::prepare_disclosures(
+                        &paths,
+                        row.id,
+                        &row.root,
+                        &info.active_dir,
+                        &info.product_id,
+                        &info.version,
+                        &info.files,
+                        &info.actions,
+                        true,
+                    ) {
+                        Ok(prepared) => {
+                            for p in prepared {
+                                println!(
+                                    "FIRST_RUN_PENDING {} {} {}",
+                                    row.id, p.action.id, p.inspected.sha256
+                                );
+                            }
+                        }
+                        Err(e) => eprintln!("FIRST_RUN_WARNING {e:#}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("FIRST_RUN_WARNING {e:#}"),
+            }
             Ok(true)
         }
         "launch" if a.len() == 2 => {
@@ -970,5 +1234,39 @@ fn managed_files_are_pinned_per_installation() -> Result<()> {
     assert!(inspect_record(root.path(), v, false).is_err());
     fs::remove_file(dir.join("LICENSE"))?;
     assert!(save().is_err());
+    Ok(())
+}
+
+#[test]
+fn prepare_and_lock_root_handles_permissive_dirs_safely() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+
+    // (a) Non-existent target directory created with 0700 and locked.
+    let fresh = tmp.path().join("nested").join("app");
+    {
+        let _lock = prepare_and_lock_root(&fresh)?;
+        assert_eq!(fresh.symlink_metadata()?.mode() & 0o777, 0o700);
+    }
+
+    // (b) Pre-existing empty 0755 directory tightened to 0700 and locked.
+    let empty_loose = tmp.path().join("empty_loose");
+    fs::create_dir(&empty_loose)?;
+    fs::set_permissions(&empty_loose, fs::Permissions::from_mode(0o755))?;
+    {
+        let _lock = prepare_and_lock_root(&empty_loose)?;
+        assert_eq!(empty_loose.symlink_metadata()?.mode() & 0o777, 0o700);
+    }
+
+    // (c) Pre-existing non-empty 0755 directory rejected fail-closed.
+    let nonempty_loose = tmp.path().join("nonempty_loose");
+    fs::create_dir(&nonempty_loose)?;
+    fs::set_permissions(&nonempty_loose, fs::Permissions::from_mode(0o755))?;
+    fs::write(nonempty_loose.join("keep.txt"), b"x")?;
+    assert!(prepare_and_lock_root(&nonempty_loose).is_err());
+
+    // (d) Symlink rejected fail-closed.
+    let link = tmp.path().join("link_to_fresh");
+    std::os::unix::fs::symlink(&fresh, &link)?;
+    assert!(prepare_and_lock_root(&link).is_err());
     Ok(())
 }

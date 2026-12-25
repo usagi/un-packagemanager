@@ -83,6 +83,21 @@ impl App {
             }
         }
         match key {
+            Key::Named(N::Tab) if self.mods.control_key() && self.page == Page::Update && self.first_run_prompt.is_none() && self.pending.is_none() && !self.details && !self.photo => {
+                let nav = if self.mods.shift_key() {
+                    unuit_ui::tab_sheet::TabNav::Prev
+                } else {
+                    unuit_ui::tab_sheet::TabNav::Next
+                };
+                if let Some(next_i) = unuit_ui::tab_sheet::navigate(
+                    3,
+                    Some(self.update_tab.index()),
+                    nav,
+                    |i| self.update_tab_enabled(i),
+                ) {
+                    self.dispatch(el, Act::SelectUpdateTab(UpdateTab::from_index(next_i)));
+                }
+            }
             Key::Named(N::Tab) if !self.regions.is_empty() => {
                 let n = self.regions.len();
                 let prev = self
@@ -97,15 +112,19 @@ impl App {
                 self.focus = Some(self.regions[i].0);
             }
             Key::Named(N::Escape) if !e.repeat => {
-                if self.pending.is_some() {
+                if self.first_run_prompt.is_some() {
+                    self.dispatch(el, Act::FirstRunDismiss)
+                } else if self.pending.is_some() {
                     self.dispatch(el, Act::Cancel)
-                } else if self.release_notes {
-                    self.release_notes = false
-                } else if self.version_picker {
-                    self.version_picker = false
                 } else if self.details {
-                    self.details = false
-                } else if self.photo || self.page == Page::Update {
+                    self.details = false;
+                    self.shrink_font_scratch();
+                } else if self.photo {
+                    self.dispatch(el, Act::Back)
+                } else if self.page == Page::Update && self.update_tab != UpdateTab::Overview {
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
+                } else if self.page == Page::Update {
                     self.dispatch(el, Act::Back)
                 } else if self.page == Page::Library && !self.query.value().is_empty() {
                     self.dispatch(el, Act::Clear)
@@ -122,7 +141,11 @@ impl App {
                 }
             }
             Key::Named(N::ArrowUp | N::ArrowDown | N::PageUp | N::PageDown)
-                if self.release_notes =>
+                if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes
+                    && self.first_run_prompt.is_none()
+                    && self.pending.is_none()
+                    && !self.details
+                    && !self.photo =>
             {
                 let step: isize = match key {
                     Key::Named(N::ArrowUp) => -1,
@@ -132,18 +155,53 @@ impl App {
                 };
                 self.notes_scroll = (self.notes_scroll as isize + step).max(0) as usize;
             }
-            Key::Named(N::ArrowUp | N::ArrowDown) if self.version_picker => {
+            Key::Named(N::ArrowUp | N::ArrowDown)
+                if self.page == Page::Update && self.update_tab == UpdateTab::Versions
+                    && self.first_run_prompt.is_none()
+                    && self.pending.is_none()
+                    && !self.details
+                    && !self.photo =>
+            {
                 if key == Key::Named(N::ArrowUp) {
                     self.picker_scroll = self.picker_scroll.saturating_sub(1);
                 } else {
                     self.picker_scroll = self.picker_scroll.saturating_add(1);
                 }
             }
-            _ if self.pending.is_some()
+            Key::Named(N::ArrowUp | N::ArrowDown | N::PageUp | N::PageDown)
+                if self.first_run_prompt.is_some() =>
+            {
+                let step: isize = match key {
+                    Key::Named(N::ArrowUp) => -1,
+                    Key::Named(N::ArrowDown) => 1,
+                    Key::Named(N::PageUp) => -10,
+                    _ => 10,
+                };
+                if let Some(p) = &mut self.first_run_prompt {
+                    let cur = p.scroll.get();
+                    let next = (cur as isize + step).clamp(0, p.max_scroll.get() as isize) as usize;
+                    p.scroll.set(next);
+                }
+            }
+            _ if self.first_run_prompt.is_some()
+                || self.pending.is_some()
                 || self.details
-                || self.release_notes
-                || self.version_picker
                 || self.photo => {}
+            Key::Named(N::ArrowLeft | N::ArrowRight) if self.page == Page::Update => {
+                let nav = if key == Key::Named(N::ArrowLeft) {
+                    unuit_ui::tab_sheet::TabNav::Prev
+                } else {
+                    unuit_ui::tab_sheet::TabNav::Next
+                };
+                if let Some(next_i) = unuit_ui::tab_sheet::navigate(
+                    3,
+                    Some(self.update_tab.index()),
+                    nav,
+                    |i| self.update_tab_enabled(i),
+                ) {
+                    self.dispatch(el, Act::SelectUpdateTab(UpdateTab::from_index(next_i)));
+                }
+            }
             Key::Named(N::ArrowLeft | N::ArrowUp | N::ArrowRight | N::ArrowDown) => {
                 self.step(matches!(key, Key::Named(N::ArrowRight | N::ArrowDown)))
             }
@@ -200,7 +258,7 @@ impl App {
         let mut buf = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
         buf.fill(BG);
         self.ipc_blocked.store(
-            self.busy || self.pending.is_some(),
+            self.busy || self.pending.is_some() || self.first_run_prompt.is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
         paint::draw(self, &mut buf, size.width as usize);
@@ -259,7 +317,7 @@ impl ApplicationHandler<Completion> for App {
                 return;
             }
             Completion::OpenUri(uri) => {
-                if self.busy || self.pending.is_some() {
+                if self.busy || self.pending.is_some() || self.first_run_prompt.is_some() {
                     let _ = self.deferred_uris.enqueue_or_dispatch(uri, true);
                 } else {
                     if let Some(w) = self.win.clone() {
@@ -431,30 +489,70 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
-            Completion::Action(msg) => msg,
+            Completion::Action(origin, msg) => (origin, msg),
         };
+        let (origin, msg) = msg;
         self.manual = None;
         self.ack = false;
         self.busy = false;
         self.progress = None;
         self.cancel_flag = None;
-        self.done = msg.is_ok() && self.page == Page::Update;
-        let next_notice = match msg {
-            Ok((msg, id)) => {
+        self.done = msg.is_ok() && origin == ActionOrigin::Update;
+        let next_notice = match &msg {
+            Ok((text, id)) => {
                 if let Some(id) = id {
                     self.page = Page::Library;
                     self.query.clear();
-                    self.selected = Some(id);
+                    self.selected = Some(*id);
                 }
-                msg
+                text.clone()
             }
-            Err(e) => e,
+            Err(e) => e.clone(),
         };
         self.record_notice(next_notice);
+        if origin == ActionOrigin::FirstRun {
+            self.shrink_font_scratch();
+        }
         if let Err(e) = self.reload() {
             self.record_notice(format!("{}  /  {e:#}", self.notice));
             self.rows.clear();
             self.selected = None;
+        }
+        // F-10 / FR-03: auto-open first-run gate ONLY on successful Install or Update.
+        if matches!(origin, ActionOrigin::Install | ActionOrigin::Update)
+            && let Ok((_, Some(pid))) = &msg
+            && self.first_run_prompt.is_none()
+            && self.pending.is_none()
+            && let Some(row) = self.rows.iter().find(|r| r.id == *pid).cloned()
+            && let Some(ref m) = row.manifest
+            && !m.first_run.is_empty()
+        {
+            let is_update = origin == ActionOrigin::Update;
+            match un_packagemanager::first_run::prepare_disclosures(
+                &self.base,
+                row.id,
+                &row.path,
+                m,
+                is_update,
+            ) {
+                Ok(prepared) if !prepared.is_empty() => {
+                    self.first_run_prompt = Some(FirstRunPrompt {
+                        placement_id: row.id,
+                        root: row.path.clone(),
+                        manifest: m.clone(),
+                        items: prepared,
+                        idx: 0,
+                        consented: false,
+                        scroll: std::cell::Cell::new(0),
+                        max_scroll: std::cell::Cell::new(0),
+                    });
+                    if let Err(e) = self.reload() {
+                        self.record_notice(format!("{e:#}"));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => self.record_notice(format!("{}  /  first-run warning: {e:#}", self.notice)),
+            }
         }
         self.pressed = None;
         self.focus = None;
@@ -468,7 +566,8 @@ impl ApplicationHandler<Completion> for App {
             E::Resized(_) | E::ScaleFactorChanged { .. } => {
                 self.pressed = None;
                 self.regions.clear();
-                self.pos = (-1., -1.)
+                self.pos = (-1., -1.);
+                self.shrink_font_scratch();
             }
             E::RedrawRequested => {
                 if self.redraw().is_err() {
@@ -509,10 +608,15 @@ impl ApplicationHandler<Completion> for App {
                 };
                 if dy != 0. {
                     let step = if dy < 0. { 1 } else { -1 };
-                    if self.release_notes {
+                    if let Some(p) = &mut self.first_run_prompt {
+                        let cur = p.scroll.get();
+                        let next =
+                            (cur as isize + step * 3).clamp(0, p.max_scroll.get() as isize) as usize;
+                        p.scroll.set(next);
+                    } else if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes {
                         self.notes_scroll =
                             (self.notes_scroll as isize + step * 3).max(0) as usize;
-                    } else if self.version_picker {
+                    } else if self.page == Page::Update && self.update_tab == UpdateTab::Versions {
                         self.picker_scroll =
                             (self.picker_scroll as isize + step).max(0) as usize;
                     } else if self.page == Page::Library {

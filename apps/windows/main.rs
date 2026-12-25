@@ -71,6 +71,29 @@ enum Page {
     Library,
     Update,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum UpdateTab {
+    #[default]
+    Overview,
+    Versions,
+    ReleaseNotes,
+}
+impl UpdateTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Versions => 1,
+            Self::ReleaseNotes => 2,
+        }
+    }
+    const fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::Versions,
+            2 => Self::ReleaseNotes,
+            _ => Self::Overview,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act {
     Language,
@@ -106,21 +129,32 @@ enum Act {
     CopyPath(u32),
     OpenFolder(u32),
     OpenReleaseNotes,
-    CloseReleaseNotes,
     OpenVersionPicker,
-    CloseVersionPicker,
+    SelectUpdateTab(UpdateTab),
     SelectVersion(usize),
     OpenUrlReleases,
     OpenUrlHomepage,
     CancelTransfer,
     TogglePostProcess(u8),
     ToggleRemoveOption(u8),
+    FirstRunToggleConsent,
+    FirstRunRun,
+    FirstRunSkip,
+    FirstRunDismiss,
+    OpenFirstRunReview(u32),
     OpenDeferredUri,
     DismissDeferredUri,
     SelfInstall,
     Install,
     Photo,
     ManagerUpdate,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActionOrigin {
+    Install,
+    Update,
+    FirstRun,
+    Other,
 }
 enum Completion {
     Wake,
@@ -130,7 +164,7 @@ enum Completion {
     Switched(Result<(), String>),
     Catalog(Result<Vec<un_packagemanager::catalog::Entry>, String>, bool),
     Images(u64, String, media::Art, Option<String>),
-    Action(std::result::Result<(String, Option<u32>), String>),
+    Action(ActionOrigin, std::result::Result<(String, Option<u32>), String>),
     Progress(portable::TransferProgress),
     ProductFeed(String, u64, std::result::Result<Vec<Offer>, String>),
 }
@@ -193,9 +227,8 @@ struct App {
     origin: Option<Arc<origin::Origin>>,
     bundled: Option<PathBuf>,
     details: bool,
-    release_notes: bool,
+    update_tab: UpdateTab,
     notes_scroll: usize,
-    version_picker: bool,
     picker_scroll: usize,
     progress: Option<portable::TransferProgress>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -218,6 +251,17 @@ struct App {
     pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
     ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
     self_installed: bool,
+    first_run_prompt: Option<FirstRunPrompt>,
+}
+struct FirstRunPrompt {
+    placement_id: u32,
+    root: PathBuf,
+    manifest: Manifest,
+    items: Vec<un_packagemanager::first_run::PreparedFirstRun>,
+    idx: usize,
+    consented: bool,
+    scroll: std::cell::Cell<usize>,
+    max_scroll: std::cell::Cell<usize>,
 }
 #[cfg(feature = "rehearsal")]
 fn trial_config(root: &Path) -> Result<()> {
@@ -265,6 +309,7 @@ fn font(latin: &str, jp: &str) -> Result<Fonts> {
         Err(_) => language::set_fonts(false),
     }
     f.add_fallback(face("seguisym.ttf")?);
+    let _ = f.ensure_color_emoji();
     Ok(f)
 }
 impl App {
@@ -370,9 +415,8 @@ impl App {
             },
             bundled: bundled.then(|| dir.canonicalize()).transpose()?,
             details: false,
-            release_notes: false,
+            update_tab: UpdateTab::Overview,
             notes_scroll: 0,
-            version_picker: false,
             picker_scroll: 0,
             progress: None,
             cancel_flag: None,
@@ -395,6 +439,7 @@ impl App {
             pending_open_uri: initial_uri,
             ipc_blocked,
             self_installed: false,
+            first_run_prompt: None,
         };
         h.self_installed = un_packagemanager::self_install::is_healthy_installed(&h.base);
         h.reload()?;
@@ -440,6 +485,23 @@ impl App {
         }
         Ok(h)
     }
+    fn shrink_font_scratch(&mut self) {
+        if let Some(fonts) = &mut self.fonts {
+            for f in fonts.iter_mut() {
+                f.shrink_scratch();
+            }
+        }
+    }
+    fn update_tab_enabled(&self, idx: usize) -> bool {
+        if self.busy {
+            return false;
+        }
+        match UpdateTab::from_index(idx) {
+            UpdateTab::Overview => true,
+            UpdateTab::Versions => self.gate_state(Act::OpenVersionPicker) == GateState::Ready,
+            UpdateTab::ReleaseNotes => self.gate_state(Act::OpenReleaseNotes) == GateState::Ready,
+        }
+    }
     fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
         let id = uri.product_id();
         if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
@@ -447,8 +509,8 @@ impl App {
             self.product = pos;
             self.photo = false;
             self.details = false;
-            self.release_notes = false;
-            self.version_picker = false;
+            self.update_tab = UpdateTab::Overview;
+            self.shrink_font_scratch();
             self.load_art();
             if self.feed_state_for(id) == FeedState::Unverified {
                 let _ = self.feed_for(id.to_owned());
@@ -592,7 +654,7 @@ impl App {
                 ensure!(
                     m.id == entry.product
                         && m.version == entry.version
-                        && m.files[&m.executable()?] == entry.digest,
+                        && m.executable_digest()? == entry.digest,
                     crate::language::msg(crate::language::Msg::ManagerVersionChangedRegisterAgain)
                 );
                 Ok((m, channels::load(&entry.path)?))
@@ -609,6 +671,15 @@ impl App {
                         && problem.is_none()
                         && channels::candidate(&f.offers, Some(&entry.version), channel).is_some()
                 });
+            let first_run_attention = un_packagemanager::first_run::attention_status(
+                &self.base,
+                entry.id,
+                &entry.path,
+                &entry.product,
+                &entry.version.to_string(),
+            )
+            .map(|v| v.len())
+            .map_err(|e| format!("{e:#}"));
             rows.push(Install {
                 name: label(&entry.path),
                 entry,
@@ -616,6 +687,7 @@ impl App {
                 channel,
                 problem,
                 update,
+                first_run_attention,
             });
         }
         if self.bundled.is_some() {
@@ -849,6 +921,11 @@ impl App {
                 None => GateState::Disabled(
                     crate::language::msg(crate::language::Msg::ManagerNoInstallation).into(),
                 ),
+            },
+            SelectUpdateTab(tab) => match tab {
+                UpdateTab::Overview => GateState::Ready,
+                UpdateTab::Versions => self.gate_state(OpenVersionPicker),
+                UpdateTab::ReleaseNotes => self.gate_state(OpenReleaseNotes),
             },
             OpenReleaseNotes => {
                 if self.candidate().is_some() {
@@ -1089,22 +1166,35 @@ impl App {
                 self.manual = None;
                 self.ack = false;
                 self.done = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
             }
             Recommended => {
                 self.manual = None;
                 self.ack = false;
                 self.done = false;
             }
+            SelectUpdateTab(tab) => {
+                let prev = self.update_tab;
+                self.update_tab = tab;
+                match tab {
+                    UpdateTab::Overview => {
+                        if prev != UpdateTab::Overview {
+                            self.shrink_font_scratch();
+                        }
+                    }
+                    UpdateTab::Versions => self.picker_scroll = 0,
+                    UpdateTab::ReleaseNotes => self.notes_scroll = 0,
+                }
+            }
             OpenReleaseNotes => {
                 self.notes_scroll = 0;
-                self.release_notes = true;
+                self.update_tab = UpdateTab::ReleaseNotes;
             }
-            CloseReleaseNotes => self.release_notes = false,
             OpenVersionPicker => {
                 self.picker_scroll = 0;
-                self.version_picker = true;
+                self.update_tab = UpdateTab::Versions;
             }
-            CloseVersionPicker => self.version_picker = false,
             SelectVersion(idx) => {
                 let prod = self
                     .row()
@@ -1116,7 +1206,8 @@ impl App {
                     self.manual = Some(idx);
                     self.ack = false;
                     self.done = false;
-                    self.version_picker = false;
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
                 }
             }
             OpenUrlReleases => {
@@ -1182,8 +1273,8 @@ impl App {
                 let pid = r.product.clone();
                 self.manual = None;
                 self.page = Page::Update;
-                self.release_notes = false;
-                self.version_picker = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
                 if self.feed_state_for(&pid) == FeedState::Unverified {
                     self.feed_for(pid)?;
                 }
@@ -1192,19 +1283,32 @@ impl App {
             }
             Back => {
                 if self.photo {
-                    self.photo = false
+                    self.photo = false;
+                    self.shrink_font_scratch();
                 } else if self.bundled.is_some() {
                     el.exit()
                 } else {
                     self.manual = None;
                     self.page = Page::Library;
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
                     self.sync();
                     self.ack = false;
                     self.done = false
                 }
             }
-            Photo => self.photo = !self.photo,
-            Details => self.details = !self.details,
+            Photo => {
+                self.photo = !self.photo;
+                if !self.photo {
+                    self.shrink_font_scratch();
+                }
+            }
+            Details => {
+                self.details = !self.details;
+                if !self.details {
+                    self.shrink_font_scratch();
+                }
+            }
             Copy => {
                 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 if let RawWindowHandle::Win32(h) =
@@ -1396,6 +1500,140 @@ impl App {
                     task.remove_opts.enforce_invariants();
                 }
             }
+            FirstRunToggleConsent => {
+                if let Some(p) = &mut self.first_run_prompt {
+                    p.consented = !p.consented;
+                }
+            }
+            FirstRunDismiss => {
+                self.first_run_prompt = None;
+                self.shrink_font_scratch();
+                let _ = self.reload();
+            }
+            FirstRunSkip => {
+                if let Some(mut p) = self.first_run_prompt.take() {
+                    if let Some(item) = p.items.get(p.idx) {
+                        let is_terminal = matches!(
+                            item.previous_state,
+                            Some(
+                                unpm_engine::first_run::FirstRunState::Unknown { .. }
+                                    | unpm_engine::first_run::FirstRunState::Completed { .. }
+                                    | unpm_engine::first_run::FirstRunState::Failed { .. }
+                            )
+                        );
+                        if !is_terminal {
+                            match un_packagemanager::first_run::record_declined(
+                                &self.base,
+                                p.placement_id,
+                                &p.root,
+                                &p.manifest,
+                                &item.action,
+                                &item.consent,
+                            ) {
+                                Ok(true) => {
+                                    self.record_notice(crate::language::format(
+                                        crate::language::Msg::ViewFirstRunSkipped,
+                                        &[("id", &item.action.id)],
+                                    ));
+                                }
+                                Ok(false) => {
+                                    self.record_notice(format!(
+                                        "Preserved active/terminal state for: {}",
+                                        item.action.id
+                                    ));
+                                }
+                                Err(e) => {
+                                    // F-16 / FR-05: keep prompt open and surface save failure.
+                                    self.record_notice(format!("{e:#}"));
+                                    self.first_run_prompt = Some(p);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    p.idx += 1;
+                    p.consented = false;
+                    p.scroll.set(0);
+                    if p.idx < p.items.len() {
+                        self.first_run_prompt = Some(p);
+                    } else {
+                        self.shrink_font_scratch();
+                    }
+                    let _ = self.reload();
+                }
+            }
+            FirstRunRun => {
+                if self.busy {
+                    return Ok(());
+                }
+                if let Some(mut p) = self.first_run_prompt.take()
+                    && p.consented
+                    && let Some(item) = p.items.get(p.idx).cloned()
+                {
+                    let base = self.base.clone();
+                    let pid = p.placement_id;
+                    let root = p.root.clone();
+                    let manifest = p.manifest.clone();
+                    p.idx += 1;
+                    p.consented = false;
+                    p.scroll.set(0);
+                    if p.idx < p.items.len() {
+                        self.first_run_prompt = Some(p);
+                    }
+                    self.spawn(ActionOrigin::FirstRun, move || {
+                        let outcome = un_packagemanager::first_run::execute_action(
+                            &base,
+                            pid,
+                            &root,
+                            &manifest,
+                            &item.action,
+                            &item.consent,
+                        )?;
+                        let msg = match outcome.state {
+                            unpm_engine::first_run::FirstRunState::Completed { .. } => {
+                                crate::language::format(
+                                    crate::language::Msg::ViewFirstRunCompleted,
+                                    &[("id", &outcome.action_id)],
+                                )
+                            }
+                            _ => crate::language::format(
+                                crate::language::Msg::ViewFirstRunFailed,
+                                &[("id", &outcome.action_id)],
+                            ),
+                        };
+                        Ok((msg, Some(pid)))
+                    })?;
+                }
+            }
+            OpenFirstRunReview(id) => {
+                if let Some(row) = self.rows.iter().find(|r| r.id == id).cloned()
+                    && let Some(ref m) = row.manifest
+                {
+                    match un_packagemanager::first_run::review_items(
+                        &self.base,
+                        row.id,
+                        &row.path,
+                        m,
+                    ) {
+                        Ok(items) if !items.is_empty() => {
+                            self.first_run_prompt = Some(FirstRunPrompt {
+                                placement_id: row.id,
+                                root: row.path.clone(),
+                                manifest: m.clone(),
+                                items,
+                                idx: 0,
+                                consented: false,
+                                scroll: std::cell::Cell::new(0),
+                                max_scroll: std::cell::Cell::new(0),
+                            });
+                        }
+                        Ok(_) => {
+                            let _ = self.reload();
+                        }
+                        Err(e) => self.record_notice(format!("{e:#}")),
+                    }
+                }
+            }
             OpenDeferredUri => {
                 if !self.busy
                     && self.pending.is_none()
@@ -1420,7 +1658,10 @@ impl App {
                 self.record_notice(msg);
             }
             Confirm => self.confirm()?,
-            Cancel => self.pending = None,
+            Cancel => {
+                self.pending = None;
+                self.shrink_font_scratch();
+            }
             Accept(id) if self.page == Page::Update && self.selected == Some(id) && self.ack => {
                 let r = self
                     .row()
@@ -1441,10 +1682,20 @@ impl App {
                         || LaunchMode::for_product(&r.product) == LaunchMode::Application,
                     crate::language::msg(crate::language::Msg::ManagerStopTheServiceAndUpdateFrom)
                 );
+                if let Some(entry) = self.shelf.entries.iter().find(|e| e.product.id == r.product) {
+                    unpm_engine::first_run::check_min_unpm(
+                        entry.product.min_unpm().as_ref(),
+                        &manager::current(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
                 let base = self.base.clone();
+                let rid = r.id;
 
                 self.ack = false;
-                self.spawn_with_progress(move |cancel, on_progress| {
+                self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
+                    // R3-03: hold external placement lock for the entire update operation.
+                    let _ext_lock = portable::placement_lock(&base, rid)?;
                     let expected = validate(&r)?;
                     verify_offer(&src, &offer)?;
                     ensure!(
@@ -1501,7 +1752,7 @@ impl App {
                             })
                             .context(crate::language::msg(crate::language::Msg::ManagerUpdatedRegisterAgain))?;
                         current.version = new.version.clone();
-                        current.digest = new.files[&new.executable()?].clone();
+                        current.digest = new.executable_digest()?.to_owned();
                         Ok(())
                     });
                     if closed {
@@ -1515,7 +1766,7 @@ impl App {
                             crate::language::msg(crate::language::Msg::ManagerUpdatedFilesVerified)
                         }
                         .into(),
-                        None,
+                        Some(rid),
                     ))
                 })?;
             }
@@ -1525,11 +1776,12 @@ impl App {
     }
     fn spawn(
         &mut self,
+        origin: ActionOrigin,
         op: impl FnOnce() -> Result<(String, Option<u32>)> + Send + 'static,
     ) -> Result<()> {
         let proxy = self.proxy.clone();
         std::thread::Builder::new().spawn(move || {
-            let _ = proxy.send_event(Completion::Action(op().map_err(|e| format!("{e:#}"))));
+            let _ = proxy.send_event(Completion::Action(origin, op().map_err(|e| format!("{e:#}"))));
         })?;
         self.busy = true;
         self.progress = None;
@@ -1541,6 +1793,7 @@ impl App {
     }
     fn spawn_with_progress(
         &mut self,
+        origin: ActionOrigin,
         op: impl FnOnce(
                 &std::sync::atomic::AtomicBool,
                 &mut dyn FnMut(portable::TransferProgress),
@@ -1557,6 +1810,7 @@ impl App {
                 let _ = progress_proxy.send_event(Completion::Progress(p));
             };
             let _ = proxy.send_event(Completion::Action(
+                origin,
                 op(&cancel_worker, &mut emit).map_err(|e| format!("{e:#}")),
             ));
         })?;
@@ -1727,6 +1981,24 @@ mod ui_gate_tests {
         let with_creds = ["https://", "u", ":", "p", "@github.com/"].concat();
         assert!(!https_url_ok(&with_creds));
         assert!(!https_url_ok("https://github.com/\nfoo"));
+    }
+
+    #[test]
+    fn color_emoji_and_shrink_scratch_smoke() {
+        let mut f = font("segoeui.ttf", "meiryo.ttc").expect("system UI font");
+        let status = f.color_emoji_status();
+        let _ = status.available();
+        f.shrink_scratch();
+    }
+
+    #[test]
+    fn update_tab_navigation_skips_disabled_tabs() {
+        use unuit_ui::tab_sheet::{TabNav, navigate};
+        assert_eq!(navigate(3, Some(0), TabNav::Next, |i| i != 2), Some(1));
+        assert_eq!(navigate(3, Some(1), TabNav::Next, |i| i != 2), Some(0));
+        assert_eq!(navigate(3, Some(0), TabNav::Prev, |i| i != 2), Some(1));
+        assert_eq!(navigate(3, Some(2), TabNav::First, |i| i != 2), Some(0));
+        assert_eq!(navigate(3, Some(0), TabNav::Last, |i| i != 2), Some(1));
     }
 }
 include!("events.rs");
@@ -2048,6 +2320,122 @@ fn entry() -> Result<()> {
         }
         return Ok(());
     }
+    if args.first().is_some_and(|a| a.starts_with("first-run-")) {
+        let _ = unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
+        let usage = || -> ! {
+            eprintln!("usage: first-run-status <id> | first-run-exec <id> <action-id> [--confirm-sha256 <sha256>]");
+            std::process::exit(2);
+        };
+        let state_kebab = |s: &unpm_engine::first_run::FirstRunState| -> String {
+            serde_json::to_value(s)
+                .ok()
+                .and_then(|v| v["state"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".into())
+        };
+        match args[0].as_str() {
+            "first-run-status" => {
+                if args.len() != 2 {
+                    usage();
+                }
+                let Ok(id) = args[1].parse::<u32>() else {
+                    usage();
+                };
+                let idx = Index::load(&base)?;
+                let entry = idx.entries.iter().find(|e| e.id == id).context("placement not found")?;
+                let store = unpm_engine::first_run::FirstRunStore::new(&base);
+                let file = match portable::lock(&entry.path) {
+                    Ok(_lock) => store.recover_stale(entry.id, &entry.path)?,
+                    Err(_) => store.load(entry.id, &entry.path)?,
+                };
+                for r in file.records {
+                    println!("{} {} {} {}", r.action_id, r.target, state_kebab(&r.state), r.target_sha256);
+                }
+                return Ok(());
+            }
+            "first-run-exec" => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let Ok(id) = args[1].parse::<u32>() else {
+                    usage();
+                };
+                let action_id = &args[2];
+                let valid_action_id = !action_id.is_empty()
+                    && action_id.len() <= 64
+                    && !action_id.starts_with('-')
+                    && action_id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+                if !valid_action_id {
+                    usage();
+                }
+                let mut confirm_sha: Option<&str> = None;
+                let mut i = 3usize;
+                while i < args.len() {
+                    if args[i] == "--confirm-sha256" {
+                        if confirm_sha.is_some()
+                            || i + 1 >= args.len()
+                            || args[i + 1].starts_with('-')
+                        {
+                            usage();
+                        }
+                        confirm_sha = Some(args[i + 1].as_str());
+                        i += 2;
+                    } else {
+                        usage();
+                    }
+                }
+                let idx = Index::load(&base)?;
+                let entry = idx.entries.iter().find(|e| e.id == id).context("placement not found")?;
+                let manifest = Manifest::load(&entry.path)?;
+                let action = manifest
+                    .first_run
+                    .iter()
+                    .find(|a| a.id == *action_id)
+                    .context("first-run action not found")?;
+                let bytes = std::fs::read(entry.path.join(&action.target))?;
+                let inspected = unpm_engine::first_run::inspect_target_bytes(
+                    action.kind,
+                    unpm_engine::first_run::TargetOs::Windows,
+                    &action.target,
+                    &bytes,
+                )?;
+                println!("ACTION {} target={} sha256={}", action.id, action.target, inspected.sha256);
+                println!("ARGS {:?}", action.args);
+                if inspected.is_script {
+                    println!("--- SCRIPT ---\n{}\n--- END SCRIPT ---", inspected.preview_text);
+                }
+                let Some(given) = confirm_sha else {
+                    anyhow::bail!("refusing to execute without --confirm-sha256 {}", inspected.sha256);
+                };
+                ensure!(
+                    inspected.sha256.eq_ignore_ascii_case(given),
+                    "SHA-256 confirmation mismatch (expected {})",
+                    inspected.sha256
+                );
+                let consent = unpm_engine::first_run::ConsentBinding::for_action(
+                    &manifest.id,
+                    &manifest.version.to_string(),
+                    action,
+                    &inspected.sha256,
+                );
+                let outcome = un_packagemanager::first_run::execute_action(
+                    &base,
+                    entry.id,
+                    &entry.path,
+                    &manifest,
+                    action,
+                    &consent,
+                )?;
+                println!("{} {}", outcome.action_id, state_kebab(&outcome.state));
+                if !matches!(outcome.state, unpm_engine::first_run::FirstRunState::Completed { .. }) {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            _ => usage(),
+        }
+    }
     if args.first().map(String::as_str) == Some("--open-uri") {
         let raw = args.get(1).context("missing URI after --open-uri")?.clone();
         let parsed = unpm_engine::ipc::parse_unpm_uri(&raw)?;
@@ -2099,7 +2487,7 @@ fn main() {
         }
         if std::env::args()
             .nth(1)
-            .is_some_and(|a| a.starts_with("self-"))
+            .is_some_and(|a| a.starts_with("self-") || a.starts_with("first-run-"))
         {
             eprintln!("{e:#}");
             std::process::exit(1)

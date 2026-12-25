@@ -26,6 +26,7 @@ struct Install {
     name: String,
     update: bool,
     problem: Option<String>,
+    first_run_attention: std::result::Result<usize, String>,
 }
 impl std::ops::Deref for Install {
     type Target = Entry;
@@ -181,7 +182,7 @@ impl Index {
                     )
                 );
                 r.version = expected.version.clone();
-                r.digest = expected.files[&expected.executable()?].clone();
+                r.digest = expected.executable_digest()?.to_owned();
                 return Ok(r.id);
             }
             let counter_path = base.join("library-counter-v1");
@@ -203,7 +204,7 @@ impl Index {
                 path,
                 pinned: false,
                 version: expected.version.clone(),
-                digest: expected.files[&expected.executable()?].clone(),
+                digest: expected.executable_digest()?.to_owned(),
             });
             Ok(data.last)
         })
@@ -351,41 +352,135 @@ impl App {
                     .map(|r| r.path.clone())
                     .collect();
                 if remove_opts.move_to_trash || remove_opts.remove_side_effects {
-                    self.spawn(move || {
+                    self.spawn(ActionOrigin::Other, move || {
+                        // R3-03: hold external placement lock across the entire uninstall,
+                        // including Recycle Bin move after releasing in-dir `.unpm.lock`.
+                        let _ext_lock = portable::placement_lock(&base, entry.id)?;
                         let lock_guard = if entry.path.is_dir() {
                             Some(portable::lock(&entry.path)?)
                         } else {
                             None
                         };
+                        // R2-07: acquire placement lock BEFORE journal.start and only touch
+                        // journal records through the lease returned by a successful start().
+                        let journal = unpm_engine::journal::OperationJournal::new(&base);
+                        let journal_lease = journal
+                            .start(
+                                entry.id,
+                                unpm_engine::journal::OperationKind::Uninstall,
+                                &entry.product,
+                            )
+                            .ok();
                         if remove_opts.move_to_trash {
-                            un_packagemanager::uninstall::validate_target_only(
+                            if let Err(e) = un_packagemanager::uninstall::validate_target_only(
                                 &base,
                                 &entry.path,
                                 &other_placements,
-                            )?;
+                            ) {
+                                if let Some(ref lease) = journal_lease {
+                                    let _ = journal.record_step(
+                                        lease,
+                                        "validate-trash",
+                                        unpm_engine::journal::OperationPhase::StepFailed,
+                                        Some(format!("{e:#}")),
+                                    );
+                                }
+                                return Err(e);
+                            }
                         }
                         let mut parts = Vec::new();
                         if remove_opts.remove_side_effects {
-                            let notes = un_packagemanager::post_process::cleanup_placement(
+                            match un_packagemanager::post_process::cleanup_placement(
                                 &base,
                                 &entry.product,
                                 entry.id,
                                 &entry.path,
-                            )?;
-                            if !notes.is_empty() {
-                                parts.push(notes.join(", "));
+                            ) {
+                                Ok(notes) => {
+                                    if let Some(ref lease) = journal_lease {
+                                        let _ = journal.record_step(
+                                            lease,
+                                            "cleanup-side-effects",
+                                            unpm_engine::journal::OperationPhase::StepDone,
+                                            None,
+                                        );
+                                    }
+                                    if !notes.is_empty() {
+                                        parts.push(notes.join(", "));
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(ref lease) = journal_lease {
+                                        let _ = journal.record_step(
+                                            lease,
+                                            "cleanup-side-effects",
+                                            unpm_engine::journal::OperationPhase::StepFailed,
+                                            Some(format!("{e:#}")),
+                                        );
+                                    }
+                                    return Err(e);
+                                }
                             }
                         }
                         if remove_opts.move_to_trash {
                             // Release placement lock and remove lockfile right before Shell Recycle Bin move.
                             drop(lock_guard);
                             let _ = fs::remove_file(entry.path.join(".unpm.lock"));
-                            un_packagemanager::uninstall::move_dir_to_recycle_bin(&entry.path)?;
+                            match un_packagemanager::uninstall::move_dir_to_recycle_bin(&entry.path) {
+                                Ok(()) => {
+                                    if let Some(ref lease) = journal_lease {
+                                        let _ = journal.record_step(
+                                            lease,
+                                            "move-to-trash",
+                                            unpm_engine::journal::OperationPhase::StepDone,
+                                            None,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(ref lease) = journal_lease {
+                                        let _ = journal.record_step(
+                                            lease,
+                                            "move-to-trash",
+                                            unpm_engine::journal::OperationPhase::StepFailed,
+                                            Some(format!("{e:#}")),
+                                        );
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         } else {
                             drop(lock_guard);
                         }
                         if remove_opts.unregister {
-                            Index::edit(&base, &entry, true)?;
+                            if let Err(e) = Index::edit(&base, &entry, true) {
+                                if let Some(ref lease) = journal_lease {
+                                    let _ = journal.record_step(
+                                        lease,
+                                        "unregister",
+                                        unpm_engine::journal::OperationPhase::StepFailed,
+                                        Some(format!("{e:#}")),
+                                    );
+                                }
+                                return Err(e);
+                            }
+                            if let Some(ref lease) = journal_lease {
+                                let _ = journal.record_step(
+                                    lease,
+                                    "unregister",
+                                    unpm_engine::journal::OperationPhase::StepDone,
+                                    None,
+                                );
+                            }
+                        }
+                        if let Some(ref lease) = journal_lease {
+                            let _ = journal.record_step(
+                                lease,
+                                "done",
+                                unpm_engine::journal::OperationPhase::Completed,
+                                None,
+                            );
+                            let _ = journal.clear_if_completed(lease);
                         }
                         let summary_msg = match (remove_opts.move_to_trash, remove_opts.unregister) {
                             (true, true) => crate::language::msg(
@@ -416,7 +511,7 @@ impl App {
                 }
             }
             Intent::Register(m) => {
-                self.spawn(move || {
+                self.spawn(ActionOrigin::Other, move || {
                     let id = Index::register(&base, &path, &m)?;
                     Ok((
                         crate::language::format(
@@ -434,7 +529,7 @@ impl App {
             Intent::Migrate(offer) => {
                 let src = self.source.clone();
                 let channel = self.install_channel;
-                self.spawn(move || {
+                self.spawn(ActionOrigin::Other, move || {
                     verify_offer(&src, &offer)?;
                     let m = un_packagemanager::legacy::migrate(&path, &src, &offer)?;
                     channels::save(&path, channel).context(crate::language::msg(
@@ -456,10 +551,17 @@ impl App {
                         .into();
             }
             Intent::New(offer) => {
+                if let Some(entry) = self.shelf.entries.iter().find(|e| e.product.id == offer.policy.id) {
+                    unpm_engine::first_run::check_min_unpm(
+                        entry.product.min_unpm().as_ref(),
+                        &manager::current(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
                 let src = self.source.clone();
                 let channel = self.install_channel;
                 let prod_name = self.shelf.title(&offer.policy.id).to_owned();
-                self.spawn_with_progress(move |cancel, on_progress| {
+                self.spawn_with_progress(ActionOrigin::Install, move |cancel, on_progress| {
                     for dir in path
                         .parent()
                         .context(crate::language::msg(

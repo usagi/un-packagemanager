@@ -12,7 +12,7 @@
 | 製品・同梱マネージャー | 2.2.0、1.0.0 | それぞれ独立した [SemVer](VERSIONING.md)。製品版は Releases、同梱版は管理情報で照合 |
 | データ改訂 | Git コミット、各画像の SHA-256 | 説明・画像の差替えで schema を上げない |
 
-v1 で許す拡張は省略しても挙動に影響しない `[extensions.<名前>]` 配下の情報に限る。読者は無視できる。実行・配布条件や必須項目の変更、既存キーの型・意味の変更は次の schema とする。通常の表は未知のキーを拒否する。版を省略したときや文字列の "1" を v1 と推測しない。探索では新しい未対応 schema を診断して当該製品だけを飛ばす。個別検査は非ゼロ終了。v1 の不正や取得失敗、重複 ID、不完全な検索では一括結果を確定しない。
+v1 で許す拡張は省略しても挙動に影響しない `[extensions.<名前>]` 配下の情報に限る。読者は無視できる（例外として `[extensions].min-unpm` は旧クライアントが無視する一方、`2.5.0+` では厳格 SemVer 下限ゲートとして強制される）。実行・配布条件や必須項目の変更、既存キーの型・意味の変更は次の schema とする。通常の表は未知のキーを拒否する。版を省略したときや文字列の "1" を v1 と推測しない。探索では新しい未対応 schema を診断して当該製品だけを飛ばす。個別検査は非ゼロ終了。v1 の不正や取得失敗、重複 ID、不完全な検索では一括結果を確定しない。
 
 ## 例
 
@@ -155,3 +155,13 @@ commands = ["sample"]
 ### `catalog-v2` の最小 binding
 
 `catalog-v2/binding-<id>.json` は `(id, repository_id, repo)`（および任意の `executable`）のみを固定し、ファイル集合や `schema` 番号を固定しない。これにより `schema = 1/2` から `schema = 4` への更新や管理対象ファイル数の増減で全製品のカタログ更新が止まらない。1 製品の `repository_id` / `repo` 不一致が発生した場合も、当該製品だけを隔離して他の製品更新は継続する。既存の `catalog-v1` は読み取り専用フォールバックとして保全し削除しない。
+
+## `first-run` 安全実行ゲート（`2.5.0`）
+
+リモート `unpm-catalog.toml` には `first-run` の実行対象・引数・スクリプトを**記載しない**。すべての宣言は SHA-256 検証済みのリリースアーカイブ内部に限定する。
+
+- **旧クライアント向け下限通知（M-21）**: `[extensions]` に `min-unpm = "2.5.0"`（厳格 SemVer、build metadata 不可）を記載できる。`2.0.0〜2.4.1` のパーサーは `[extensions]` を無視して互換性を保ち、`2.5.0+` では不正値を検証エラーとして拒否し、導入・更新開始前に下限検査を行う。
+- **Windows `un-package.json` schema `3`**: 従来の `schema = 2` に加えて、`min_unpm`（必須強制の下限）、版固有 `executable`（`.exe` 限定・管理本体予約名不可・`files` 収録必須、M-22）、および `first_run` 配列（最大 8 件・既定 OFF のみ・`on` 不可）をサポートする。非 UNVET 製品はアーカイブ内マニフェストを先行検証して版ごとのファイル構成変更を許可し、追加ファイルが未管理の既存ファイルと衝突する場合は適用前に拒否する。
+- **GNU/Linux `unpm-first-run.json`**: `schema = 1`・任意の `min_unpm`・`actions` 配列（`executable` は ELF 必須 / `posix-script` は BOM 禁止・CR 禁止・`#!` 必須、最大 8 件・既定 OFF のみ）。実行時の作業フォルダーは書き込み可能な製品別 `UNPM_APP_DATA_DIR`（`0700`）とし、`active_dir`（`UNPM_INSTALL_ROOT`）の変更は実行前後の `inspect_any` および版・ダイジェスト一致検査で検出する。Windows の実行時作業フォルダーは配置ルート（`root`）とし、`on_remove_hint_*` は `2.5.0` では入力検証のみ行い UI 表示は将来版に送る。`un-agent-link` 等の旧構成および `2.4.1` 導入済みの記録（`first_run` 欄欠落）との互換性を維持し、旧版に未対応宣言が含まれる場合は物理配置検査を妨げず `first-run` 読込のみエラーとする。
+- **実行・同意・回復契約（R-19）**: スクリプトは 64 KiB 以下・厳格 UTF-8・制御/BiDi 文字拒否（PowerShell 非 ASCII は UTF-8 BOM 必須かつ単独 CR 拒否、POSIX は BOM/CR 禁止＋`#!` 必須）。同意は `(product_id, version, action_id, target, target_sha256, kind, args)` に暗号学的バインドする。状態は `side-effects-v1` と独立した `first-run-v1`（配置単位のロックで更新を直列化）に保存し、配置ロックを取得できた場合のみ中断された `running` を `unknown` へ昇格させ（実行中の照会や更新では変更しない）、`unknown` の自動再試行・自動再提示を行わない。親プロセス終了後は成否を問わず管理対象の Job Object（Windows）/ プロセスグループ（GNU/Linux）に属する背景プロセスを終了してパイプ保持・残留を防ぎ、プロセスグループから分離した子孫に対しても有期限ドレインにより待機を打ち切る（強制終了の待機も有期限）。
+- **CLI 契約（Windows / GNU/Linux 共通）**: `install` / `update` は `first-run` を自動実行せず `FIRST_RUN_PENDING <placement-id> <action-id> <sha256>` を通知する（Linux）。Windows ランチャーからの委譲時も `first-run-*` は同期 CLI として標準入出力と終了コードをそのまま伝搬する。`first-run-status <id>` は `<action-id> <target> <state> <sha256>`（kebab-case）を出力し、`first-run-exec <id> <action-id> [--confirm-sha256 <sha256>]` は対象・引数・スクリプト全文を開示した上で確認値一致時のみ実行する（`completed` 以外は終了コード `1`、未知・重複・余剰・不足・非数値 ID などの用法エラーは stderr 出力のうえ終了コード `2`）。`unpm://` URI 起動からは `first-run` を実行しない。

@@ -775,12 +775,36 @@ impl Sheet<'_> {
             return;
         }
         let curve = |t: f32| y + 36. * (t - 0.5).powi(2);
-        for j in 0..w as usize {
-            let k = j as f32;
-            self.dot(x + k, curve(k / w), 0.72, 0x776496);
-            if j % 4 == 0 {
-                self.dot(x + k, curve(k / w) + 5., 0.6, 0x504566)
-            }
+        let (ox, oy) = self.off;
+        let main_pts: Vec<unuit_ui::software::PolyPoint> = (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.;
+                let fade = 1. - (2. * t - 1.).abs();
+                unuit_ui::software::PolyPoint {
+                    x: x + ox + t * w,
+                    y: oy + curve(t),
+                    color: 0x8b75b2,
+                    alpha: 0.25 + 0.65 * fade,
+                }
+            })
+            .collect();
+        let sub_pts: Vec<unuit_ui::software::PolyPoint> = (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.;
+                let fade = 1. - (2. * t - 1.).abs();
+                unuit_ui::software::PolyPoint {
+                    x: x + ox + t * w,
+                    y: oy + curve(t) + 5.,
+                    color: 0x5c4f78,
+                    alpha: 0.15 + 0.40 * fade,
+                }
+            })
+            .collect();
+        {
+            let mut c = self.canvas(0);
+            c.polyline_additive(&main_pts, 4.5, 0.18, false);
+            c.polyline_alpha(&main_pts, 1.5, false);
+            c.polyline_alpha(&sub_pts, 1.0, false);
         }
         for (i, row) in rows.iter().enumerate() {
             let t = (i as f32 + 0.5) / rows.len() as f32;
@@ -788,6 +812,15 @@ impl Sheet<'_> {
             let on = id == Some(row.id);
             let hit = area(a - 18., b - 18., 36., 48.);
             if on || self.hot(hit) {
+                let mut c = self.canvas(0);
+                c.glow_disc_additive(
+                    a + ox,
+                    b + oy,
+                    18.,
+                    if on { GOLD } else { LILAC },
+                    if on { 0.32 } else { 0.16 },
+                );
+                drop(c);
                 self.dot(a, b, 13., SEL);
                 self.shape(
                     area(a - 13., b - 13., 26., 26.),
@@ -1042,11 +1075,44 @@ impl Sheet<'_> {
         // Compact horizontal layout when stacked vertically at narrow viewport sizes.
         if detail_b.h < 280. {
             let mut dy = detail_b.y + 12.;
+            let has_fr_note = matches!(&r.first_run_attention, Ok(n) if *n > 0)
+                || r.first_run_attention.is_err();
             let pbtn_w = 108.;
-            let head_w = (dw - pbtn_w * 2. - 14.).max(100.);
+            let btn_y = detail_b.bottom() - 46.;
+            let header_fr_w = 112.;
+            let path_lines_cap = if has_fr_note && detail_b.h < 210. { 1 } else { 2 };
+            let est_path_h = if app.show_full_path {
+                if path_lines_cap == 1 { 18. } else { 34. }
+            } else {
+                22.
+            };
+            let est_avail_bottom = dy + 42. + est_path_h + 8. + 22.;
+            let put_fr_in_header = has_fr_note && (btn_y - est_avail_bottom < 26.);
+            let right_reserve = if put_fr_in_header {
+                pbtn_w * 2. + header_fr_w + 20.
+            } else {
+                pbtn_w * 2. + 14.
+            };
+            let head_w = (dw - right_reserve).max(90.);
             self.txt(dx, dy, head_w, 12., 0, LILAC, app.shelf.title(&r.product));
             self.txt(dx, dy + 15., head_w, 17., 1, TEXT, &r.name);
             let px = dx + dw - pbtn_w * 2. - 6.;
+            if put_fr_in_header {
+                let fx = px - header_fr_w - 6.;
+                match &r.first_run_attention {
+                    Ok(n) if *n > 0 => {
+                        let fr_label = crate::language::format(
+                            crate::language::Msg::ViewFirstRunReview,
+                            &[("count", &n.to_string())],
+                        );
+                        self.button(OpenFirstRunReview(r.id), area(fx, dy + 8., header_fr_w, 26.), &fr_label, 0);
+                    }
+                    Err(_) => {
+                        self.txt(fx, dy + 12., header_fr_w, 11., 1, 0xf27d9b, "first-run error");
+                    }
+                    _ => {}
+                }
+            }
             self.button_gated(
                 PathInfo(r.id),
                 area(px, dy + 8., pbtn_w, 26.),
@@ -1072,7 +1138,7 @@ impl Sheet<'_> {
                 let mut canvas = self.canvas(0);
                 let lines: Vec<_> = canvas
                     .prepare(&full_path, 12., 16., Mode::Wrap(dw))
-                    .map(|t| t.plan().lines().take(2).map(|l| l.bytes()).collect())
+                    .map(|t| t.plan().lines().take(path_lines_cap).map(|l| l.bytes()).collect())
                     .unwrap_or_default();
                 drop(canvas);
                 if lines.is_empty() {
@@ -1092,7 +1158,6 @@ impl Sheet<'_> {
             self.line(dx, dy, dw, LINE);
             dy += 8.;
 
-            let btn_y = detail_b.bottom() - 46.;
             if let Some(problem) = &r.problem {
                 self.txt(dx, dy, dw, 13., 1, GOLD, crate::language::msg(crate::language::Msg::ViewInstallationUnavailable));
                 self.txt(dx, dy + 18., dw, 12., 0, SOFT, problem);
@@ -1128,6 +1193,23 @@ impl Sheet<'_> {
                 tone_color(fs_state.tone(cand.is_some())),
                 &cand.map_or_else(|| app.status_for(&r.product).into(), |o| o.version.to_string()),
             );
+            // R2-02 / R3-04: place first-run review strictly between Available and bottom buttons.
+            if has_fr_note && !put_fr_in_header {
+                let fy = dy + 24.;
+                match &r.first_run_attention {
+                    Ok(n) if *n > 0 => {
+                        let fr_label = crate::language::format(
+                            crate::language::Msg::ViewFirstRunReview,
+                            &[("count", &n.to_string())],
+                        );
+                        self.button(OpenFirstRunReview(r.id), area(dx, fy, dw, 24.), &fr_label, 0);
+                    }
+                    Err(_) => {
+                        self.txt(dx, fy + 3., dw, 12., 1, 0xf27d9b, "first-run state error");
+                    }
+                    _ => {}
+                }
+            }
 
             let is_app = LaunchMode::for_product(&r.product) == LaunchMode::Application;
             let gap = 6.;
@@ -1283,7 +1365,15 @@ impl Sheet<'_> {
         dy += 38.;
 
         let footer_y = detail_b.bottom() - 40.;
-        if !app.show_full_path && detail_b.h >= 370. && footer_y - dy >= 220. {
+        let has_fr_note = matches!(&r.first_run_attention, Ok(n) if *n > 0)
+            || r.first_run_attention.is_err();
+        let sec_y = footer_y - 46.;
+        let pri_y = sec_y - 48.;
+        // R3-04: compare exact post-orbit Available-row bottom against the upper bound of
+        // the first-run button / service hint so overlap can never occur at 1000x640/644/645.
+        let lower_top = if has_fr_note { pri_y - 38. } else { pri_y - 26. };
+        let post_orbit_avail_bottom = dy + 74. + 12. + 28. + 26.;
+        if !app.show_full_path && detail_b.h >= 370. && post_orbit_avail_bottom <= lower_top {
             let first = app.rows.iter().position(|v| v.id == r.id).unwrap_or(0) / 7 * 7;
             self.orbit(
                 dx,
@@ -1376,6 +1466,24 @@ impl Sheet<'_> {
                 0,
                 &app.gate_state(Forget(r.id)),
             );
+            match &r.first_run_attention {
+                Ok(n) if *n > 0 => {
+                    let fr_label = crate::language::format(
+                        crate::language::Msg::ViewFirstRunReview,
+                        &[("count", &n.to_string())],
+                    );
+                    self.button(
+                        OpenFirstRunReview(r.id),
+                        area(dx, pri_y - 34., dw, 28.),
+                        &fr_label,
+                        0,
+                    );
+                }
+                Err(_) => {
+                    self.txt(dx, pri_y - 30., dw, 12., 1, 0xf27d9b, "first-run state error");
+                }
+                _ => {}
+            }
         } else {
             self.txt(
                 dx,
@@ -1421,19 +1529,37 @@ impl Sheet<'_> {
                 0,
                 &app.gate_state(Forget(r.id)),
             );
+            match &r.first_run_attention {
+                Ok(n) if *n > 0 => {
+                    let fr_label = crate::language::format(
+                        crate::language::Msg::ViewFirstRunReview,
+                        &[("count", &n.to_string())],
+                    );
+                    self.button(
+                        OpenFirstRunReview(r.id),
+                        area(dx, sec_y + 44., dw, 28.),
+                        &fr_label,
+                        0,
+                    );
+                }
+                Err(_) => {
+                    self.txt(dx, sec_y + 46., dw, 12., 1, 0xf27d9b, "first-run state error");
+                }
+                _ => {}
+            }
         }
     }
 
-    fn plan(&mut self, a: &App) {
+    fn plan(&mut self, a: &mut App) {
         let (w, h) = (self.w, self.h);
         let cw = (w - 80.).min(940.).max(660.);
         let cx = ((w - cw) * 0.5).max(24.);
-        let compact = h < 600.;
+        let compact = h < 580.;
 
-        self.brand(cx, if compact { 16. } else { 24. }, false);
+        self.brand(cx, if compact { 12. } else { 24. }, false);
         self.txt(
             cx + 158.,
-            if compact { 22. } else { 30. },
+            if compact { 18. } else { 30. },
             cw - 490.,
             15.,
             1,
@@ -1446,13 +1572,13 @@ impl Sheet<'_> {
         );
         self.button(
             Language,
-            area(cx + cw - 332., if compact { 14. } else { 22. }, 128., 32.),
+            area(cx + cw - 332., if compact { 12. } else { 22. }, 128., 32.),
             language::label(),
             0,
         );
         self.txt(
             cx + cw - 190.,
-            if compact { 22. } else { 30. },
+            if compact { 20. } else { 30. },
             190.,
             13.,
             1,
@@ -1463,15 +1589,15 @@ impl Sheet<'_> {
                 crate::language::msg(crate::language::Msg::ViewTestWindows)
             },
         );
-        let rule_y = if compact { 58. } else { 74. };
+        let rule_y = if compact { 52. } else { 74. };
         self.line(cx, rule_y, cw, LINE);
 
-        let title_y = if compact { 70. } else { 92. };
+        let title_y = if compact { 60. } else { 88. };
         self.txt(
             cx,
             title_y,
             (cw - 460.).max(180.),
-            25.,
+            if compact { 21. } else { 25. },
             1,
             TEXT,
             if a.done {
@@ -1482,27 +1608,33 @@ impl Sheet<'_> {
                 crate::language::msg(crate::language::Msg::PlanTitle)
             },
         );
-        let id = a.row().map_or("", |r| r.product.as_str());
-        let icon = a.shelf.icon(id);
-        let left = if icon.is_some() { cx + 76. } else { cx };
-        let prod_y = if compact { 118. } else { 146. };
-        self.icon(cx, prod_y + 4., 56., icon);
-        self.txt(left, prod_y, cw - (left - cx) - 270., 24., 2, TEXT, a.shelf.title(id));
+        let id = a.row().map_or("", |r| r.product.as_str()).to_owned();
+        let icon = a.shelf.icon(&id);
+        let left = if icon.is_some() { cx + if compact { 58. } else { 72. } } else { cx };
+        let prod_y = if compact { 100. } else { 134. };
+        self.icon(cx, prod_y + 2., if compact { 44. } else { 52. }, icon);
+        self.txt(
+            left,
+            prod_y,
+            cw - (left - cx) - 16.,
+            if compact { 20. } else { 24. },
+            2,
+            TEXT,
+            a.shelf.title(&id),
+        );
 
-        if let Some(r) = a.row() {
-            let path_y = if compact { 150. } else { 184. };
-            let ch_y = if compact { 68. } else { 90. };
-            let pv_y = if compact { 144. } else { 178. };
-            let card_y = if compact { 188. } else { 232. };
-            let card_h = if compact { 98. } else { 118. };
-            let label_y = card_y + if compact { 14. } else { 18. };
-            let ver_y = card_y + if compact { 44. } else { 50. };
-            let arc_y = card_y + if compact { 66. } else { 80. };
-            let info_y = if compact { 300. } else { 372. };
-            let sub_y = if compact { 326. } else { 404. };
-            let act_y = (h - 140.).clamp(354., (h - 140.).max(354.));
+        if let Some(r_ref) = a.row() {
+            let r_id = r_ref.id;
+            let r_product = r_ref.product.clone();
+            let r_path = r_ref.path.clone();
+            let r_version = r_ref.version.clone();
+            let r_channel = r_ref.channel;
+            let r_problem = r_ref.problem.clone();
 
-            self.txt(left, path_y, (cw - (left - cx) - 310.).max(80.), 14., 0, LILAC, &display(&r.path));
+            let path_y = if compact { 128. } else { 168. };
+            let ch_y = if compact { 58. } else { 86. };
+            self.txt(left, path_y, (cw - (left - cx) - 16.).max(80.), 13., 0, LILAC, &display(&r_path));
+
             let ch_x = cx + cw - 456.;
             for (c, off_x, bw, t) in [
                 (Channel::Stable, 0., 88., crate::language::msg(crate::language::Msg::ViewStable)),
@@ -1511,265 +1643,529 @@ impl Sheet<'_> {
             ] {
                 self.button_gated(
                     SetChannel(c),
-                    area(ch_x + off_x, ch_y, bw, 36.),
+                    area(ch_x + off_x, ch_y, bw, if compact { 32. } else { 36. }),
                     t,
-                    if r.channel == c { LILAC } else { 0 },
+                    if r_channel == c { LILAC } else { 0 },
                     &a.gate_state(SetChannel(c)),
                 );
             }
             self.button_gated(
                 Reload,
-                area(cx + cw - 68., ch_y, 68., 36.),
+                area(cx + cw - 68., ch_y, 68., if compact { 32. } else { 36. }),
                 crate::language::msg(crate::language::Msg::ViewRetry),
                 0,
                 &a.gate_state(Reload),
             );
-            let pv_x = cx + cw - 296.;
-            self.button_gated(
-                OpenVersionPicker,
-                area(pv_x, pv_y, 144., 34.),
-                crate::language::msg(crate::language::Msg::ViewChooseVersion),
-                0,
-                &a.gate_state(OpenVersionPicker),
-            );
-            self.button_gated(
-                OpenReleaseNotes,
-                area(pv_x + 150., pv_y, 146., 34.),
-                crate::language::msg(crate::language::Msg::ViewReleaseNotes),
-                0,
-                &a.gate_state(OpenReleaseNotes),
-            );
 
-            self.block(cx, card_y, cw, card_h, 14., CARD);
-            let next = a.candidate();
-            self.txt(cx + 28., label_y, 240., 14., 0, SOFT, crate::language::msg(crate::language::Msg::ViewInstalledVersion));
-            self.txt(cx + 28., ver_y, 260., 26., 1, TEXT, &r.version.to_string());
-            let rx = cx + cw - 270.;
-            self.txt(
-                rx,
-                label_y,
-                245.,
-                14.,
-                0,
-                SOFT,
-                if next.is_some() {
-                    crate::language::msg(crate::language::Msg::ViewTargetVersion)
-                } else {
-                    crate::language::msg(crate::language::Msg::ViewReleaseStatus)
-                },
-            );
-            self.txt(
-                rx,
-                ver_y,
-                245.,
-                26.,
-                1,
-                tone_color(a.feed_state_for(&r.product).tone(next.is_some())),
-                &next.map_or_else(|| a.status_for(&r.product).into(), |o| o.version.to_string()),
-            );
+            let tab_top = if compact { 156. } else { 202. };
+            let sheet_bottom = h - if compact { 62. } else { 74. };
+            let sheet_h = (sheet_bottom - tab_top).max(200.);
+            let spec = unuit_ui::tab_sheet::TabSheetSpec {
+                tab_height: if compact { 32. } else { 36. },
+                border_width: 1.,
+                sheet_top_radius: 10.,
+                sheet_bottom_radius: 12.,
+                ear_radius: 8.,
+                active_ear_radius: 9.,
+                min_tab_width: 96.,
+                ..unuit_ui::tab_sheet::TabSheetSpec::default()
+            };
+            let sheet_bounds = area(cx + self.off.0, tab_top + self.off.1, cw, sheet_h);
+            let tabs = [
+                (SelectUpdateTab(UpdateTab::Overview), crate::language::msg(crate::language::Msg::ViewPlanTabOverview), a.update_tab_enabled(0)),
+                (SelectUpdateTab(UpdateTab::Versions), crate::language::msg(crate::language::Msg::ViewPlanTabVersions), a.update_tab_enabled(1)),
+                (SelectUpdateTab(UpdateTab::ReleaseNotes), crate::language::msg(crate::language::Msg::ViewReleaseNotes), a.update_tab_enabled(2)),
+            ];
+            let body = if let Some(layout) = unuit_ui::tab_sheet::TabSheetLayout::compute_snapped(
+                sheet_bounds,
+                tabs.len(),
+                Some(a.update_tab.index()),
+                spec,
+                self.z,
+            ) {
+                let mut states = [unuit_ui::tab_sheet::TabState::Ready; 3];
+                for ear in layout.ears() {
+                    let (act, _, enabled) = tabs[ear.index];
+                    if !ear.active && enabled {
+                        let hit_b = self.unoffset(ear.hit);
+                        states[ear.index] = if self.down == Some(act) {
+                            unuit_ui::tab_sheet::TabState::Pressed
+                        } else if self.hot(hit_b) {
+                            unuit_ui::tab_sheet::TabState::Hover
+                        } else {
+                            unuit_ui::tab_sheet::TabState::Ready
+                        };
+                    }
+                }
+                let colors = Self::tab_sheet_colors();
+                {
+                    let mut c = self.canvas(0);
+                    unuit_ui::tab_sheet::paint_frame(&mut c, &layout, &states, &colors);
+                }
+                for ear in layout.ears() {
+                    let (act, label, enabled) = tabs[ear.index];
+                    let lbl_b = self.unoffset(ear.label);
+                    let hit_b = self.unoffset(ear.hit);
+                    let col = if ear.active {
+                        GOLD
+                    } else if !enabled {
+                        DIM
+                    } else if self.hot(hit_b) {
+                        TEXT
+                    } else {
+                        SOFT
+                    };
+                    self.center(lbl_b, if compact { 13. } else { 14. }, col, label);
+                    if ear.index == 1 && a.manual.is_some() {
+                        let mut c = self.canvas(0);
+                        unuit_ui::tab_sheet::paint_dirty_dot(&mut c, ear, GOLD);
+                    }
+                    if enabled {
+                        self.hit(act, hit_b);
+                    }
+                }
+                self.unoffset(layout.sheet())
+            } else {
+                let fallback = area(cx, tab_top + spec.tab_height, cw, sheet_h - spec.tab_height);
+                self.shape(fallback, 12., CARD, 0.);
+                self.shape(fallback, 12., 0x564c78, 1.);
+                fallback
+            };
 
-            let arc_x = cx + 270.;
-            let arc_w = (rx - 20. - arc_x).max(120.);
-            for k in 0..arc_w as usize {
-                let t = k as f32 / arc_w;
-                self.dot(arc_x + k as f32, arc_y - 28. * (t * std::f32::consts::PI).sin(), 0.9, mix(0x705a8f, GOLD, t));
-            }
-            self.dot(arc_x, arc_y, 4.5, LILAC);
-            self.star(arc_x + arc_w, arc_y, 9., GOLD);
+            let pad = if compact { 16. } else { 22. };
+            let bx = body.x + pad;
+            let bw = (body.w - pad * 2.).max(200.);
 
-            if let Some(o) = next {
-                let older = o.version < r.version;
-                self.txt(
-                    cx,
-                    info_y,
-                    cw,
-                    15.,
-                    1,
-                    GOLD,
-                    &format!(
-                        "{}   /   {:.1} MB   ·   {}",
-                        if o.prerelease {
+            match a.update_tab {
+                UpdateTab::Overview => {
+                    let sub_y = body.y + if compact { 12. } else { 18. };
+                    let sub_h = if compact { 84. } else { 104. };
+                    let sub_b = area(bx, sub_y, bw, sub_h);
+                    self.shape(sub_b, 10., 0x141226, 0.);
+                    self.shape(sub_b, 10., LINE, 1.);
+
+                    let next = a.candidate();
+                    let label_y = sub_y + if compact { 12. } else { 16. };
+                    let ver_y = sub_y + if compact { 40. } else { 46. };
+                    let arc_y = sub_y + if compact { 58. } else { 70. };
+                    self.txt(bx + 20., label_y, 220., 13., 0, SOFT, crate::language::msg(crate::language::Msg::ViewInstalledVersion));
+                    self.txt(bx + 20., ver_y, 240., if compact { 23. } else { 26. }, 1, TEXT, &r_version.to_string());
+                    let rx = bx + bw - 250.;
+                    self.txt(
+                        rx,
+                        label_y,
+                        230.,
+                        13.,
+                        0,
+                        SOFT,
+                        if next.is_some() {
+                            crate::language::msg(crate::language::Msg::ViewTargetVersion)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewReleaseStatus)
+                        },
+                    );
+                    self.txt(
+                        rx,
+                        ver_y,
+                        230.,
+                        if compact { 23. } else { 26. },
+                        1,
+                        tone_color(a.feed_state_for(&r_product).tone(next.is_some())),
+                        &next.map_or_else(|| a.status_for(&r_product).into(), |o| o.version.to_string()),
+                    );
+
+                    let arc_x = bx + 250.;
+                    let arc_w = (rx - 20. - arc_x).max(80.);
+                    self.update_arc(arc_x, arc_y, arc_w, next.is_some());
+
+                    let info_y = sub_b.bottom() + if compact { 12. } else { 18. };
+                    let note_y = info_y + if compact { 24. } else { 30. };
+                    let act_y = body.bottom() - if compact { 56. } else { 72. };
+                    let btn_h = if compact { 40. } else { 48. };
+
+                    if let Some(o) = next {
+                        let older = o.version < r_version;
+                        self.txt(
+                            bx,
+                            info_y,
+                            bw,
+                            if compact { 13.5 } else { 15. },
+                            1,
+                            GOLD,
+                            &format!(
+                                "{}   /   {:.1} MB   ·   {}",
+                                if o.prerelease {
+                                    crate::language::msg(crate::language::Msg::ViewPreRelease)
+                                } else {
+                                    crate::language::msg(crate::language::Msg::ViewStable)
+                                },
+                                o.megabytes(),
+                                if older {
+                                    crate::language::msg(crate::language::Msg::ViewDowngradeSettingsMayBeIncompatible)
+                                } else if a.manual.is_some() {
+                                    crate::language::msg(crate::language::Msg::ViewThisChoiceAppliesOnlyOnce)
+                                } else {
+                                    crate::language::msg(crate::language::Msg::ViewReviewTheChangesBeforeApplying)
+                                }
+                            ),
+                        );
+                        let managed = LaunchMode::for_product(&id) == LaunchMode::AgentLink;
+                        let restart = !managed && a.origin.as_ref().is_some_and(|p| p.running());
+                        self.txt(
+                            bx,
+                            note_y,
+                            bw,
+                            if compact { 12.5 } else { 14. },
+                            0,
+                            SOFT,
+                            if managed {
+                                crate::language::msg(crate::language::Msg::ViewPauseIntakeAndStopTheService)
+                            } else if restart {
+                                if id == portable::PRODUCT {
+                                    crate::language::msg(crate::language::Msg::ViewCloseTheGameUnpmWillAsk)
+                                } else {
+                                    crate::language::msg(crate::language::Msg::ViewUnpmWillAskTheAppTo)
+                                }
+                            } else if id == portable::PRODUCT {
+                                crate::language::msg(crate::language::Msg::ViewCloseTheGameAndThisCopy)
+                            } else {
+                                crate::language::msg(crate::language::Msg::ViewCloseTheAppOnlyTheSelected)
+                            },
+                        );
+
+                        let accept_gate = a.gate_state(Accept(r_id));
+                        let action = area(bx + bw - 260., act_y, 260., btn_h);
+                        let text = if older && restart {
+                            crate::language::msg(crate::language::Msg::ViewDowngradeAndRestart)
+                        } else if older {
+                            crate::language::msg(crate::language::Msg::ViewDowngrade)
+                        } else if restart {
+                            crate::language::msg(crate::language::Msg::PlanUpdateRestart)
+                        } else {
+                            crate::language::msg(crate::language::Msg::ViewUpdateThisCopy)
+                        };
+                        if a.busy {
+                            let (label, frac, cancellable) = match &a.progress {
+                                Some(portable::TransferProgress::Downloading { done, total }) => {
+                                    let f = if *total > 0 {
+                                        (*done as f32 / *total as f32).clamp(0., 1.)
+                                    } else {
+                                        0.
+                                    };
+                                    (
+                                        crate::language::format(
+                                            crate::language::Msg::ViewDownloadingProgress,
+                                            &[
+                                                ("done", &format!("{:.1}", *done as f64 / 1_048_576.0)),
+                                                ("total", &format!("{:.1}", *total as f64 / 1_048_576.0)),
+                                            ],
+                                        ),
+                                        f,
+                                        true,
+                                    )
+                                }
+                                Some(portable::TransferProgress::Verifying) => (
+                                    crate::language::msg(crate::language::Msg::ViewVerifyingProgress).into(),
+                                    1.,
+                                    false,
+                                ),
+                                Some(portable::TransferProgress::Extracting) => (
+                                    crate::language::msg(crate::language::Msg::ViewExtractingProgress).into(),
+                                    1.,
+                                    false,
+                                ),
+                                Some(portable::TransferProgress::Applying) | None => (
+                                    crate::language::msg(crate::language::Msg::ViewApplyingProgress).into(),
+                                    1.,
+                                    false,
+                                ),
+                            };
+                            self.txt(bx, act_y, bw - 276., 14., 1, GOLD, &label);
+                            let bar_w = (bw - 276.).max(160.);
+                            self.block(bx, act_y + 24., bar_w, 12., 6., 0x141226);
+                            if frac > 0. {
+                                self.block(bx, act_y + 24., (bar_w * frac).max(8.), 12., 6., LILAC);
+                            }
+                            if cancellable {
+                                self.button_gated(
+                                    CancelTransfer,
+                                    action,
+                                    crate::language::msg(crate::language::Msg::ViewCancelDownload),
+                                    0,
+                                    &a.gate_state(CancelTransfer),
+                                );
+                            } else {
+                                self.button_gated(Accept(r_id), action, text, 0, &accept_gate);
+                            }
+                        } else {
+                            let ack_w = (bw - 276.).min(385.);
+                            let b = area(bx, act_y + 4., ack_w, 36.);
+                            let chk_y = act_y + if compact { 10. } else { 12. };
+                            self.shape(
+                                area(bx + 1., chk_y, 21., 21.),
+                                5.,
+                                if a.ack { GOLD } else { LILAC },
+                                if a.ack { 0. } else { 1.5 },
+                            );
+                            if a.ack {
+                                self.center(area(bx + 1., chk_y, 21., 21.), 15., BG, "✓")
+                            }
+                            self.txt(
+                                bx + 32.,
+                                chk_y - 1.,
+                                (ack_w - 36.).max(120.),
+                                if compact { 13.5 } else { 15. },
+                                1,
+                                if self.hot(b) { GOLD } else { TEXT },
+                                if older {
+                                    crate::language::msg(crate::language::Msg::ViewIUnderstandTheDowngrade)
+                                } else if o.prerelease {
+                                    crate::language::msg(crate::language::Msg::ViewUseThisPreRelease)
+                                } else {
+                                    crate::language::msg(crate::language::Msg::ViewUseThisStableRelease)
+                                },
+                            );
+                            self.hit(Ack, b);
+                            self.button_gated(Accept(r_id), action, text, GOLD, &accept_gate);
+                            if !compact && let Some(reason) = accept_gate.reason() {
+                                self.txt(bx, act_y + 44., ack_w, 12.5, 0, DIM, reason);
+                            }
+                        }
+                    } else {
+                        self.txt(
+                            bx,
+                            info_y + 4.,
+                            bw - 276.,
+                            if compact { 14. } else { 15. },
+                            0,
+                            SOFT,
+                            if let Some(error) = &r_problem {
+                                error.as_str()
+                            } else if a.feed_state_for(&r_product) == FeedState::Checking {
+                                crate::language::msg(crate::language::Msg::ViewCheckingReleases)
+                            } else if a.feed_state_for(&r_product) == FeedState::Failed {
+                                crate::language::msg(crate::language::Msg::ViewCouldNotRetrieveReleases)
+                            } else if a.feed_state_for(&r_product) == FeedState::Unverified {
+                                crate::language::msg(crate::language::Msg::ManagerUnverified)
+                            } else if a.offers_for_product(&r_product).is_empty() {
+                                crate::language::msg(crate::language::Msg::ViewNoUnpmPackageIsAvailableYet)
+                            } else if r_channel == Channel::Manual {
+                                crate::language::msg(crate::language::Msg::ViewManualModeUseTheArrowsTo)
+                            } else {
+                                crate::language::msg(crate::language::Msg::ViewNoNewerReleaseOnThisChannel)
+                            },
+                        );
+                        if !a.done
+                            && a.origin.is_none()
+                            && r_problem.is_none()
+                            && LaunchMode::for_product(&r_product) == LaunchMode::Application
+                        {
+                            self.button_gated(
+                                Launch(r_id),
+                                area(bx + bw - 260., act_y, 260., btn_h),
+                                crate::language::msg(crate::language::Msg::PlanLaunch),
+                                GOLD,
+                                &a.gate_state(Launch(r_id)),
+                            );
+                        }
+                    }
+                }
+                UpdateTab::Versions => {
+                    let offers = a.offers_for_product(&r_product);
+                    let suggested_idx = channels::candidate(offers, Some(&r_version), r_channel);
+                    let list_top = body.y + if compact { 10. } else { 14. };
+                    let footer_y = body.bottom() - if compact { 44. } else { 52. };
+                    let list_h = (footer_y - 10. - list_top).max(60.);
+                    let row_h = if compact { 34. } else { 38. };
+                    let cap = (list_h / row_h).floor().max(1.) as usize;
+                    let rw = RowWindow::new(offers.len(), cap, a.picker_scroll);
+                    let picker_first = rw.first();
+                    let visible: Vec<usize> = rw.visible().collect();
+                    for (slot, idx) in visible.iter().copied().enumerate() {
+                        let o = &offers[idx];
+                        let y = list_top + slot as f32 * row_h;
+                        let rb = area(bx, y, bw, row_h - 4.);
+                        let is_cur = r_version == o.version;
+                        let is_sug = suggested_idx == Some(idx);
+                        let is_sel = a.manual == Some(idx) || (a.manual.is_none() && is_sug);
+                        if is_sel || (!is_cur && self.hot(rb)) {
+                            self.shape(rb, 7., if is_sel { SEL } else { 0x242039 }, 0.);
+                        }
+                        self.txt(
+                            rb.x + 12.,
+                            rb.y + 7.,
+                            160.,
+                            if compact { 13.5 } else { 14.5 },
+                            1,
+                            if is_cur { DIM } else if is_sel { GOLD } else { TEXT },
+                            &o.version.to_string(),
+                        );
+                        let date_txt = o.published_at.as_deref().unwrap_or("—");
+                        self.txt(rb.x + 180., rb.y + 8., 130., 13., 0, SOFT, date_txt);
+                        let ch_txt = if o.prerelease {
                             crate::language::msg(crate::language::Msg::ViewPreRelease)
                         } else {
                             crate::language::msg(crate::language::Msg::ViewStable)
-                        },
-                        o.megabytes(),
-                        if older {
-                            crate::language::msg(crate::language::Msg::ViewDowngradeSettingsMayBeIncompatible)
-                        } else if a.manual.is_some() {
-                            crate::language::msg(crate::language::Msg::ViewThisChoiceAppliesOnlyOnce)
-                        } else {
-                            crate::language::msg(crate::language::Msg::ViewReviewTheChangesBeforeApplying)
-                        }
-                    ),
-                );
-                let managed = LaunchMode::for_product(id) == LaunchMode::AgentLink;
-                let restart = !managed && a.origin.as_ref().is_some_and(|p| p.running());
-                self.txt(
-                    cx,
-                    sub_y,
-                    cw,
-                    14.,
-                    0,
-                    SOFT,
-                    if managed {
-                        crate::language::msg(crate::language::Msg::ViewPauseIntakeAndStopTheService)
-                    } else if restart {
-                        if id == portable::PRODUCT {
-                            crate::language::msg(crate::language::Msg::ViewCloseTheGameUnpmWillAsk)
-                        } else {
-                            crate::language::msg(crate::language::Msg::ViewUnpmWillAskTheAppTo)
-                        }
-                    } else if id == portable::PRODUCT {
-                        crate::language::msg(crate::language::Msg::ViewCloseTheGameAndThisCopy)
-                    } else {
-                        crate::language::msg(crate::language::Msg::ViewCloseTheAppOnlyTheSelected)
-                    },
-                );
-
-                let accept_gate = a.gate_state(Accept(r.id));
-                let action = area(cx + cw - 278., act_y, 278., 50.);
-                let text = if older && restart {
-                    crate::language::msg(crate::language::Msg::ViewDowngradeAndRestart)
-                } else if older {
-                    crate::language::msg(crate::language::Msg::ViewDowngrade)
-                } else if restart {
-                    crate::language::msg(crate::language::Msg::PlanUpdateRestart)
-                } else {
-                    crate::language::msg(crate::language::Msg::ViewUpdateThisCopy)
-                };
-                if a.busy {
-                    let (label, frac, cancellable) = match &a.progress {
-                        Some(portable::TransferProgress::Downloading { done, total }) => {
-                            let f = if *total > 0 {
-                                (*done as f32 / *total as f32).clamp(0., 1.)
-                            } else {
-                                0.
-                            };
-                            (
-                                crate::language::format(
-                                    crate::language::Msg::ViewDownloadingProgress,
-                                    &[
-                                        ("done", &format!("{:.1}", *done as f64 / 1_048_576.0)),
-                                        ("total", &format!("{:.1}", *total as f64 / 1_048_576.0)),
-                                    ],
-                                ),
-                                f,
-                                true,
-                            )
-                        }
-                        Some(portable::TransferProgress::Verifying) => (
-                            crate::language::msg(crate::language::Msg::ViewVerifyingProgress)
-                                .into(),
-                            1.,
-                            false,
-                        ),
-                        Some(portable::TransferProgress::Extracting) => (
-                            crate::language::msg(crate::language::Msg::ViewExtractingProgress)
-                                .into(),
-                            1.,
-                            false,
-                        ),
-                        Some(portable::TransferProgress::Applying) | None => (
-                            crate::language::msg(crate::language::Msg::ViewApplyingProgress)
-                                .into(),
-                            1.,
-                            false,
-                        ),
-                    };
-                    self.txt(cx, act_y + 2., cw - 290., 14., 1, GOLD, &label);
-                    let bar_w = (cw - 290.).max(160.);
-                    self.block(cx, act_y + 26., bar_w, 12., 6., CARD);
-                    if frac > 0. {
-                        self.block(cx, act_y + 26., (bar_w * frac).max(8.), 12., 6., LILAC);
-                    }
-                    if cancellable {
-                        self.button_gated(
-                            CancelTransfer,
-                            action,
-                            crate::language::msg(crate::language::Msg::ViewCancelDownload),
+                        };
+                        self.txt(
+                            rb.x + 320.,
+                            rb.y + 8.,
+                            140.,
+                            13.,
                             0,
-                            &a.gate_state(CancelTransfer),
+                            if o.prerelease { LILAC } else { MINT },
+                            ch_txt,
                         );
-                    } else {
-                        self.button_gated(Accept(r.id), action, text, 0, &accept_gate);
+                        if is_cur {
+                            self.txt(
+                                rb.right() - 108.,
+                                rb.y + 8.,
+                                96.,
+                                12.,
+                                1,
+                                DIM,
+                                crate::language::msg(crate::language::Msg::ViewCurrentBadge),
+                            );
+                        } else if is_sug {
+                            self.txt(
+                                rb.right() - 108.,
+                                rb.y + 8.,
+                                96.,
+                                12.,
+                                1,
+                                GOLD,
+                                crate::language::msg(crate::language::Msg::ViewRecommendedBadge),
+                            );
+                        }
+                        if !is_cur {
+                            self.hit(SelectVersion(idx), rb);
+                        }
                     }
-                } else {
-                    let b = area(cx, act_y + 6., 385., 36.);
-                    self.shape(
-                        area(cx + 1., act_y + 13., 21., 21.),
-                        5.,
-                        if a.ack { GOLD } else { LILAC },
-                        if a.ack { 0. } else { 1.5 },
+                    let offers_len = offers.len();
+                    a.picker_scroll = picker_first;
+                    self.button_gated(
+                        Recommended,
+                        area(bx, footer_y, 200., if compact { 32. } else { 36. }),
+                        crate::language::msg(crate::language::Msg::ViewUseSuggested),
+                        0,
+                        &a.gate_state(Recommended),
                     );
-                    if a.ack {
-                        self.center(area(cx + 1., act_y + 13., 21., 21.), 15., BG, "✓")
-                    }
-                    self.txt(
-                        cx + 32.,
-                        act_y + 12.,
-                        340.,
-                        15.,
-                        1,
-                        if self.hot(b) { GOLD } else { TEXT },
-                        if older {
-                            crate::language::msg(crate::language::Msg::ViewIUnderstandTheDowngrade)
-                        } else if o.prerelease {
-                            crate::language::msg(crate::language::Msg::ViewUseThisPreRelease)
-                        } else {
-                            crate::language::msg(crate::language::Msg::ViewUseThisStableRelease)
-                        },
-                    );
-                    self.hit(Ack, b);
-                    self.button_gated(Accept(r.id), action, text, GOLD, &accept_gate);
-                    if let Some(reason) = accept_gate.reason() {
-                        self.txt(cx, act_y + 52., cw - 290., 13., 0, DIM, reason);
+                    if offers_len > 0 {
+                        let shown_end = (picker_first + visible.len()).min(offers_len);
+                        self.txt(
+                            bx + bw - 140.,
+                            footer_y + 8.,
+                            140.,
+                            12.,
+                            0,
+                            DIM,
+                            &format!("{}–{} / {}", picker_first + 1, shown_end, offers_len),
+                        );
                     }
                 }
-            } else {
-                self.txt(
-                    cx,
-                    info_y + 6.,
-                    cw - 290.,
-                    16.,
-                    0,
-                    SOFT,
-                    if let Some(error) = &r.problem {
-                        error.as_str()
-                    } else if a.feed_state_for(&r.product) == FeedState::Checking {
-                        crate::language::msg(crate::language::Msg::ViewCheckingReleases)
-                    } else if a.feed_state_for(&r.product) == FeedState::Failed {
-                        crate::language::msg(crate::language::Msg::ViewCouldNotRetrieveReleases)
-                    } else if a.feed_state_for(&r.product) == FeedState::Unverified {
-                        crate::language::msg(crate::language::Msg::ManagerUnverified)
-                    } else if a.offers_for_product(&r.product).is_empty() {
-                        crate::language::msg(crate::language::Msg::ViewNoUnpmPackageIsAvailableYet)
-                    } else if r.channel == Channel::Manual {
-                        crate::language::msg(crate::language::Msg::ViewManualModeUseTheArrowsTo)
-                    } else {
-                        crate::language::msg(crate::language::Msg::ViewNoNewerReleaseOnThisChannel)
-                    },
-                );
-                if !a.done
-                    && a.origin.is_none()
-                    && r.problem.is_none()
-                    && LaunchMode::for_product(&r.product) == LaunchMode::Application
-                {
-                    self.button_gated(
-                        Launch(r.id),
-                        area(cx + cw - 274., act_y, 274., 48.),
-                        crate::language::msg(crate::language::Msg::PlanLaunch),
+                UpdateTab::ReleaseNotes => {
+                    let notes_top = body.y + if compact { 10. } else { 14. };
+                    let footer_y = body.bottom() - if compact { 44. } else { 52. };
+                    self.txt(
+                        bx,
+                        notes_top,
+                        bw,
+                        if compact { 12. } else { 13. },
+                        1,
                         GOLD,
-                        &a.gate_state(Launch(r.id)),
+                        crate::language::msg(crate::language::Msg::ViewReleaseNotesNotice),
                     );
+                    let content_top = notes_top + if compact { 24. } else { 28. };
+                    let content_h = (footer_y - 8. - content_top).max(42.);
+                    let text_box = area(bx, content_top, bw, content_h);
+                    self.shape(text_box, 8., 0x141226, 0.);
+                    let wrap_w = (bw - 24.).max(200.);
+                    let raw_body = a
+                        .candidate()
+                        .and_then(|o| o.body.as_deref())
+                        .unwrap_or_else(|| crate::language::msg(crate::language::Msg::ViewNoReleaseNotes))
+                        .to_owned();
+                    let mut lines_out: Vec<String> = Vec::new();
+                    for para in raw_body.split('\n') {
+                        if para.is_empty() {
+                            lines_out.push(String::new());
+                            continue;
+                        }
+                        let sanitized: String = para
+                            .chars()
+                            .map(|ch| if ch.is_control() { ' ' } else { ch })
+                            .collect();
+                        let mut canvas = self.canvas(0);
+                        let ranges = canvas
+                            .prepare(&sanitized, 13., 21., Mode::Wrap(wrap_w))
+                            .map(|prepared| {
+                                prepared
+                                    .plan()
+                                    .lines()
+                                    .map(|l| l.bytes())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        drop(canvas);
+                        if ranges.is_empty() {
+                            lines_out.push(sanitized);
+                        } else {
+                            for range in ranges {
+                                lines_out.push(sanitized[range].to_owned());
+                            }
+                        }
+                    }
+                    let line_step = if compact { 19. } else { 21. };
+                    let max_lines = ((content_h - 16.) / line_step).floor().max(2.) as usize;
+                    let max_scroll = lines_out.len().saturating_sub(max_lines);
+                    a.notes_scroll = a.notes_scroll.min(max_scroll);
+                    for (i, line) in lines_out
+                        .iter()
+                        .skip(a.notes_scroll)
+                        .take(max_lines)
+                        .enumerate()
+                    {
+                        let is_h = line.starts_with('#');
+                        self.txt(
+                            text_box.x + 12.,
+                            text_box.y + 8. + i as f32 * line_step,
+                            wrap_w + 4.,
+                            13.,
+                            usize::from(is_h),
+                            if is_h { GOLD } else { TEXT },
+                            line,
+                        );
+                    }
+                    self.button(
+                        OpenUrlReleases,
+                        area(bx, footer_y, 200., if compact { 32. } else { 36. }),
+                        crate::language::msg(crate::language::Msg::ViewOpenGitHub),
+                        0,
+                    );
+                    if max_scroll > 0 {
+                        self.txt(
+                            bx + bw - 140.,
+                            footer_y + 8.,
+                            140.,
+                            12.,
+                            0,
+                            DIM,
+                            &format!(
+                                "{}–{} / {}",
+                                a.notes_scroll + 1,
+                                (a.notes_scroll + max_lines).min(lines_out.len()),
+                                lines_out.len()
+                            ),
+                        );
+                    }
                 }
             }
         }
 
-        self.line(cx, h - 66., cw, LINE);
+        self.line(cx, h - if compact { 58. } else { 66. }, cw, LINE);
         self.button_gated(
             Back,
-            area(cx, h - 54., 168., 44.),
+            area(cx, h - if compact { 50. } else { 54. }, 168., if compact { 38. } else { 44. }),
             if a.bundled.is_some() {
                 crate::language::msg(crate::language::Msg::ViewClose)
             } else {
@@ -1798,7 +2194,196 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         down: app.pressed,
     };
 
-    if let Some(task) = &app.pending {
+    if let Some(fr) = &app.first_run_prompt
+        && let Some(item) = fr.items.get(fr.idx)
+    {
+        let cw = (w - 80.).min(940.).max(640.);
+        let cx = ((w - cw) * 0.5).max(24.);
+        p.txt(
+            cx,
+            82.,
+            cw,
+            26.,
+            1,
+            TEXT,
+            crate::language::msg(crate::language::Msg::ViewFirstRunHeading),
+        );
+        p.txt(
+            cx,
+            112.,
+            cw,
+            13.,
+            0,
+            SOFT,
+            crate::language::msg(crate::language::Msg::ViewFirstRunSubtitle),
+        );
+        let is_ja = crate::language::japanese();
+        let action_title = if is_ja { &item.action.title_ja } else { &item.action.title_en };
+        let action_sum = if is_ja { &item.action.summary_ja } else { &item.action.summary_en };
+        p.block(cx, 134., cw, 36., 10., CARD);
+        p.txt(cx + 16., 143., cw - 32., 14., 1, GOLD, &format!("{action_title}  ({})", item.action.id));
+        let mut preview_y = 180.;
+        if matches!(
+            item.previous_state,
+            Some(unpm_engine::first_run::FirstRunState::Unknown { .. })
+        ) {
+            p.block(cx, preview_y, cw, 34., 8., 0x422432);
+            p.txt(
+                cx + 14.,
+                preview_y + 8.,
+                cw - 28.,
+                13.,
+                1,
+                0xf27d9b,
+                crate::language::msg(crate::language::Msg::ViewFirstRunUnknownWarn),
+            );
+            preview_y += 42.;
+        }
+        if !app.notice.is_empty() {
+            p.block(cx, preview_y, cw, 30., 8., 0x422432);
+            p.txt(cx + 14., preview_y + 6., cw - 28., 12., 0, GOLD, &app.notice);
+            preview_y += 38.;
+        }
+        let preview_h = (h - preview_y - 128.).max(100.);
+        p.block(cx, preview_y, cw, preview_h, 10., 0x161428);
+        let wrap_w = (cw - 36.).max(200.);
+        let mut logical_lines: Vec<String> = Vec::new();
+        logical_lines.push(action_sum.to_owned());
+        logical_lines.push(format!(
+            "{}: {}",
+            crate::language::msg(crate::language::Msg::ViewFirstRunTarget),
+            item.action.target
+        ));
+        logical_lines.push(format!(
+            "{}: {}s",
+            crate::language::msg(crate::language::Msg::ViewFirstRunTimeout),
+            item.action.timeout_secs
+        ));
+        if item.action.args.is_empty() {
+            logical_lines.push(format!(
+                "{}: (none)",
+                crate::language::msg(crate::language::Msg::ViewFirstRunArgs)
+            ));
+        } else {
+            for (idx, arg) in item.action.args.iter().enumerate() {
+                logical_lines.push(format!(
+                    "{} {}: {arg}",
+                    crate::language::msg(crate::language::Msg::ViewFirstRunArgs),
+                    idx + 1
+                ));
+            }
+        }
+        logical_lines.push(format!("SHA-256: {}", item.inspected.sha256));
+        logical_lines.push(String::new());
+        if item.inspected.is_script {
+            logical_lines.push("--- SCRIPT ---".to_owned());
+            for raw in item.inspected.preview_text.lines() {
+                logical_lines.push(raw.replace('\t', "    "));
+            }
+            logical_lines.push("--- END SCRIPT ---".to_owned());
+        } else {
+            logical_lines.push("(binary executable — MZ header & full SHA-256 verified)".into());
+        }
+        // R2-01 / R2-04 / R3-07: font-measured wrap with zero ellipsis truncation; block Run if layout fails.
+        let mut layout_ok = true;
+        let mut lines: Vec<String> = Vec::new();
+        for raw in logical_lines {
+            if raw.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut canvas = p.canvas(0);
+            let ranges = match canvas.prepare(&raw, 12., 18., Mode::Wrap(wrap_w)) {
+                Ok(t) => t.plan().lines().map(|l| l.bytes()).collect::<Vec<_>>(),
+                Err(_) => {
+                    layout_ok = false;
+                    Vec::new()
+                }
+            };
+            drop(canvas);
+            if ranges.is_empty() {
+                lines.push(raw);
+            } else {
+                for r in ranges {
+                    lines.push(raw[r].to_owned());
+                }
+            }
+        }
+        let cap = ((preview_h - 32.) / 17.).floor().max(1.) as usize;
+        let max_scroll = lines.len().saturating_sub(cap);
+        fr.max_scroll.set(max_scroll);
+        let start = fr.scroll.get().min(max_scroll);
+        fr.scroll.set(start);
+        let end = (start + cap).min(lines.len());
+        for (i, line) in lines[start..end].iter().enumerate() {
+            if !p.txt_nowrap(cx + 14., preview_y + 10. + i as f32 * 17., wrap_w, 12., 0, SOFT, line) {
+                layout_ok = false;
+            }
+        }
+        if !layout_ok {
+            p.txt(
+                cx + 14.,
+                preview_y + preview_h - 20.,
+                cw - 28.,
+                11.,
+                1,
+                0xf27d9b,
+                if is_ja {
+                    "開示内容のレイアウトに失敗したため実行できません"
+                } else {
+                    "Disclosure layout failed — execution disabled"
+                },
+            );
+        } else {
+            p.txt(
+                cx + 14.,
+                preview_y + preview_h - 20.,
+                cw - 28.,
+                11.,
+                0,
+                DIM,
+                &format!("Lines {}-{} / {}", start + usize::from(!lines.is_empty()), end, lines.len()),
+            );
+        }
+        let chk_y = h - 112.;
+        let chk_b = area(cx + 4., chk_y + 3., 17., 17.);
+        p.shape(chk_b, 4., if fr.consented { GOLD } else { LILAC }, if fr.consented { 0. } else { 1.4 });
+        if fr.consented {
+            p.center(chk_b, 12., BG, "✓");
+        }
+        p.txt(
+            cx + 30.,
+            chk_y + 2.,
+            cw - 40.,
+            13.,
+            0,
+            TEXT,
+            crate::language::msg(crate::language::Msg::ViewFirstRunConsent),
+        );
+        p.hit(FirstRunToggleConsent, area(cx, chk_y, cw, 28.));
+        p.button(
+            FirstRunSkip,
+            area(cx, h - 68., 220., 46.),
+            crate::language::msg(crate::language::Msg::ViewFirstRunSkip),
+            0,
+        );
+        let gate = if !layout_ok {
+            GateState::Disabled("disclosure layout failed".into())
+        } else if fr.consented {
+            GateState::Ready
+        } else {
+            GateState::Disabled(
+                crate::language::msg(crate::language::Msg::ViewFirstRunConsent).into(),
+            )
+        };
+        p.button_gated(
+            FirstRunRun,
+            area(cx + cw - 260., h - 68., 260., 46.),
+            crate::language::msg(crate::language::Msg::ViewFirstRunRun),
+            if fr.consented && layout_ok { GOLD } else { 0 },
+            &gate,
+        );
+    } else if let Some(task) = &app.pending {
         let cw = (w - 80.).min(940.).max(640.);
         let cx = ((w - cw) * 0.5).max(24.);
         let (title, action, help, v) = match &task.intent {
@@ -2068,207 +2653,6 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         }
         p.txt(32., h - 60., w - 250., 19., 1, TEXT, app.shelf.title(app.catalog_id()));
         p.button(Photo, area(w - 208., h - 68., 180., 44.), crate::language::msg(crate::language::Msg::ViewCloseEsc), 0);
-    } else if app.release_notes {
-        let cand = app.candidate();
-        let prod = app.row().map_or("", |r| r.product.as_str());
-        let title = if let Some(o) = cand {
-            format!("{}  {}  —  {}", app.shelf.title(prod), o.version, crate::language::msg(crate::language::Msg::ViewReleaseNotes))
-        } else {
-            crate::language::msg(crate::language::Msg::ViewReleaseNotes).to_owned()
-        };
-        p.txt(44., 28., w - 88., 22., 1, TEXT, &title);
-        p.txt(
-            44.,
-            58.,
-            w - 88.,
-            13.,
-            1,
-            GOLD,
-            crate::language::msg(crate::language::Msg::ViewReleaseNotesNotice),
-        );
-        let body = cand
-            .and_then(|o| o.body.as_deref())
-            .unwrap_or_else(|| crate::language::msg(crate::language::Msg::ViewNoReleaseNotes));
-        let wrap_w = (w - 112.).max(320.);
-        let box_b = area(44., 86., w - 88., (h - 170.).max(160.));
-        p.shape(box_b, 12., CARD, 0.);
-        let mut lines_out: Vec<String> = Vec::new();
-        for para in body.split('\n') {
-            if para.is_empty() {
-                lines_out.push(String::new());
-                continue;
-            }
-            let sanitized: String = para
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
-            let mut canvas = p.canvas(0);
-            let ranges = canvas
-                .prepare(&sanitized, 13.5, 22., Mode::Wrap(wrap_w))
-                .map(|prepared| {
-                    prepared
-                        .plan()
-                        .lines()
-                        .map(|l| l.bytes())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            drop(canvas);
-            if ranges.is_empty() {
-                lines_out.push(sanitized);
-            } else {
-                for range in ranges {
-                    lines_out.push(sanitized[range].to_owned());
-                }
-            }
-        }
-        let max_lines = ((box_b.h - 24.) / 21.).floor().max(4.) as usize;
-        let max_scroll = lines_out.len().saturating_sub(max_lines);
-        app.notes_scroll = app.notes_scroll.min(max_scroll);
-        for (i, line) in lines_out
-            .iter()
-            .skip(app.notes_scroll)
-            .take(max_lines)
-            .enumerate()
-        {
-            let col = if line.starts_with('#') { GOLD } else { TEXT };
-            p.txt(
-                box_b.x + 14.,
-                box_b.y + 12. + i as f32 * 21.,
-                wrap_w + 4.,
-                13.5,
-                if line.starts_with('#') { 1 } else { 0 },
-                col,
-                line,
-            );
-        }
-        if max_scroll > 0 {
-            p.txt(
-                box_b.right() - 120.,
-                box_b.bottom() - 22.,
-                110.,
-                12.,
-                0,
-                DIM,
-                &format!(
-                    "{}–{} / {}",
-                    app.notes_scroll + 1,
-                    (app.notes_scroll + max_lines).min(lines_out.len()),
-                    lines_out.len()
-                ),
-            );
-        }
-        p.button(
-            OpenUrlReleases,
-            area(44., h - 68., 210., 44.),
-            crate::language::msg(crate::language::Msg::ViewOpenGitHub),
-            0,
-        );
-        p.button(
-            CloseReleaseNotes,
-            area(w - 228., h - 68., 184., 44.),
-            crate::language::msg(crate::language::Msg::ViewBackEsc),
-            0,
-        );
-    } else if app.version_picker {
-        let row_opt = app.row();
-        let prod = row_opt.map_or("", |r| r.product.as_str());
-        let cur_ver = row_opt.map(|r| &r.version);
-        let offers = app.offers_for_product(prod);
-        let suggested_idx = row_opt.and_then(|r| channels::candidate(offers, Some(&r.version), r.channel));
-        p.txt(
-            44.,
-            32.,
-            w - 88.,
-            24.,
-            1,
-            GOLD,
-            &format!(
-                "{}  —  {}",
-                app.shelf.title(prod),
-                crate::language::msg(crate::language::Msg::ViewVersionListTitle)
-            ),
-        );
-        let box_b = area(44., 74., w - 88., (h - 158.).max(160.));
-        p.shape(box_b, 12., CARD, 0.);
-        let row_h = 40.;
-        let cap = ((box_b.h - 20.) / row_h).floor().max(1.) as usize;
-        let rw = RowWindow::new(offers.len(), cap, app.picker_scroll);
-        let picker_first = rw.first();
-        for (slot, idx) in rw.visible().enumerate() {
-            let o = &offers[idx];
-            let y = box_b.y + 10. + slot as f32 * row_h;
-            let rb = area(box_b.x + 12., y, box_b.w - 24., row_h - 4.);
-            let is_cur = cur_ver == Some(&o.version);
-            let is_sug = suggested_idx == Some(idx);
-            let is_sel = app.manual == Some(idx) || (app.manual.is_none() && is_sug);
-            if is_sel || (!is_cur && p.hot(rb)) {
-                p.shape(rb, 7., if is_sel { SEL } else { 0x242039 }, 0.);
-            }
-            p.txt(
-                rb.x + 12.,
-                rb.y + 8.,
-                160.,
-                15.,
-                1,
-                if is_cur { DIM } else if is_sel { GOLD } else { TEXT },
-                &o.version.to_string(),
-            );
-            let date_txt = o.published_at.as_deref().unwrap_or("—");
-            p.txt(rb.x + 180., rb.y + 9., 120., 13., 0, SOFT, date_txt);
-            let ch_txt = if o.prerelease {
-                crate::language::msg(crate::language::Msg::ViewPreRelease)
-            } else {
-                crate::language::msg(crate::language::Msg::ViewStable)
-            };
-            p.txt(
-                rb.x + 310.,
-                rb.y + 9.,
-                140.,
-                13.,
-                0,
-                if o.prerelease { LILAC } else { MINT },
-                ch_txt,
-            );
-            if is_cur {
-                p.txt(
-                    rb.right() - 108.,
-                    rb.y + 9.,
-                    96.,
-                    12.,
-                    1,
-                    DIM,
-                    crate::language::msg(crate::language::Msg::ViewCurrentBadge),
-                );
-            } else if is_sug {
-                p.txt(
-                    rb.right() - 108.,
-                    rb.y + 9.,
-                    96.,
-                    12.,
-                    1,
-                    GOLD,
-                    crate::language::msg(crate::language::Msg::ViewRecommendedBadge),
-                );
-            }
-            if !is_cur {
-                p.hit(SelectVersion(idx), rb);
-            }
-        }
-        app.picker_scroll = picker_first;
-        p.button_gated(
-            Recommended,
-            area(44., h - 68., 210., 44.),
-            crate::language::msg(crate::language::Msg::ViewUseSuggested),
-            0,
-            &app.gate_state(Recommended),
-        );
-        p.button(
-            CloseVersionPicker,
-            area(w - 228., h - 68., 184., 44.),
-            crate::language::msg(crate::language::Msg::ViewBackEsc),
-            0,
-        );
     } else if app.details {
         p.txt(44., 40., w - 88., 26., 1, GOLD, crate::language::msg(crate::language::Msg::ViewDetails));
         let full = app.details_text();

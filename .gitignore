@@ -62,8 +62,10 @@
 !/crates/unpm-engine/src/binding.rs
 !/crates/unpm-engine/src/error.rs
 !/crates/unpm-engine/src/feed.rs
+!/crates/unpm-engine/src/first_run.rs
 !/crates/unpm-engine/src/identity.rs
 !/crates/unpm-engine/src/ipc.rs
+!/crates/unpm-engine/src/journal.rs
 !/crates/unpm-engine/src/ledger.rs
 !/crates/unpm-engine/src/lib.rs
 !/crates/unpm-engine/src/paths.rs
@@ -94,6 +96,7 @@
 !/apps/windows/center/origin_windows.rs
 !/apps/windows/channels.rs
 !/apps/windows/events.rs
+!/apps/windows/first_run.rs
 !/apps/windows/ipc.rs
 !/apps/windows/language.rs
 !/apps/windows/legacy.rs
@@ -123,6 +126,7 @@
 !/apps/linux/backend.rs
 !/apps/linux/catalog.rs
 !/apps/linux/desktop_gui.rs
+!/apps/linux/first_run.rs
 !/apps/linux/gui.rs
 !/apps/linux/gui_smoke.py
 !/apps/linux/ipc.rs

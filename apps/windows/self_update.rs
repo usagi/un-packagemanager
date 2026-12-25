@@ -390,6 +390,12 @@ fn dispatch(path: PathBuf, args: &[String]) -> Result<()> {
                 c.status()?.success(),
                 crate::language::msg(crate::language::Msg::SelfUpdateDelegatedUpdateFailed)
             )
+        } else if args.first().is_some_and(|a| a.starts_with("first-run-")) {
+            // R2-05: synchronous CLI delegation preserving stdio pipes and exact exit codes (0/1/2).
+            let st = c.status()?;
+            if !st.success() {
+                std::process::exit(st.code().unwrap_or(1));
+            }
         } else {
             // The detached GUI must not hold a caller's redirected pipes open.
             use std::process::Stdio;

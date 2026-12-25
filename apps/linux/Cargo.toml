@@ -2,7 +2,7 @@
 
 [package]
 name = "unpm-linux"
-version = "2.4.1"
+version = "2.5.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -14,7 +14,7 @@ path = "main.rs"
 [features]
 rehearsal = []
 default = ["gui"]
-gui = ["dep:png","dep:unuit","unuit-ui/system-fonts","unuit-ui/data","dep:winit","dep:softbuffer"]
+gui = ["dep:png","dep:unuit","unuit-ui/system-fonts","unuit-ui/data","unuit-ui/expressive","unuit-ui/color-emoji","dep:winit","dep:softbuffer"]
 
 [dependencies]
 png={version="=0.18.1",optional=true}
@@ -34,7 +34,7 @@ ureq={version="=3.5.2",default-features=false,features=["rustls"]}
 toml={version="=1.2.3",default-features=false,features=["parse","serde","std"]}
 
 unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"],optional=true}
-unuit-ui={version="=2.0.0",default-features=false,features=["i18n-toml"]}
+unuit-ui={version="=3.0.1",default-features=false,features=["i18n-toml"]}
 winit={version="=0.30.13",default-features=false,features=["x11","wayland","wayland-dlopen","rwh_06"],optional=true}
 softbuffer={version="=0.4.8",default-features=false,features=["x11","x11-dlopen","wayland","wayland-dlopen"],optional=true}
 

@@ -70,6 +70,12 @@ pub struct Manifest {
     pub version: Version,
     pub manager: Version,
     pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_unpm: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_run: Vec<unpm_engine::first_run::FirstRunAction>,
 }
 pub fn hash(path: &Path) -> Result<String> {
     let mut h = Sha256::new();
@@ -99,49 +105,100 @@ pub(crate) fn regular(p: &Path) -> Result<bool> {
     }
     Ok(true)
 }
+fn safe_flat_member(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 128
+        && !k.starts_with('.')
+        && !k.ends_with('.')
+        && !k.contains('/')
+        && !k.contains('\\')
+        && !k.contains("..")
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn validate_manifest_fields(m: &Manifest, policy: &Policy) -> Result<()> {
+    ensure!(
+        matches!(m.schema, 2 | 3) && m.repository == policy.repo && m.target == TARGET,
+        crate::language::msg(crate::language::Msg::PackageIoProductOrPlatformMismatch)
+    );
+    if m.schema == 2 {
+        ensure!(
+            m.min_unpm.is_none() && m.executable.is_none() && m.first_run.is_empty(),
+            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+        );
+    } else {
+        let current = crate::self_update::current();
+        unpm_engine::first_run::check_min_unpm(m.min_unpm.as_ref(), &current)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let req_exec = m.executable.as_deref().unwrap_or(&policy.executable);
+    ensure!(
+        req_exec.to_ascii_lowercase().ends_with(".exe")
+            && !req_exec.eq_ignore_ascii_case(MANAGER)
+            && m.files.contains_key(req_exec),
+        crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+    );
+    if m.id == PRODUCT {
+        let files = policy.files(m.files.contains_key(WEB_DLL));
+        ensure!(
+            m.files.len() == files.len() + 1
+                && files
+                    .into_iter()
+                    .chain([MANAGER])
+                    .all(|n| m.files.contains_key(n)),
+            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+        );
+    } else {
+        ensure!(
+            (2..=129).contains(&m.files.len())
+                && m.files.contains_key(MANAGER)
+                && m.files.keys().all(|k| safe_flat_member(k)),
+            crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
+        );
+    }
+    if m.schema == 3 && !m.first_run.is_empty() {
+        let managed: std::collections::BTreeSet<String> = m.files.keys().cloned().collect();
+        unpm_engine::first_run::validate_actions(
+            &m.first_run,
+            &managed,
+            unpm_engine::first_run::TargetOs::Windows,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(())
+}
+
 impl Manifest {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with_base(root, None)
+    }
+    pub fn load_with_base(root: &Path, base: Option<&Path>) -> Result<Self> {
         let path = root.join(META);
         ensure!(
             regular(&path)? && path.metadata()?.len() < 65536,
             crate::language::msg(crate::language::Msg::PackageIoCheckTheManifest)
         );
         let m: Self = serde_json::from_slice(&fs::read(path)?)?;
-        ensure!(
-            m.schema == 2 && m.repository == Policy::for_id(&m.id)?.repo && m.target == TARGET,
-            crate::language::msg(crate::language::Msg::PackageIoProductOrPlatformMismatch)
-        );
-        let policy = Policy::for_id(&m.id)?;
-        if m.id == PRODUCT {
-            let files = policy.files(m.files.contains_key(WEB_DLL));
-            ensure!(
-                m.files.len() == files.len() + 1
-                    && files
-                        .into_iter()
-                        .chain([MANAGER])
-                        .all(|n| m.files.contains_key(n)),
-                crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
-            );
-        } else {
-            ensure!(
-                (2..=129).contains(&m.files.len())
-                    && m.files.contains_key(MANAGER)
-                    && m.files.contains_key(&policy.executable)
-                    && m.files.keys().all(|k| {
-                        !k.is_empty()
-                            && k.len() <= 128
-                            && !k.starts_with('.')
-                            && !k.ends_with('.')
-                            && k.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-                    }),
-                crate::language::msg(crate::language::Msg::PackageIoInvalidManagedFileList)
-            );
-        }
+        let policy = match base {
+            Some(b) => Policy::for_id_in(b, &m.id)?,
+            None => Policy::for_id(&m.id)?,
+        };
+        validate_manifest_fields(&m, &policy)?;
         Ok(m)
     }
     pub fn executable(&self) -> Result<String> {
+        if let Some(ex) = &self.executable {
+            return Ok(ex.clone());
+        }
         Ok(Policy::for_id(&self.id)?.executable)
+    }
+    pub fn executable_digest(&self) -> Result<&str> {
+        let ex = self.executable()?;
+        self.files
+            .get(&ex)
+            .map(String::as_str)
+            .with_context(|| format!("executable '{ex}' missing from manifest files"))
     }
     pub fn verify(&self, root: &Path) -> Result<()> {
         for (n, h) in &self.files {
@@ -418,7 +475,9 @@ impl Source {
             next.manager = old.manager.clone();
             next.files
                 .insert(MANAGER.into(), old.files[MANAGER].clone());
-            fs::write(stage.join(META), serde_json::to_vec_pretty(&next)?)?;
+            // R2-17: serialize compactly and enforce the same < 65536 B limit as Manifest::load().
+            let bytes = serialize_manifest_bounded(&next)?;
+            fs::write(stage.join(META), bytes)?;
         }
         Ok(next)
     }
@@ -466,13 +525,52 @@ impl Source {
         ensure!(bytes.len() as u64 <= LIMIT, "ZIP too large");
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
         let prefix = format!("{}-{version}/", policy.id);
-        let files = policy.files(zip.file_names().any(|n| n == format!("{prefix}{WEB_DLL}")));
-        ensure!(
-            zip.len() == files.len() + 2,
-            crate::language::msg(crate::language::Msg::PackageIoIncorrectFileCount)
-        );
+        let extract_names: Vec<String> = if policy.id == PRODUCT {
+            let files = policy.files(zip.file_names().any(|n| n == format!("{prefix}{WEB_DLL}")));
+            ensure!(
+                zip.len() == files.len() + 2,
+                crate::language::msg(crate::language::Msg::PackageIoIncorrectFileCount)
+            );
+            files
+                .iter()
+                .copied()
+                .chain([MANAGER, META])
+                .map(str::to_owned)
+                .collect()
+        } else {
+            // M-22: for non-UNVET products, read and validate the release's own manifest first
+            // so legitimate version-to-version file set changes and executables work seamlessly.
+            let meta_bytes = {
+                let entry = zip.by_name(&format!("{prefix}{META}"))?;
+                ensure!(
+                    entry.is_file() && !entry.is_symlink() && entry.size() < 65536,
+                    crate::language::msg(crate::language::Msg::PackageIoCheckTheManifest)
+                );
+                let mut buf = Vec::new();
+                entry.take(65536).read_to_end(&mut buf)?;
+                buf
+            };
+            let parsed: Manifest = serde_json::from_slice(&meta_bytes)?;
+            ensure!(
+                parsed.id == policy.id && &parsed.version == version,
+                crate::language::msg(
+                    crate::language::Msg::PackageIoZipVersionDiffersFromRequestedVersion
+                )
+            );
+            validate_manifest_fields(&parsed, policy)?;
+            ensure!(
+                zip.len() == parsed.files.len() + 1,
+                crate::language::msg(crate::language::Msg::PackageIoIncorrectFileCount)
+            );
+            parsed
+                .files
+                .keys()
+                .cloned()
+                .chain(std::iter::once(META.to_owned()))
+                .collect()
+        };
         let mut remaining = LIMIT;
-        for name in files.iter().copied().chain([MANAGER, META]) {
+        for name in &extract_names {
             let entry = zip.by_name(&format!("{prefix}{name}"))?;
             ensure!(
                 entry.is_file() && !entry.is_symlink() && entry.size() <= remaining,
@@ -489,7 +587,9 @@ impl Source {
         }
         let next = Manifest::load(stage)?;
         ensure!(
-            next.id == policy.id && &next.version == version && next.files.len() == files.len() + 1,
+            next.id == policy.id
+                && &next.version == version
+                && next.files.len() + 1 == extract_names.len(),
             crate::language::msg(
                 crate::language::Msg::PackageIoZipVersionDiffersFromRequestedVersion
             )
@@ -563,6 +663,24 @@ pub(crate) fn move_new(src: &Path, dst: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// External per-placement lock stored under `{base}/locks/` so uninstall, update,
+/// and first-run remain mutually exclusive even while moving the placement directory
+/// to the Recycle Bin (when the in-directory `.unpm.lock` handle must be closed).
+pub fn placement_lock(base: &Path, placement_id: u32) -> Result<File> {
+    let dir = base.join("locks");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("placement-{placement_id}.lock"));
+    let guard = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    guard.try_lock().context(crate::language::msg(
+        crate::language::Msg::PackageIoAnotherUpdateIsRunning,
+    ))?;
+    Ok(guard)
 }
 
 pub fn lock(root: &Path) -> Result<File> {
@@ -725,13 +843,22 @@ pub fn apply_with_shutdown_progress(
     for name in clients.into_iter().filter(|_| vet) {
         check_write(name)?;
     }
+    // F-03: fail closed BEFORE shutdown/backup if any newly added file collides with an existing file.
+    for name in next.files.keys() {
+        if !expected.files.contains_key(name) && regular(&root.join(name))? {
+            anyhow::bail!(crate::language::format(
+                crate::language::Msg::DestinationExists,
+                &[("name", &name.to_string())]
+            ));
+        }
+    }
     on_progress(TransferProgress::Applying);
     shutdown()?;
     let mut check_names: std::collections::BTreeSet<&str> = expected
         .files
         .keys()
+        .chain(next.files.keys())
         .map(String::as_str)
-        .chain(offer.policy.files(was_web))
         .collect();
     check_names.insert(META);
     for name in check_names {
@@ -756,4 +883,73 @@ fn sanitize_release_body_and_date() {
     assert_eq!(trim_published_at(Some("invalid".into())), None);
     assert!(check_status(200, None).is_ok());
     assert!(check_status(429, Some("60")).unwrap_err().to_string().contains("60"));
+}
+
+pub(crate) fn serialize_manifest_bounded(manifest: &Manifest) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(manifest)?;
+    ensure!(
+        bytes.len() < 65536,
+        "serialized manifest exceeds 65536-byte limit ({} bytes)",
+        bytes.len()
+    );
+    let reparsed: Manifest = serde_json::from_slice(&bytes)?;
+    ensure!(
+        reparsed.id == manifest.id && reparsed.version == manifest.version,
+        "serialized manifest roundtrip mismatch"
+    );
+    Ok(bytes)
+}
+
+#[test]
+fn schema3_manifest_supports_min_unpm_executable_and_first_run() {
+    use unpm_engine::first_run::{FirstRunAction, FirstRunKind, FirstRunWhen};
+    let policy = Policy {
+        id: "demo".into(),
+        repo: "usagi/demo".into(),
+        executable: "old-demo.exe".into(),
+        files: vec!["old-demo.exe".into()],
+    };
+    let mut files = BTreeMap::new();
+    files.insert("new-demo.exe".into(), "1".repeat(64));
+    files.insert("setup.ps1".into(), "2".repeat(64));
+    files.insert(MANAGER.into(), "3".repeat(64));
+    let mut m = Manifest {
+        schema: 3,
+        id: "demo".into(),
+        repository: "usagi/demo".into(),
+        target: TARGET.into(),
+        version: Version::new(2, 0, 0),
+        manager: Version::new(2, 5, 0),
+        files,
+        min_unpm: Some(Version::new(2, 5, 0)),
+        executable: Some("new-demo.exe".into()),
+        first_run: vec![FirstRunAction {
+            id: "init".into(),
+            title_ja: "初期設定".into(),
+            title_en: "Init".into(),
+            summary_ja: "構成します".into(),
+            summary_en: "Configures app".into(),
+            kind: FirstRunKind::PowerShellScript,
+            target: "setup.ps1".into(),
+            args: vec![],
+            when: FirstRunWhen::InstallOnly,
+            timeout_secs: 30,
+            on_remove_hint_ja: None,
+            on_remove_hint_en: None,
+        }],
+    };
+    validate_manifest_fields(&m, &policy).unwrap();
+    assert_eq!(m.executable().unwrap(), "new-demo.exe");
+    m.min_unpm = Some(Version::new(9, 0, 0));
+    assert!(validate_manifest_fields(&m, &policy).is_err());
+    m.min_unpm = None;
+    m.schema = 2;
+    assert!(validate_manifest_fields(&m, &policy).is_err());
+
+    // R2-17: compact bounded serialization succeeds when small, rejects >= 65536 B.
+    m.schema = 3;
+    let ok_bytes = serialize_manifest_bounded(&m).unwrap();
+    assert!(ok_bytes.len() < 65536);
+    m.first_run[0].summary_en = "x".repeat(70000);
+    assert!(serialize_manifest_bounded(&m).is_err());
 }

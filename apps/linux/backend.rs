@@ -100,6 +100,16 @@ impl LinuxSpec {
 }
 
 pub fn record_spec(spec: &LinuxSpec, dir: &Path, v: &str, digest: &str) -> Result<Value> {
+    record_spec_inner(spec, dir, v, digest, true)
+}
+
+fn record_spec_inner(
+    spec: &LinuxSpec,
+    dir: &Path,
+    v: &str,
+    digest: &str,
+    include_first_run: bool,
+) -> Result<Value> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
         crate::language::msg(crate::language::Msg::ManagerInvalidDigest)
@@ -108,6 +118,7 @@ pub fn record_spec(spec: &LinuxSpec, dir: &Path, v: &str, digest: &str) -> Resul
         return record(dir, v, digest);
     }
     let mut files = json!({});
+    let mut file_names = std::collections::BTreeSet::new();
     for n in &spec.files {
         let p = dir.join(n);
         ensure!(
@@ -120,8 +131,9 @@ pub fn record_spec(spec: &LinuxSpec, dir: &Path, v: &str, digest: &str) -> Resul
             crate::language::msg(crate::language::Msg::ManagerWrongPermissions)
         );
         files[n] = json!(hash(&bounded(&p, MAX)?));
+        file_names.insert(n.clone());
     }
-    Ok(json!({
+    let mut out = json!({
         "format": FORMAT_V1,
         "product": spec.id,
         "target": TARGET_LINUX,
@@ -130,7 +142,88 @@ pub fn record_spec(spec: &LinuxSpec, dir: &Path, v: &str, digest: &str) -> Resul
         "files": files,
         "executables": spec.executables,
         "launch": spec.launch,
-    }))
+    });
+    if include_first_run && file_names.contains(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE) {
+        let raw = bounded(
+            &dir.join(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE),
+            65536,
+        )?;
+        let bundle: unpm_engine::first_run::FirstRunBundle = serde_json::from_slice(&raw)?;
+        let current = crate::self_update::current();
+        unpm_engine::first_run::validate_bundle(
+            &bundle,
+            &file_names,
+            unpm_engine::first_run::TargetOs::Linux,
+            &current,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !bundle.actions.is_empty() {
+            out["first_run"] = serde_json::to_value(&bundle.actions)?;
+        }
+    }
+    Ok(out)
+}
+
+pub struct LinuxFirstRunInfo {
+    pub product_id: String,
+    pub version: String,
+    pub active_dir: PathBuf,
+    pub files: std::collections::BTreeMap<String, String>,
+    pub actions: Vec<unpm_engine::first_run::FirstRunAction>,
+}
+
+pub fn load_first_run_info(root: &Path) -> Result<LinuxFirstRunInfo> {
+    real_dir(root)?;
+    let link = fs::read_link(root.join("current")).context("missing current symlink")?;
+    let active_name = link
+        .to_str()
+        .context(crate::language::msg(crate::language::Msg::ManagerInvalidCurrent))?;
+    ensure!(
+        !active_name.contains('/') && active_name != "." && active_name != "..",
+        crate::language::msg(crate::language::Msg::ManagerNoncanonicalLink)
+    );
+    let active_dir = root.join(active_name);
+    real_dir(&active_dir)?;
+    let raw = bounded(&active_dir.join(META), MAX_RECORD)?;
+    let m: Value = serde_json::from_slice(&raw)?;
+    let product_id = m["product"].as_str().context("missing product")?.to_owned();
+    let version = m["version"].as_str().context("missing version")?.to_owned();
+    let mut files = std::collections::BTreeMap::new();
+    if let Some(obj) = m["files"].as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                files.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    let actions: Vec<unpm_engine::first_run::FirstRunAction> = match m.get("first_run") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None if files.contains_key(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE) => {
+            // F-05: load verified bundle directly for packages originally installed by 2.4.1.
+            let raw_fr = bounded(
+                &active_dir.join(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE),
+                65536,
+            )?;
+            let bundle: unpm_engine::first_run::FirstRunBundle = serde_json::from_slice(&raw_fr)?;
+            let file_names: std::collections::BTreeSet<String> = files.keys().cloned().collect();
+            unpm_engine::first_run::validate_bundle(
+                &bundle,
+                &file_names,
+                unpm_engine::first_run::TargetOs::Linux,
+                &crate::self_update::current(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            bundle.actions
+        }
+        None => Vec::new(),
+    };
+    Ok(LinuxFirstRunInfo {
+        product_id,
+        version,
+        active_dir,
+        files,
+        actions,
+    })
 }
 
 pub fn members_spec(
@@ -226,7 +319,14 @@ pub fn stage_spec(
     })?;
     create(&dir.join(ARCHIVE), &bytes, 0o600)?;
     let m = record_spec(spec, dir, v, digest)?;
-    create(&dir.join(META), &serde_json::to_vec(&m)?, 0o600)?;
+    let m_bytes = serde_json::to_vec(&m)?;
+    // FR-13: reject oversized combined local manifest before finalizing stage.
+    ensure!(
+        m_bytes.len() as u64 <= MAX_RECORD,
+        "local manifest exceeds MAX_RECORD ({} > {MAX_RECORD})",
+        m_bytes.len()
+    );
+    create(&dir.join(META), &m_bytes, 0o600)?;
     real_dir(dir)?.sync_all()?;
     renameat_with(CWD, dir, CWD, target_dir, RenameFlags::NOREPLACE)?;
     root_sync(root)
@@ -267,15 +367,20 @@ pub fn inspect_spec(spec: &LinuxSpec, root: &Path, v: &str, verify_archive: bool
             )
         );
     }
+    // F-05 / R2-12: 2.4.1-installed packages lack `first_run` in un-package.json;
+    // verify physical file hashes without failing on future/unsupported bundle schemas.
+    let include_first_run = m.get("first_run").is_some();
+    let expected_rec = record_spec_inner(
+        spec,
+        &dir,
+        v,
+        m["archive"]
+            .as_str()
+            .context(crate::language::msg(crate::language::Msg::ManagerNoArchive))?,
+        include_first_run,
+    )?;
     ensure!(
-        m == record_spec(
-            spec,
-            &dir,
-            v,
-            m["archive"]
-                .as_str()
-                .context(crate::language::msg(crate::language::Msg::ManagerNoArchive))?
-        )?,
+        m == expected_rec,
         "{}: {v}",
         crate::language::msg(crate::language::Msg::ManagerInstalledFilesDiffer)
     );
@@ -429,7 +534,7 @@ pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
             continue;
         }
         ensure!(
-            inspect_spec(spec, root, v, false)? == *h,
+            inspect_spec(&spec_for_version(spec, root, v)?, root, v, false)? == *h,
             crate::language::msg(crate::language::Msg::ManagerReleaseMismatch)
         );
         let p = root.join(spec.folder(v)?).join(MARK);
@@ -458,6 +563,20 @@ pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
     root_sync(root)
 }
 
+/// F-04: resolves the installed version's own `LinuxSpec` from its saved manifest so
+/// adding or removing files (like `unpm-first-run.json`) never breaks upgrading old versions.
+fn spec_for_version(fallback: &LinuxSpec, root: &Path, v: &str) -> Result<LinuxSpec> {
+    let dir = root.join(fallback.folder(v)?);
+    let meta_path = dir.join(META);
+    if !exists(&meta_path)? {
+        return Ok(fallback.clone());
+    }
+    let raw = bounded(&meta_path, MAX_RECORD)?;
+    let m: Value = serde_json::from_slice(&raw)?;
+    let dir_name = root.file_name().and_then(|n| n.to_str()).unwrap_or(&fallback.directory);
+    spec_from_manifest(&m, dir_name)
+}
+
 pub fn activate_spec(spec: &LinuxSpec, root: &Path, new: &str) -> Result<()> {
     if spec.is_legacy_agent_link() {
         return activate(root, new);
@@ -470,8 +589,9 @@ pub fn activate_spec(spec: &LinuxSpec, root: &Path, new: &str) -> Result<()> {
     let old_hash = if old.is_empty() {
         String::new()
     } else {
-        ensure_ready_spec(spec, root, &old)?;
-        inspect_spec(spec, root, &old, true)?
+        let old_spec = spec_for_version(spec, root, &old)?;
+        ensure_ready_spec(&old_spec, root, &old)?;
+        inspect_spec(&old_spec, root, &old, true)?
     };
     let bytes = serde_json::to_vec(&(&old, new, old_hash, inspect_spec(spec, root, new, true)?))?;
     let next = root.join(NEXT);
@@ -716,5 +836,140 @@ fn generic_linux_app_stage_activate_update_and_recover() -> Result<()> {
     assert!(!exists(&root.join(MARK))?);
     assert!(!exists(&root.join(NEXT))?);
     assert_eq!(current_for(&spec, &root)?, "1.1.0");
+    Ok(())
+}
+
+#[test]
+fn linux_first_run_bundle_validated_and_stored() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("demo-1.0.0");
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    create(&dir.join("demo"), b"#!/bin/sh\necho app\n", 0o755)?;
+    create(&dir.join("setup.sh"), b"#!/bin/sh\necho setup\n", 0o755)?;
+    let bundle = json!({
+        "schema": 1,
+        "min_unpm": "2.5.0",
+        "actions": [{
+            "id": "init",
+            "title_ja": "初期設定",
+            "title_en": "Init",
+            "summary_ja": "設定を作成",
+            "summary_en": "Create config",
+            "kind": "posix-script",
+            "target": "setup.sh",
+            "args": ["--ok"],
+            "when": "install-only",
+            "timeout_secs": 30
+        }]
+    });
+    create(
+        &dir.join(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE),
+        serde_json::to_vec(&bundle)?.as_slice(),
+        0o644,
+    )?;
+    let spec = LinuxSpec {
+        id: "demo".into(),
+        directory: "Demo".into(),
+        files: vec![
+            "demo".into(),
+            "setup.sh".into(),
+            unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE.into(),
+        ],
+        executables: vec!["demo".into(), "setup.sh".into()],
+        launch: "demo".into(),
+    };
+    let rec = record_spec(&spec, &dir, "1.0.0", &"a".repeat(64))?;
+    assert_eq!(rec["first_run"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn linux_compat_241_manifest_and_update_adding_first_run() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Demo");
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    // Simulate 1.0.0 without unpm-first-run.json
+    let v1_spec = LinuxSpec {
+        id: "demo".into(),
+        directory: "Demo".into(),
+        files: vec!["demo".into()],
+        executables: vec!["demo".into()],
+        launch: "demo".into(),
+    };
+    let (gz1, sha1) = build_test_tar_gz(&v1_spec, "1.0.0", b"v1")?;
+    let a1 = tmp.path().join(v1_spec.archive_filename("1.0.0")?);
+    create(&a1, &gz1, 0o600)?;
+    stage_spec(&v1_spec, &root, "1.0.0", &a1, &sha1, None)?;
+    activate_spec(&v1_spec, &root, "1.0.0")?;
+
+    // Upgrade to 1.1.0 whose spec adds `setup.sh` + `unpm-first-run.json` (F-04)
+    let v2_spec = LinuxSpec {
+        id: "demo".into(),
+        directory: "Demo".into(),
+        files: vec![
+            "demo".into(),
+            "setup.sh".into(),
+            unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE.into(),
+        ],
+        executables: vec!["demo".into(), "setup.sh".into()],
+        launch: "demo".into(),
+    };
+    let mut buf = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let bundle = serde_json::to_vec(&json!({
+            "schema": 1,
+            "min_unpm": "2.5.0",
+            "actions": [{
+                "id": "init", "title_ja": "初期化", "title_en": "Init",
+                "summary_ja": "説明", "summary_en": "Desc",
+                "kind": "posix-script", "target": "setup.sh",
+                "args": [], "when": "install-or-update", "timeout_secs": 15
+            }]
+        }))?;
+        for (name, data, mode) in [
+            ("demo", b"#!/bin/sh\necho v2\n".as_slice(), 0o755u32),
+            ("setup.sh", b"#!/bin/sh\necho ok\n".as_slice(), 0o755u32),
+            (unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE, bundle.as_slice(), 0o644u32),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_path(format!("demo-1.1.0/{name}"))?;
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            tar.append(&h, data)?;
+        }
+        tar.into_inner()?.finish()?;
+    }
+    let sha2 = hash(&buf);
+    let a2 = tmp.path().join(v2_spec.archive_filename("1.1.0")?);
+    create(&a2, &buf, 0o600)?;
+    stage_spec(&v2_spec, &root, "1.1.0", &a2, &sha2, None)?;
+    activate_spec(&v2_spec, &root, "1.1.0")?;
+    assert_eq!(current_for(&v2_spec, &root)?, "1.1.0");
+
+    // Simulate 2.4.1-installed manifest lacking `first_run` field (F-05)
+    let mpath = root.join("demo-1.1.0").join(META);
+    let mut m: Value = serde_json::from_slice(&fs::read(&mpath)?)?;
+    m.as_object_mut().unwrap().remove("first_run");
+    fs::write(&mpath, serde_json::to_vec(&m)?)?;
+    inspect_spec(&v2_spec, &root, "1.1.0", true)?;
+    let info = load_first_run_info(&root)?;
+    assert_eq!(info.actions.len(), 1);
+
+    // R2-12: 2.4.1-installed package with unsupported future schema in unpm-first-run.json
+    // still passes physical inspect_spec, while load_first_run_info returns an explicit error.
+    let bad_bundle = serde_json::to_vec(&json!({ "schema": 99, "actions": [] }))?;
+    let bpath = root
+        .join("demo-1.1.0")
+        .join(unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE);
+    fs::write(&bpath, &bad_bundle)?;
+    m["files"][unpm_engine::first_run::FIRST_RUN_MANIFEST_FILE] = json!(hash(&bad_bundle));
+    fs::write(&mpath, serde_json::to_vec(&m)?)?;
+    inspect_spec(&v2_spec, &root, "1.1.0", false)?;
+    assert!(load_first_run_info(&root).is_err());
     Ok(())
 }

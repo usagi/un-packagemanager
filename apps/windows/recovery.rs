@@ -225,11 +225,16 @@ impl Plan {
                     )
                 );
             } else if regular(&dst)? {
+                if regular(&staged)? {
+                    // F-03: newly added file was never moved out of staging, so `dst` is a pre-existing
+                    // foreign file colliding with the update. Preserve it while restoring `before`.
+                    continue;
+                }
                 let h = self.after.get(name).context(crate::language::msg(
                     crate::language::Msg::RecoveryUnmanagedFilePreserved,
                 ))?;
                 ensure!(
-                    !regular(&staged)? && matches_file(&dst, h)?,
+                    matches_file(&dst, h)?,
                     crate::language::format(
                         crate::language::Msg::DestinationExists,
                         &[("name", &name.to_string())]

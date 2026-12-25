@@ -84,7 +84,7 @@ struct ProductLegacy {
     media: Vec<Media>,
     platform: Platforms,
     #[serde(default, rename = "extensions")]
-    _extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -101,8 +101,8 @@ pub struct Product {
     pub platform: Platforms,
     #[serde(default, skip_serializing_if = "PostProcess::is_empty", rename = "post-process")]
     pub post_process: PostProcess,
-    #[serde(default, skip_serializing, rename = "extensions")]
-    _extensions: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", rename = "extensions")]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -213,6 +213,31 @@ fn service_launch_is_product_scoped() {
     assert_eq!(LaunchMode::for_product("unvet"), LaunchMode::Application);
 }
 
+#[test]
+fn extensions_min_unpm_validation() {
+    let base = r#"
+schema = 4
+id = "demo"
+name = "Demo"
+summary = { ja = "説明", en = "Summary" }
+description = { ja = "詳細", en = "Description" }
+[platform.windows-x86_64]
+package-schema = 2
+directory = "Demo"
+executable = "demo.exe"
+files = ["demo.exe"]
+"#;
+    let ok = format!("{base}[extensions]\nmin-unpm = \"2.5.0\"\n");
+    assert_eq!(
+        Product::parse(ok.as_bytes()).unwrap().min_unpm(),
+        Some(semver::Version::new(2, 5, 0))
+    );
+    let bad_ver = format!("{base}[extensions]\nmin-unpm = \"2.5\"\n");
+    assert!(Product::parse(bad_ver.as_bytes()).is_err());
+    let bad_type = format!("{base}[extensions]\nmin-unpm = 250\n");
+    assert!(Product::parse(bad_type.as_bytes()).is_err());
+}
+
 pub fn repo_ok(repo: &str) -> bool {
     repo.strip_prefix("usagi/").is_some_and(component)
 }
@@ -264,7 +289,7 @@ impl Product {
                 media: legacy.media,
                 platform: legacy.platform,
                 post_process: PostProcess::default(),
-                _extensions: legacy._extensions,
+                extensions: legacy.extensions,
             }
         } else {
             toml::from_str(s)?
@@ -272,8 +297,26 @@ impl Product {
         p.validate()?;
         Ok(p)
     }
+    pub fn min_unpm(&self) -> Option<semver::Version> {
+        self.extensions
+            .get("min-unpm")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| semver::Version::parse(s).ok())
+            .filter(|v| v.build.is_empty())
+    }
     pub fn validate(&self) -> Result<()> {
         let p = self;
+        if let Some(val) = p.extensions.get("min-unpm") {
+            let s = val
+                .as_str()
+                .context("extensions.min-unpm must be a SemVer string")?;
+            let parsed = semver::Version::parse(s)
+                .with_context(|| format!("invalid extensions.min-unpm '{s}'"))?;
+            ensure!(
+                parsed.build.is_empty(),
+                "extensions.min-unpm must not include build metadata"
+            );
+        }
         ensure!(
             matches!(p.schema, 1..=4)
                 && p.id.len() <= 64

@@ -21,6 +21,12 @@ pub struct Policy {
 }
 impl Policy {
     pub fn for_id(id: &str) -> Result<Self> {
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+            .join("UNPackageManager");
+        Self::for_id_in(&base, id)
+    }
+
+    pub fn for_id_in(base: &Path, id: &str) -> Result<Self> {
         ensure!(
             id != "un-packagemanager",
             crate::language::msg(crate::language::Msg::DiagnosticUnpmHasADedicatedUpdatePath)
@@ -44,8 +50,6 @@ impl Policy {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidProduct)
         );
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
-            .join("UNPackageManager");
         ensure!(
             base.is_absolute(),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidCatalogPath)

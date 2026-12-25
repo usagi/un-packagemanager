@@ -1615,7 +1615,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unpm-atelier"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1692,11 +1692,13 @@ checksum = "6e4506cacf5857d5ff4f7ff3ef9a10a23513aae6cb20e8223c5c99007d6d1a26"
 
 [[package]]
 name = "unuit-canvas"
-version = "2.0.0"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b950ade603e3a4f59d3dafd82ac6d299b970007b1879f71e8fa441609530ad8"
+checksum = "1c7520abbc9d1984a564402b16cb9b40847579f6a201a1cbe655733da4eccca2"
 dependencies = [
  "ab_glyph",
+ "png",
+ "ttf-parser",
  "unuit",
  "unuit-line",
 ]
@@ -1713,9 +1715,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "2.0.0"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a07b07b3cc14067bfaefa2d46fed7543141f880162993fe7c72b4b6ce03753"
+checksum = "5d38b0fb733519f92603418eb3f36fbf2bb1b2256fa671c357b9523ec23a25da"
 dependencies = [
  "toml",
  "unuit",

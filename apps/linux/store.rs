@@ -28,6 +28,7 @@ pub struct LinuxOffer {
     pub published_at: Option<String>,
     pub digest: [u8; 32],
     pub size: u64,
+    pub min_unpm: Option<Version>,
 }
 
 impl LinuxOffer {
@@ -86,6 +87,7 @@ fn parse_release_offer(doc: ReleaseDoc, repo: &str, spec: &LinuxSpec) -> Option<
         published_at: trim_published_at(doc.published_at),
         digest,
         size: asset.size,
+        min_unpm: None,
     })
 }
 
@@ -217,13 +219,24 @@ impl LinuxSource {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn download_and_stage(
         &self,
         root: &Path,
         offer: &LinuxOffer,
         cancel: Option<&AtomicBool>,
-        mut on_progress: impl FnMut(u64, u64),
+        on_progress: impl FnMut(u64, u64),
     ) -> Result<()> {
+        let bytes = self.download_offer_bytes(offer, cancel, on_progress)?;
+        self.stage_offer_bytes(root, offer, &bytes)
+    }
+
+    pub fn download_offer_bytes(
+        &self,
+        offer: &LinuxOffer,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<Vec<u8>> {
         let name = offer.spec.archive_filename(&offer.version.to_string())?;
         let bytes = match self {
             #[cfg(feature = "rehearsal")]
@@ -248,9 +261,20 @@ impl LinuxSource {
             bytes.len() as u64 == offer.size && hash(&bytes) == expected,
             crate::language::msg(crate::language::Msg::DiagnosticReleaseAssetMismatch)
         );
+        Ok(bytes)
+    }
+
+    pub fn stage_offer_bytes(
+        &self,
+        root: &Path,
+        offer: &LinuxOffer,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let name = offer.spec.archive_filename(&offer.version.to_string())?;
+        let expected = offer.sha256();
         let temp = tempfile::tempdir()?;
         let archive_path = temp.path().join(&name);
-        create(&archive_path, &bytes, 0o600)?;
+        create(&archive_path, bytes, 0o600)?;
         backend::stage_spec(
             &offer.spec,
             root,
@@ -296,6 +320,11 @@ impl LinuxCatalogStore {
         let entries: Vec<Entry> = serde_json::from_slice(&bounded(&path, 16 << 20)?)?;
         let mut valid = Vec::with_capacity(entries.len());
         for e in entries {
+            // R2-10: re-validate every cached product so corrupt/invalid min-unpm cannot bypass checks.
+            if let Err(err) = e.product.validate() {
+                eprintln!("cached catalog entry rejected for {}: {err:#}", e.product.id);
+                continue;
+            }
             if let Ok(Some(pinned)) = self.bindings.load(&e.product.id)
                 && (pinned.repository_id != e.repository_id || pinned.repo != e.repo)
             {
@@ -372,30 +401,35 @@ impl LinuxCatalogStore {
         Ok(accepted)
     }
 
-    pub fn spec_for(&self, id: &str) -> Result<(String, LinuxSpec)> {
+    pub fn spec_and_min_unpm(&self, id: &str) -> Result<(String, LinuxSpec, Option<Version>)> {
+        let entries = self.cached()?;
+        if let Some(e) = entries.into_iter().find(|e| e.product.id == id) {
+            if let Ok(Some(pinned)) = self.bindings.load(id) {
+                ensure!(
+                    pinned.repository_id == e.repository_id && pinned.repo == e.repo,
+                    "catalog binding conflict for {id}"
+                );
+            }
+            let spec = if id == backend::AGENT_LINK_ID {
+                LinuxSpec::agent_link()
+            } else {
+                LinuxSpec::from_product(&e.product)?
+            };
+            return Ok((e.repo, spec, e.product.min_unpm()));
+        }
         if id == backend::AGENT_LINK_ID {
-            let repo = self
-                .cached()
-                .ok()
-                .and_then(|v| v.into_iter().find(|e| e.product.id == id).map(|e| e.repo))
-                .unwrap_or_else(|| "usagi/un-agent-link".to_owned());
-            return Ok((repo, LinuxSpec::agent_link()));
+            // Explicit legacy fallback when un-agent-link is not present in local cache.
+            return Ok(("usagi/un-agent-link".to_owned(), LinuxSpec::agent_link(), None));
         }
-        let e = self
-            .cached()?
-            .into_iter()
-            .find(|e| e.product.id == id)
-            .with_context(|| format!("unknown Linux catalog product: {id}"))?;
-        if let Ok(Some(pinned)) = self.bindings.load(id) {
-            ensure!(
-                pinned.repository_id == e.repository_id && pinned.repo == e.repo,
-                "catalog binding conflict for {id}"
-            );
-        }
-        let spec = LinuxSpec::from_product(&e.product)?;
-        Ok((e.repo, spec))
+        anyhow::bail!("unknown Linux catalog product: {id}")
     }
 
+    pub fn spec_for(&self, id: &str) -> Result<(String, LinuxSpec)> {
+        let (repo, spec, _) = self.spec_and_min_unpm(id)?;
+        Ok((repo, spec))
+    }
+
+    #[allow(dead_code)]
     pub fn entry_for(&self, id: &str) -> Result<Option<Entry>> {
         Ok(self.cached()?.into_iter().find(|e| e.product.id == id))
     }

@@ -1,4 +1,4 @@
-//! Full UNUIT 2.0.0 desktop GUI for GNU/Linux (Catalog, Library, Update Plan).
+//! Full UNUIT 3.0.1 desktop GUI for GNU/Linux (Catalog, Library, Update Plan).
 use crate::{
     backend::{self, LinuxSpec},
     catalog_data::{Entry, LaunchMode},
@@ -53,6 +53,32 @@ enum Page {
     Update,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum UpdateTab {
+    #[default]
+    Overview,
+    Versions,
+    ReleaseNotes,
+}
+
+impl UpdateTab {
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Versions => 1,
+            Self::ReleaseNotes => 2,
+        }
+    }
+
+    const fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::Versions,
+            2 => Self::ReleaseNotes,
+            _ => Self::Overview,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
     Language,
@@ -74,6 +100,11 @@ enum Act {
     ToggleRemoveOpt(u8),
     ConfirmRemove,
     CancelRemove,
+    FirstRunToggleConsent,
+    FirstRunRun,
+    FirstRunSkip,
+    FirstRunDismiss,
+    OpenFirstRunReview(u32),
     OpenDeferredUri,
     DismissDeferredUri,
     CopyPath(u32),
@@ -81,6 +112,7 @@ enum Act {
     SetChannel(Channel),
     OpenVersionPicker,
     CloseVersionPicker,
+    SelectUpdateTab(UpdateTab),
     SelectVersion(usize),
     UseSuggested,
     OpenReleaseNotes,
@@ -103,11 +135,19 @@ enum TransferStage {
     Applying,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActionOrigin {
+    Install,
+    Update,
+    FirstRun,
+    Other,
+}
+
 enum Event {
     Catalog(Result<Vec<Entry>, String>),
     ProductFeed(String, u64, Result<Vec<LinuxOffer>, String>),
     Progress(TransferStage),
-    ActionDone(Result<(String, Option<PlacementId>), String>),
+    ActionDone(ActionOrigin, Result<(String, Option<PlacementId>), String>),
     OpenUri(unpm_engine::ipc::UnpmUri),
 }
 
@@ -118,6 +158,7 @@ struct RowView {
     problem: Option<String>,
     spec: Option<LinuxSpec>,
     active_dir: Option<PathBuf>,
+    first_run_attention: std::result::Result<usize, String>,
 }
 
 struct DesktopApp {
@@ -146,9 +187,8 @@ struct DesktopApp {
     busy: bool,
     progress: Option<TransferStage>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    version_picker: bool,
+    update_tab: UpdateTab,
     picker_scroll: usize,
-    release_notes: bool,
     notes_scroll: usize,
     notice: String,
     buttons: Vec<(Act, Bounds)>,
@@ -161,6 +201,18 @@ struct DesktopApp {
     deferred_uris: unpm_engine::ipc::DeferredUriQueue,
     pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
     ipc_blocked: Arc<AtomicBool>,
+    first_run_prompt: Option<FirstRunPrompt>,
+}
+
+struct FirstRunPrompt {
+    placement_id: u32,
+    logical_root: PathBuf,
+    info: crate::backend::LinuxFirstRunInfo,
+    items: Vec<crate::first_run::PreparedFirstRun>,
+    idx: usize,
+    consented: bool,
+    scroll: std::cell::Cell<usize>,
+    max_scroll: std::cell::Cell<usize>,
 }
 
 impl DesktopApp {
@@ -174,7 +226,9 @@ impl DesktopApp {
         let library = LibraryStore::new(&paths.data_dir);
         let channels = ChannelStore::new(&paths.config_dir);
         let source = LinuxSource::from_env()?;
-        let fonts = [Fonts::system().context("system UI font")?];
+        let mut ui_font = Fonts::system().context("system UI font")?;
+        let _ = ui_font.ensure_color_emoji();
+        let fonts = [ui_font];
         let mut app = Self {
             paths,
             catalog,
@@ -201,9 +255,8 @@ impl DesktopApp {
             busy: false,
             progress: None,
             cancel_flag: None,
-            version_picker: false,
+            update_tab: UpdateTab::Overview,
             picker_scroll: 0,
-            release_notes: false,
             notes_scroll: 0,
             notice: String::new(),
             buttons: Vec::new(),
@@ -220,6 +273,7 @@ impl DesktopApp {
                 None
             },
             ipc_blocked,
+            first_run_prompt: None,
         };
         app.reload_library();
         app.catalog_items = app.catalog.cached().unwrap_or_default();
@@ -255,24 +309,46 @@ impl DesktopApp {
                     .channels
                     .load(&entry.product, &LogicalRoot(entry.root.clone()))
                     .unwrap_or(Channel::Stable);
+                let fr_att = crate::first_run::attention_status(
+                    &self.paths,
+                    entry.id,
+                    &entry.root,
+                    &entry.product,
+                    &entry.version.to_string(),
+                )
+                .map(|v| v.len())
+                .map_err(|e| format!("{e:#}"));
                 match backend::inspect_any(&entry.root, false) {
-                    Ok((spec, st)) => RowView {
-                        entry: PlacementEntry {
-                            version: st.version,
-                            digest: st.digest,
-                            ..entry
-                        },
-                        channel,
-                        problem: None,
-                        spec: Some(spec),
-                        active_dir: Some(st.active_root.0),
-                    },
+                    Ok((spec, st)) => {
+                        let fr_att = crate::first_run::attention_status(
+                            &self.paths,
+                            entry.id,
+                            &entry.root,
+                            &st.product,
+                            &st.version.to_string(),
+                        )
+                        .map(|v| v.len())
+                        .map_err(|e| format!("{e:#}"));
+                        RowView {
+                            entry: PlacementEntry {
+                                version: st.version,
+                                digest: st.digest,
+                                ..entry
+                            },
+                            channel,
+                            problem: None,
+                            spec: Some(spec),
+                            active_dir: Some(st.active_root.0),
+                            first_run_attention: fr_att,
+                        }
+                    }
                     Err(e) => RowView {
                         entry,
                         channel,
                         problem: Some(format!("{e:#}")),
                         spec: None,
                         active_dir: None,
+                        first_run_attention: fr_att,
                     },
                 }
             })
@@ -332,14 +408,14 @@ impl DesktopApp {
             if st == FeedState::Checking || (!force && st == FeedState::Ready) {
                 continue;
             }
-            let Ok((repo, spec)) = self.catalog.spec_for(&id) else {
+            let Ok((repo, spec, min_unpm)) = self.catalog.spec_and_min_unpm(&id) else {
                 continue;
             };
             let entry = self.feeds.entry(id.clone()).or_default();
             entry.seq += 1;
             entry.state = FeedState::Checking;
             entry.error = None;
-            queue.push((id, entry.seq, repo, spec));
+            queue.push((id, entry.seq, repo, spec, min_unpm));
         }
         if queue.is_empty() {
             return;
@@ -353,10 +429,18 @@ impl DesktopApp {
             std::thread::spawn(move || {
                 loop {
                     let next = shared.lock().ok().and_then(|mut q| q.pop());
-                    let Some((id, seq, repo, spec)) = next else {
+                    let Some((id, seq, repo, spec, min_unpm)) = next else {
                         break;
                     };
-                    let res = src.offers_for(&repo, &spec).map_err(|e| format!("{e:#}"));
+                    let res = src
+                        .offers_for(&repo, &spec)
+                        .map(|mut offers| {
+                            for o in &mut offers {
+                                o.min_unpm = min_unpm.clone();
+                            }
+                            offers
+                        })
+                        .map_err(|e| format!("{e:#}"));
                     let _ = proxy.send_event(Event::ProductFeed(id, seq, res));
                 }
             });
@@ -365,12 +449,20 @@ impl DesktopApp {
 
     fn start_transfer(
         &mut self,
+        origin: ActionOrigin,
         target_root: PathBuf,
         offer: LinuxOffer,
         register_product: bool,
         post: Option<(String, crate::catalog_data::PostProcess, crate::post_process::PostProcessChoice)>,
     ) {
         if self.busy {
+            return;
+        }
+        if let Err(e) = unpm_engine::first_run::check_min_unpm(
+            offer.min_unpm.as_ref(),
+            &crate::self_update::current(),
+        ) {
+            self.notice = format!("{e}");
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -384,14 +476,21 @@ impl DesktopApp {
         let paths = self.paths.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
+            let mut effective_origin = origin;
             let res = (|| -> Result<(String, Option<PlacementId>)> {
-                src.download_and_stage(&target_root, &offer, Some(&cancel), |done, total| {
+                let bytes = src.download_offer_bytes(&offer, Some(&cancel), |done, total| {
                     let _ = proxy.send_event(Event::Progress(TransferStage::Downloading {
                         done,
                         total,
                     }));
                 })?;
                 let _ = proxy.send_event(Event::Progress(TransferStage::Applying));
+                let plock = crate::prepare_and_lock_root(&target_root)?;
+                // R2-11: determine install vs update from live placement state under lock.
+                if origin == ActionOrigin::Install && backend::inspect_any(&target_root, false).is_ok() {
+                    effective_origin = ActionOrigin::Update;
+                }
+                src.stage_offer_bytes(&target_root, &offer, &bytes)?;
                 backend::activate_spec(&offer.spec, &target_root, &offer.version.to_string())?;
                 let (_, st) = backend::inspect_any(&target_root, false)?;
                 let pid = if register_product {
@@ -406,6 +505,7 @@ impl DesktopApp {
                 } else {
                     None
                 };
+                drop(plock);
                 if let (Some(p), Some((prod_name, post_spec, post_choice))) = (pid, post)
                     && post_spec.has_visible_actions()
                     && let Err(e) = crate::post_process::apply(
@@ -423,7 +523,7 @@ impl DesktopApp {
                 Ok((format!("{} {}", offer.spec.id, offer.version), pid))
             })()
             .map_err(|e| format!("{e:#}"));
-            let _ = proxy.send_event(Event::ActionDone(res));
+            let _ = proxy.send_event(Event::ActionDone(effective_origin, res));
         });
     }
 
@@ -436,8 +536,8 @@ impl DesktopApp {
             }
             Act::NavCatalog => {
                 self.page = Page::Catalog;
-                self.version_picker = false;
-                self.release_notes = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
                 if let Some(e) = self.selected_catalog() {
                     let id = e.product.id.clone();
                     self.refresh_feeds(vec![id], false);
@@ -445,8 +545,8 @@ impl DesktopApp {
             }
             Act::NavLibrary => {
                 self.page = Page::Library;
-                self.version_picker = false;
-                self.release_notes = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
                 let ids: Vec<String> = self
                     .rows
                     .iter()
@@ -509,7 +609,7 @@ impl DesktopApp {
                             e.product.post_process.clone(),
                             self.post_choice,
                         ));
-                        self.start_transfer(root, offer, true, post);
+                        self.start_transfer(ActionOrigin::Install, root, offer, true, post);
                     }
                 }
             }
@@ -568,8 +668,8 @@ impl DesktopApp {
                 self.selected_id = Some(id);
                 self.manual = None;
                 self.ack = false;
-                self.version_picker = false;
-                self.release_notes = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
                 self.page = Page::Update;
                 if let Some(r) = self.row() {
                     let pid = r.entry.product.clone();
@@ -599,7 +699,144 @@ impl DesktopApp {
                     opts.enforce_invariants();
                 }
             }
-            Act::CancelRemove => self.remove_target = None,
+            Act::CancelRemove => {
+                self.remove_target = None;
+                self.shrink_font_scratch();
+            }
+            Act::FirstRunDismiss => {
+                if !self.busy {
+                    self.first_run_prompt = None;
+                    self.shrink_font_scratch();
+                    self.reload_library();
+                }
+            }
+            Act::FirstRunToggleConsent => {
+                if self.busy {
+                    return;
+                }
+                if let Some(p) = &mut self.first_run_prompt {
+                    p.consented = !p.consented;
+                }
+            }
+            Act::FirstRunSkip => {
+                if self.busy {
+                    return;
+                }
+                if let Some(mut p) = self.first_run_prompt.take() {
+                    if let Some(item) = p.items.get(p.idx) {
+                        let is_terminal = matches!(
+                            item.previous_state,
+                            Some(
+                                unpm_engine::first_run::FirstRunState::Unknown { .. }
+                                    | unpm_engine::first_run::FirstRunState::Completed { .. }
+                                    | unpm_engine::first_run::FirstRunState::Failed { .. }
+                            )
+                        );
+                        if !is_terminal {
+                            match crate::first_run::record_declined(
+                                &self.paths,
+                                p.placement_id,
+                                &p.logical_root,
+                                &p.info.product_id,
+                                &p.info.version,
+                                &item.action,
+                                &item.consent,
+                            ) {
+                                Ok(true) => {
+                                    self.notice = format!("Skipped first-run: {}", item.action.id);
+                                }
+                                Ok(false) => {
+                                    self.notice = format!(
+                                        "Preserved active/terminal state for: {}",
+                                        item.action.id
+                                    );
+                                }
+                                Err(e) => {
+                                    self.notice = format!("{e:#}");
+                                    self.first_run_prompt = Some(p);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    p.idx += 1;
+                    p.consented = false;
+                    p.scroll.set(0);
+                    if p.idx < p.items.len() {
+                        self.first_run_prompt = Some(p);
+                    } else {
+                        self.shrink_font_scratch();
+                    }
+                    self.reload_library();
+                }
+            }
+            Act::FirstRunRun => {
+                if self.busy {
+                    return;
+                }
+                if let Some(p) = &self.first_run_prompt
+                    && p.consented
+                    && let Some(item) = p.items.get(p.idx).cloned()
+                {
+                    let paths = self.paths.clone();
+                    let pid = p.placement_id;
+                    let root = p.logical_root.clone();
+                    let active = p.info.active_dir.clone();
+                    let prod = p.info.product_id.clone();
+                    let ver = p.info.version.clone();
+                    let files = p.info.files.clone();
+                    let proxy = self.proxy.clone();
+                    self.busy = true;
+                    // FR-14: wait for completion before advancing `idx` so user cannot touch item idx+1 while running.
+                    std::thread::spawn(move || {
+                        let res = crate::first_run::execute_action(
+                            &paths,
+                            pid,
+                            &root,
+                            &active,
+                            &prod,
+                            &ver,
+                            &files,
+                            &item.action,
+                            &item.consent,
+                        )
+                        .map(|o| (format!("{} {:?}", o.action_id, o.state), Some(PlacementId(pid))))
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = proxy.send_event(Event::ActionDone(ActionOrigin::FirstRun, res));
+                    });
+                }
+            }
+            Act::OpenFirstRunReview(id) => {
+                if self.busy {
+                    return;
+                }
+                if let Some(row) = self.rows.iter().find(|r| r.entry.id == id).cloned() {
+                    match backend::load_first_run_info(&row.entry.root) {
+                        Ok(info) => match crate::first_run::review_items(
+                            &self.paths,
+                            id,
+                            &row.entry.root,
+                            &info,
+                        ) {
+                            Ok(items) if !items.is_empty() => {
+                                self.first_run_prompt = Some(FirstRunPrompt {
+                                    placement_id: id,
+                                    logical_root: row.entry.root,
+                                    info,
+                                    items,
+                                    idx: 0,
+                                    consented: false,
+                                    scroll: std::cell::Cell::new(0),
+                                    max_scroll: std::cell::Cell::new(0),
+                                });
+                            }
+                            Ok(_) => self.reload_library(),
+                            Err(e) => self.notice = format!("{e:#}"),
+                        },
+                        Err(e) => self.notice = format!("first-run load failed: {e:#}"),
+                    }
+                }
+            }
             Act::ConfirmRemove => {
                 if self.busy {
                     return;
@@ -655,7 +892,7 @@ impl DesktopApp {
                                 Ok((parts.join(" / "), None))
                             })()
                             .map_err(|e| format!("{e:#}"));
-                            let _ = proxy.send_event(Event::ActionDone(res));
+                            let _ = proxy.send_event(Event::ActionDone(ActionOrigin::Other, res));
                         });
                     }
                 }
@@ -663,6 +900,7 @@ impl DesktopApp {
             Act::OpenDeferredUri => {
                 if !self.busy
                     && self.remove_target.is_none()
+                    && self.first_run_prompt.is_none()
                     && let Some(uri) = self.deferred_uris.pop_front()
                 {
                     self.focus_uri_product(&uri);
@@ -692,29 +930,52 @@ impl DesktopApp {
                         .save(&r.entry.product, &LogicalRoot(r.entry.root.clone()), ch);
                     self.manual = None;
                     self.ack = false;
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
                     self.reload_library();
+                }
+            }
+            Act::SelectUpdateTab(tab) => {
+                let prev = self.update_tab;
+                self.update_tab = tab;
+                match tab {
+                    UpdateTab::Overview => {
+                        if prev != UpdateTab::Overview {
+                            self.shrink_font_scratch();
+                        }
+                    }
+                    UpdateTab::Versions => self.picker_scroll = 0,
+                    UpdateTab::ReleaseNotes => self.notes_scroll = 0,
                 }
             }
             Act::OpenVersionPicker => {
                 self.picker_scroll = 0;
-                self.version_picker = true;
+                self.update_tab = UpdateTab::Versions;
             }
-            Act::CloseVersionPicker => self.version_picker = false,
+            Act::CloseVersionPicker => {
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
+            }
             Act::SelectVersion(idx) => {
                 self.manual = Some(idx);
                 self.ack = false;
-                self.version_picker = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
             }
             Act::UseSuggested => {
                 self.manual = None;
                 self.ack = false;
-                self.version_picker = false;
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
             }
             Act::OpenReleaseNotes => {
                 self.notes_scroll = 0;
-                self.release_notes = true;
+                self.update_tab = UpdateTab::ReleaseNotes;
             }
-            Act::CloseReleaseNotes => self.release_notes = false,
+            Act::CloseReleaseNotes => {
+                self.update_tab = UpdateTab::Overview;
+                self.shrink_font_scratch();
+            }
             Act::Ack => self.ack = !self.ack,
             Act::Apply(id) => {
                 if self.ack
@@ -722,7 +983,7 @@ impl DesktopApp {
                     && let Some(offer) = self.candidate_for_row(r).cloned()
                 {
                     let root = r.entry.root.clone();
-                    self.start_transfer(root, offer, true, None);
+                    self.start_transfer(ActionOrigin::Update, root, offer, true, None);
                 }
             }
             Act::CancelTransfer => {
@@ -731,12 +992,13 @@ impl DesktopApp {
                 }
             }
             Act::Back => {
-                if self.release_notes {
-                    self.release_notes = false;
-                } else if self.version_picker {
-                    self.version_picker = false;
+                if self.page == Page::Update && self.update_tab != UpdateTab::Overview {
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
                 } else {
                     self.page = Page::Library;
+                    self.update_tab = UpdateTab::Overview;
+                    self.shrink_font_scratch();
                     self.ack = false;
                     self.manual = None;
                 }
@@ -776,12 +1038,10 @@ impl DesktopApp {
                 down: self.down,
             };
 
-            if self.remove_target.is_some() {
+            if self.first_run_prompt.is_some() {
+                self.paint_first_run_confirm(&mut s, w, h);
+            } else if self.remove_target.is_some() {
                 self.paint_remove_confirm(&mut s, w, h);
-            } else if self.release_notes {
-                self.paint_release_notes(&mut s, w, h);
-            } else if self.version_picker {
-                self.paint_version_picker(&mut s, w, h);
             } else {
                 match self.page {
                     Page::Catalog => self.paint_catalog(&mut s, w, h),
@@ -806,7 +1066,7 @@ impl DesktopApp {
                     language::format(Msg::ViewDeferredUriBanner, &[("id", uri.product_id())])
                 };
                 s.txt(ux + 12., uy + 10., (uw - 220.).max(100.), 13., 0, GOLD, &txt);
-                if !self.busy && self.remove_target.is_none() {
+                if !self.busy && self.remove_target.is_none() && self.first_run_prompt.is_none() {
                     s.button(
                         Act::OpenDeferredUri,
                         area(ux + uw - 210., uy + 6., 116., 26.),
@@ -822,7 +1082,7 @@ impl DesktopApp {
                 );
             }
             self.ipc_blocked.store(
-                self.busy || self.remove_target.is_some(),
+                self.busy || self.remove_target.is_some() || self.first_run_prompt.is_some(),
                 Ordering::Relaxed,
             );
             let buttons = s.buttons;
@@ -1167,15 +1427,21 @@ impl DesktopApp {
                     0,
                 );
             } else {
-                s.txt(
-                    dx,
-                    pri_y - 24.,
-                    dw,
-                    12.,
-                    0,
-                    DIM,
-                    language::msg(Msg::ViewServiceUseDedicatedSettings),
-                );
+                let has_fr_note = matches!(&r.first_run_attention, Ok(n) if *n > 0)
+                    || r.first_run_attention.is_err();
+                let avail_bottom = detail_b.y + 176.;
+                let svc_y = if has_fr_note { pri_y - 54. } else { pri_y - 24. };
+                if svc_y >= avail_bottom + 4. {
+                    s.txt(
+                        dx,
+                        svc_y,
+                        dw,
+                        12.,
+                        0,
+                        DIM,
+                        language::msg(Msg::ViewServiceUseDedicatedSettings),
+                    );
+                }
                 let rev_label = if let Some(o) = cand {
                     language::format(
                         Msg::ViewReviewUpdateVersion,
@@ -1207,27 +1473,64 @@ impl DesktopApp {
                     0,
                 );
             }
+            match &r.first_run_attention {
+                Ok(n) if *n > 0 => {
+                    s.button(
+                        Act::OpenFirstRunReview(r.entry.id),
+                        area(dx, pri_y - 34., dw, 28.),
+                        &format!("First-run ({n})"),
+                        0,
+                    );
+                }
+                Err(_) => {
+                    s.txt(dx, pri_y - 30., dw, 12., 1, 0xf27d9b, "first-run state error");
+                }
+                _ => {}
+            }
         }
         if !self.notice.is_empty() {
             s.txt(244., h - 36., w - 270., 13., 0, GOLD, &self.notice);
         }
     }
 
-    fn paint_update(&self, s: &mut Sheet<'_>, w: f32, h: f32) {
+    fn shrink_font_scratch(&mut self) {
+        for f in &mut self.fonts {
+            f.shrink_scratch();
+        }
+    }
+
+    fn update_tab_enabled(&self, idx: usize) -> bool {
+        if self.busy {
+            return false;
+        }
+        match UpdateTab::from_index(idx) {
+            UpdateTab::Overview => true,
+            UpdateTab::Versions => self.row().is_some_and(|r| {
+                self.offers_for(&r.entry.product)
+                    .iter()
+                    .any(|o| o.version != r.entry.version)
+            }),
+            UpdateTab::ReleaseNotes => self.row().and_then(|r| self.candidate_for_row(r)).is_some(),
+        }
+    }
+
+    fn paint_update(&mut self, s: &mut Sheet<'_>, w: f32, h: f32) {
+        let compact = h < 580.;
         let cx = 44.;
-        let cw = w - 88.;
-        s.txt(cx, 28., 280., 22., 1, GOLD, language::msg(Msg::PlanTitle));
+        let cw = (w - 88.).max(520.);
+        s.txt(cx, if compact { 18. } else { 26. }, 280., if compact { 20. } else { 22. }, 1, GOLD, language::msg(Msg::PlanTitle));
         s.button(
             Act::Language,
-            area(w - 172., 22., 128., 32.),
+            area(w - 172., if compact { 14. } else { 20. }, 128., 32.),
             language::label(),
             0,
         );
-        let Some(r) = self.row() else {
+        let Some(r_snap) = self.row().cloned() else {
             s.button(Act::Back, area(cx, h - 62., 160., 40.), language::msg(Msg::PlanBack), 0);
             return;
         };
-        let ch_x = cx + cw - 404.;
+        let ch_x = cx + cw - 384.;
+        let ch_y = if compact { 54. } else { 70. };
         for (ch, off, bw, lbl) in [
             (Channel::Stable, 0., 88., language::msg(Msg::ViewStable)),
             (Channel::Preview, 94., 168., language::msg(Msg::PlanIncludePreviews)),
@@ -1235,101 +1538,294 @@ impl DesktopApp {
         ] {
             s.button(
                 Act::SetChannel(ch),
-                area(ch_x + off, 78., bw, 34.),
+                area(ch_x + off, ch_y, bw, if compact { 30. } else { 34. }),
                 lbl,
-                if r.channel == ch { LILAC } else { 0 },
+                if r_snap.channel == ch { LILAC } else { 0 },
             );
         }
-        s.txt(cx, 128., cw - 310., 22., 1, TEXT, &r.entry.product);
-        s.txt(cx, 158., cw - 310., 13., 0, LILAC, &r.entry.root.display().to_string());
-        s.button(
-            Act::OpenVersionPicker,
-            area(cx + cw - 296., 150., 144., 34.),
-            language::msg(Msg::ViewChooseVersion),
-            0,
-        );
-        s.button(
-            Act::OpenReleaseNotes,
-            area(cx + cw - 146., 150., 146., 34.),
-            language::msg(Msg::ViewReleaseNotes),
-            0,
-        );
+        s.txt(cx, if compact { 92. } else { 114. }, cw - 16., if compact { 19. } else { 22. }, 1, TEXT, &r_snap.entry.product);
+        s.txt(cx, if compact { 118. } else { 144. }, cw - 16., 13., 0, LILAC, &r_snap.entry.root.display().to_string());
 
-        let card = area(cx, 204., cw, 118.);
-        s.shape(card, 14., CARD, 0.);
-        s.txt(card.x + 24., card.y + 18., 220., 13., 0, SOFT, language::msg(Msg::ViewInstalledVersion));
-        s.txt(card.x + 24., card.y + 46., 240., 26., 1, TEXT, &r.entry.version.to_string());
-        let cand = self.candidate_for_row(r);
-        let rx = card.right() - 250.;
-        s.txt(rx, card.y + 18., 220., 13., 0, SOFT, language::msg(Msg::ViewTargetVersion));
-        let target_txt = cand.map_or_else(
-            || language::msg(Msg::ViewStatusUnverified).to_owned(),
-            |o| o.version.to_string(),
-        );
-        s.txt(rx, card.y + 46., 220., 26., 1, if cand.is_some() { MINT } else { SOFT }, &target_txt);
-
-        let act_y = h - 140.;
-        if self.busy {
-            self.paint_progress(s, cx, act_y, cw);
-        } else if let Some(o) = cand {
-            s.txt(
-                cx,
-                346.,
-                cw,
-                14.,
-                1,
-                GOLD,
-                &format!(
-                    "{}  /  {:.1} MB",
-                    if o.prerelease {
-                        language::msg(Msg::ViewPreRelease)
+        let tab_top = if compact { 146. } else { 182. };
+        let sheet_bottom = h - if compact { 66. } else { 78. };
+        let sheet_h = (sheet_bottom - tab_top).max(180.);
+        let spec = unuit_ui::tab_sheet::TabSheetSpec {
+            tab_height: if compact { 32. } else { 36. },
+            border_width: 1.,
+            sheet_top_radius: 10.,
+            sheet_bottom_radius: 12.,
+            ear_radius: 8.,
+            active_ear_radius: 9.,
+            min_tab_width: 96.,
+            ..unuit_ui::tab_sheet::TabSheetSpec::default()
+        };
+        let sheet_bounds = area(cx + s.off.0, tab_top + s.off.1, cw, sheet_h);
+        let tabs = [
+            (Act::SelectUpdateTab(UpdateTab::Overview), language::msg(Msg::ViewPlanTabOverview), self.update_tab_enabled(0)),
+            (Act::SelectUpdateTab(UpdateTab::Versions), language::msg(Msg::ViewPlanTabVersions), self.update_tab_enabled(1)),
+            (Act::SelectUpdateTab(UpdateTab::ReleaseNotes), language::msg(Msg::ViewReleaseNotes), self.update_tab_enabled(2)),
+        ];
+        let body = if let Some(layout) = unuit_ui::tab_sheet::TabSheetLayout::compute_snapped(
+            sheet_bounds,
+            tabs.len(),
+            Some(self.update_tab.index()),
+            spec,
+            s.z,
+        ) {
+            let mut states = [unuit_ui::tab_sheet::TabState::Ready; 3];
+            for ear in layout.ears() {
+                let (act, _, enabled) = tabs[ear.index];
+                if !ear.active && enabled {
+                    let hit_b = s.unoffset(ear.hit);
+                    states[ear.index] = if s.down == Some(act) {
+                        unuit_ui::tab_sheet::TabState::Pressed
+                    } else if s.hot(hit_b) {
+                        unuit_ui::tab_sheet::TabState::Hover
                     } else {
-                        language::msg(Msg::ViewStable)
-                    },
-                    o.megabytes()
-                ),
-            );
-            let b = area(cx, act_y + 4., 380., 36.);
-            s.shape(
-                area(cx, act_y + 12., 21., 21.),
-                5.,
-                if self.ack { GOLD } else { LILAC },
-                if self.ack { 0. } else { 1.5 },
-            );
-            if self.ack {
-                s.center(area(cx, act_y + 12., 21., 21.), 15., BG, "✓");
+                        unuit_ui::tab_sheet::TabState::Ready
+                    };
+                }
             }
-            s.txt(
-                cx + 30.,
-                act_y + 11.,
-                340.,
-                14.,
-                1,
-                TEXT,
-                if o.prerelease {
-                    language::msg(Msg::ViewUseThisPreRelease)
+            let colors = Sheet::tab_sheet_colors();
+            {
+                let mut c = s.canvas(0);
+                unuit_ui::tab_sheet::paint_frame(&mut c, &layout, &states, &colors);
+            }
+            for ear in layout.ears() {
+                let (act, label, enabled) = tabs[ear.index];
+                let lbl_b = s.unoffset(ear.label);
+                let hit_b = s.unoffset(ear.hit);
+                let col = if ear.active {
+                    GOLD
+                } else if !enabled {
+                    DIM
+                } else if s.hot(hit_b) {
+                    TEXT
                 } else {
-                    language::msg(Msg::ViewUseThisStableRelease)
-                },
-            );
-            s.hit(Act::Ack, b);
-            let gate = if self.ack {
-                GateState::Ready
-            } else {
-                GateState::Disabled(language::msg(Msg::ViewReviewTheChangesBeforeApplying).into())
-            };
-            s.button_gated(
-                Act::Apply(r.entry.id),
-                area(cx + cw - 260., act_y, 260., 46.),
-                language::msg(Msg::ViewUpdateThisCopy),
-                GOLD,
-                &gate,
-            );
+                    SOFT
+                };
+                s.center(lbl_b, if compact { 13. } else { 14. }, col, label);
+                if ear.index == 1 && self.manual.is_some() {
+                    let mut c = s.canvas(0);
+                    unuit_ui::tab_sheet::paint_dirty_dot(&mut c, ear, GOLD);
+                }
+                if enabled {
+                    s.hit(act, hit_b);
+                }
+            }
+            s.unoffset(layout.sheet())
+        } else {
+            let fallback = area(cx, tab_top + spec.tab_height, cw, sheet_h - spec.tab_height);
+            s.shape(fallback, 12., CARD, 0.);
+            s.shape(fallback, 12., 0x564c78, 1.);
+            fallback
+        };
+
+        let pad = if compact { 16. } else { 22. };
+        let bx = body.x + pad;
+        let bw = (body.w - pad * 2.).max(200.);
+        let cand_opt = self.candidate_for_row(&r_snap).cloned();
+
+        match self.update_tab {
+            UpdateTab::Overview => {
+                let sub_y = body.y + if compact { 12. } else { 18. };
+                let sub_h = if compact { 86. } else { 104. };
+                let sub_b = area(bx, sub_y, bw, sub_h);
+                s.shape(sub_b, 10., 0x141226, 0.);
+                s.shape(sub_b, 10., LINE, 1.);
+                s.txt(bx + 20., sub_y + if compact { 12. } else { 16. }, 220., 13., 0, SOFT, language::msg(Msg::ViewInstalledVersion));
+                s.txt(bx + 20., sub_y + if compact { 40. } else { 46. }, 240., if compact { 23. } else { 26. }, 1, TEXT, &r_snap.entry.version.to_string());
+                let rx = bx + bw - 230.;
+                s.txt(rx, sub_y + if compact { 12. } else { 16. }, 210., 13., 0, SOFT, language::msg(Msg::ViewTargetVersion));
+                let target_txt = cand_opt.as_ref().map_or_else(
+                    || language::msg(Msg::ViewStatusUnverified).to_owned(),
+                    |o| o.version.to_string(),
+                );
+                s.txt(rx, sub_y + if compact { 40. } else { 46. }, 210., if compact { 23. } else { 26. }, 1, if cand_opt.is_some() { MINT } else { SOFT }, &target_txt);
+                let arc_x = bx + 240.;
+                let arc_w = (rx - 20. - arc_x).max(80.);
+                s.update_arc(arc_x, sub_y + if compact { 58. } else { 70. }, arc_w, cand_opt.is_some());
+
+                let act_y = body.bottom() - if compact { 54. } else { 66. };
+                if self.busy {
+                    self.paint_progress(s, bx, act_y, bw);
+                } else if let Some(o) = &cand_opt {
+                    s.txt(
+                        bx,
+                        sub_b.bottom() + if compact { 12. } else { 18. },
+                        bw,
+                        14.,
+                        1,
+                        GOLD,
+                        &format!(
+                            "{}  /  {:.1} MB",
+                            if o.prerelease {
+                                language::msg(Msg::ViewPreRelease)
+                            } else {
+                                language::msg(Msg::ViewStable)
+                            },
+                            o.megabytes()
+                        ),
+                    );
+                    let ack_w = (bw - 276.).min(380.);
+                    let b = area(bx, act_y + 4., ack_w, 36.);
+                    s.shape(
+                        area(bx, act_y + 12., 21., 21.),
+                        5.,
+                        if self.ack { GOLD } else { LILAC },
+                        if self.ack { 0. } else { 1.5 },
+                    );
+                    if self.ack {
+                        s.center(area(bx, act_y + 12., 21., 21.), 15., BG, "✓");
+                    }
+                    s.txt(
+                        bx + 30.,
+                        act_y + 11.,
+                        (ack_w - 36.).max(120.),
+                        14.,
+                        1,
+                        TEXT,
+                        if o.prerelease {
+                            language::msg(Msg::ViewUseThisPreRelease)
+                        } else {
+                            language::msg(Msg::ViewUseThisStableRelease)
+                        },
+                    );
+                    s.hit(Act::Ack, b);
+                    let gate = if self.ack {
+                        GateState::Ready
+                    } else {
+                        GateState::Disabled(language::msg(Msg::ViewReviewTheChangesBeforeApplying).into())
+                    };
+                    s.button_gated(
+                        Act::Apply(r_snap.entry.id),
+                        area(bx + bw - 260., act_y, 260., if compact { 40. } else { 46. }),
+                        language::msg(Msg::ViewUpdateThisCopy),
+                        GOLD,
+                        &gate,
+                    );
+                }
+            }
+            UpdateTab::Versions => {
+                let prod = r_snap.entry.product.clone();
+                let cur_ver = r_snap.entry.version.clone();
+                let ch = r_snap.channel;
+                let offers = self.offers_for(&prod);
+                let offers_len = offers.len();
+                let sug = candidate_index(offers, Some(&cur_ver), ch);
+                let list_top = body.y + if compact { 10. } else { 14. };
+                let footer_y = body.bottom() - if compact { 44. } else { 52. };
+                let list_h = (footer_y - 10. - list_top).max(60.);
+                let row_h = if compact { 34. } else { 38. };
+                let cap = (list_h / row_h).floor().max(1.) as usize;
+                let rw = RowWindow::new(offers_len, cap, self.picker_scroll);
+                let first = rw.first();
+                let visible: Vec<usize> = rw.visible().collect();
+                for (slot, idx) in visible.iter().copied().enumerate() {
+                    let o = &offers[idx];
+                    let rb = area(bx, list_top + slot as f32 * row_h, bw, row_h - 4.);
+                    let is_cur = o.version == cur_ver;
+                    let is_sug = sug == Some(idx);
+                    let is_sel = self.manual == Some(idx) || (self.manual.is_none() && is_sug);
+                    if is_sel || (!is_cur && s.hot(rb)) {
+                        s.shape(rb, 7., if is_sel { SEL } else { 0x242039 }, 0.);
+                    }
+                    s.txt(rb.x + 12., rb.y + 8., 160., 14., 1, if is_cur { DIM } else if is_sel { GOLD } else { TEXT }, &o.version.to_string());
+                    s.txt(rb.x + 180., rb.y + 8., 120., 13., 0, SOFT, o.published_at.as_deref().unwrap_or("—"));
+                    s.txt(
+                        rb.x + 310.,
+                        rb.y + 8.,
+                        140.,
+                        13.,
+                        0,
+                        if o.prerelease { LILAC } else { MINT },
+                        if o.prerelease {
+                            language::msg(Msg::ViewPreRelease)
+                        } else {
+                            language::msg(Msg::ViewStable)
+                        },
+                    );
+                    if is_cur {
+                        s.txt(rb.right() - 104., rb.y + 8., 96., 12., 1, DIM, language::msg(Msg::ViewCurrentBadge));
+                    } else if is_sug {
+                        s.txt(rb.right() - 104., rb.y + 8., 96., 12., 1, GOLD, language::msg(Msg::ViewRecommendedBadge));
+                    }
+                    if !is_cur {
+                        s.hit(Act::SelectVersion(idx), rb);
+                    }
+                }
+                self.picker_scroll = first;
+                s.button(Act::UseSuggested, area(bx, footer_y, 200., if compact { 32. } else { 36. }), language::msg(Msg::ViewUseSuggested), 0);
+                if offers_len > 0 {
+                    let shown_end = (first + visible.len()).min(offers_len);
+                    s.txt(bx + bw - 140., footer_y + 8., 140., 12., 0, DIM, &format!("{}–{} / {}", first + 1, shown_end, offers_len));
+                }
+            }
+            UpdateTab::ReleaseNotes => {
+                let notes_top = body.y + if compact { 10. } else { 14. };
+                let footer_y = body.bottom() - if compact { 44. } else { 52. };
+                s.txt(bx, notes_top, bw, 13., 1, GOLD, language::msg(Msg::ViewReleaseNotesNotice));
+                let content_top = notes_top + if compact { 24. } else { 28. };
+                let content_h = (footer_y - 8. - content_top).max(42.);
+                let text_box = area(bx, content_top, bw, content_h);
+                s.shape(text_box, 8., 0x141226, 0.);
+                let raw_body = cand_opt
+                    .as_ref()
+                    .and_then(|o| o.body.as_deref())
+                    .unwrap_or(language::msg(Msg::ViewNoReleaseNotes))
+                    .to_owned();
+                let wrap_w = (bw - 24.).max(200.);
+                let mut lines_out: Vec<String> = Vec::new();
+                for para in raw_body.split('\n') {
+                    if para.is_empty() {
+                        lines_out.push(String::new());
+                        continue;
+                    }
+                    let sanitized: String = para
+                        .chars()
+                        .map(|ch| if ch.is_control() { ' ' } else { ch })
+                        .collect();
+                    let mut canvas = s.canvas(0);
+                    let ranges = canvas
+                        .prepare(&sanitized, 13., 21., Mode::Wrap(wrap_w))
+                        .map(|prepared| prepared.plan().lines().map(|l| l.bytes()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    drop(canvas);
+                    if ranges.is_empty() {
+                        lines_out.push(sanitized);
+                    } else {
+                        for range in ranges {
+                            lines_out.push(sanitized[range].to_owned());
+                        }
+                    }
+                }
+                let line_step = if compact { 19. } else { 21. };
+                let max_lines = ((content_h - 16.) / line_step).floor().max(2.) as usize;
+                let max_scroll = lines_out.len().saturating_sub(max_lines);
+                self.notes_scroll = self.notes_scroll.min(max_scroll);
+                for (i, line) in lines_out.iter().skip(self.notes_scroll).take(max_lines).enumerate() {
+                    let is_h = line.starts_with('#');
+                    s.txt(text_box.x + 12., text_box.y + 8. + i as f32 * line_step, wrap_w + 4., 13., usize::from(is_h), if is_h { GOLD } else { TEXT }, line);
+                }
+                s.button(Act::OpenGitHub, area(bx, footer_y, 180., if compact { 32. } else { 36. }), language::msg(Msg::ViewOpenGitHub), 0);
+                if max_scroll > 0 {
+                    s.txt(
+                        bx + bw - 140.,
+                        footer_y + 8.,
+                        140.,
+                        12.,
+                        0,
+                        DIM,
+                        &format!("{}–{} / {}", self.notes_scroll + 1, (self.notes_scroll + max_lines).min(lines_out.len()), lines_out.len()),
+                    );
+                }
+            }
         }
-        s.line(cx, h - 72., cw, LINE);
-        s.button(Act::Back, area(cx, h - 58., 168., 40.), language::msg(Msg::PlanBack), 0);
+
+        s.line(cx, h - if compact { 58. } else { 70. }, cw, LINE);
+        s.button(Act::Back, area(cx, h - if compact { 50. } else { 58. }, 168., if compact { 38. } else { 40. }), language::msg(Msg::PlanBack), 0);
         if !self.notice.is_empty() {
-            s.txt(cx + 190., h - 46., cw - 200., 13., 0, GOLD, &self.notice);
+            s.txt(cx + 190., h - if compact { 38. } else { 46. }, cw - 200., 13., 0, GOLD, &self.notice);
         }
     }
 
@@ -1372,103 +1868,14 @@ impl DesktopApp {
         }
     }
 
-    fn paint_version_picker(&mut self, s: &mut Sheet<'_>, w: f32, h: f32) {
-        let Some(r) = self.row() else {
-            self.version_picker = false;
-            return;
-        };
-        let prod = r.entry.product.clone();
-        let cur_ver = r.entry.version.clone();
-        let ch = r.channel;
-        let offers = self.offers_for(&prod);
-        let sug = candidate_index(offers, Some(&cur_ver), ch);
-        s.txt(
-            44.,
-            30.,
-            w - 88.,
-            22.,
-            1,
-            GOLD,
-            &format!("{prod} — {}", language::msg(Msg::ViewVersionListTitle)),
-        );
-        let box_b = area(44., 72., w - 88., (h - 156.).max(160.));
-        s.shape(box_b, 12., CARD, 0.);
-        let cap = ((box_b.h - 20.) / 40.).floor().max(1.) as usize;
-        let rw = RowWindow::new(offers.len(), cap, self.picker_scroll);
-        let first = rw.first();
-        for (slot, idx) in rw.visible().enumerate() {
-            let o = &offers[idx];
-            let rb = area(box_b.x + 12., box_b.y + 10. + slot as f32 * 40., box_b.w - 24., 36.);
-            let is_cur = o.version == cur_ver;
-            let is_sug = sug == Some(idx);
-            let is_sel = self.manual == Some(idx) || (self.manual.is_none() && is_sug);
-            if is_sel {
-                s.shape(rb, 7., SEL, 0.);
-            }
-            s.txt(rb.x + 12., rb.y + 8., 160., 14., 1, if is_cur { DIM } else if is_sel { GOLD } else { TEXT }, &o.version.to_string());
-            s.txt(rb.x + 180., rb.y + 8., 120., 13., 0, SOFT, o.published_at.as_deref().unwrap_or("—"));
-            s.txt(
-                rb.x + 310.,
-                rb.y + 8.,
-                140.,
-                13.,
-                0,
-                if o.prerelease { LILAC } else { MINT },
-                if o.prerelease {
-                    language::msg(Msg::ViewPreRelease)
-                } else {
-                    language::msg(Msg::ViewStable)
-                },
-            );
-            if is_cur {
-                s.txt(rb.right() - 104., rb.y + 8., 96., 12., 1, DIM, language::msg(Msg::ViewCurrentBadge));
-            } else if is_sug {
-                s.txt(rb.right() - 104., rb.y + 8., 96., 12., 1, GOLD, language::msg(Msg::ViewRecommendedBadge));
-            }
-            if !is_cur {
-                s.hit(Act::SelectVersion(idx), rb);
-            }
-        }
-        self.picker_scroll = first;
-        s.button(Act::UseSuggested, area(44., h - 64., 200., 40.), language::msg(Msg::ViewUseSuggested), 0);
-        s.button(Act::CloseVersionPicker, area(w - 220., h - 64., 176., 40.), language::msg(Msg::ViewBackEsc), 0);
-    }
-
-    fn paint_release_notes(&mut self, s: &mut Sheet<'_>, w: f32, h: f32) {
-        let (title, body) = match self.row().and_then(|r| self.candidate_for_row(r)) {
-            Some(o) => (
-                format!("{} {} — {}", o.spec.id, o.version, language::msg(Msg::ViewReleaseNotes)),
-                o.body.as_deref().unwrap_or(language::msg(Msg::ViewNoReleaseNotes)).to_owned(),
-            ),
-            None => (
-                language::msg(Msg::ViewReleaseNotes).to_owned(),
-                language::msg(Msg::ViewNoReleaseNotes).to_owned(),
-            ),
-        };
-        s.txt(44., 26., w - 88., 22., 1, TEXT, &title);
-        s.txt(44., 56., w - 88., 13., 1, GOLD, language::msg(Msg::ViewReleaseNotesNotice));
-        let box_b = area(44., 84., w - 88., (h - 166.).max(160.));
-        s.shape(box_b, 12., CARD, 0.);
-        let lines: Vec<&str> = body.lines().collect();
-        let max_lines = ((box_b.h - 24.) / 21.).floor().max(4.) as usize;
-        let max_scroll = lines.len().saturating_sub(max_lines);
-        self.notes_scroll = self.notes_scroll.min(max_scroll);
-        for (i, line) in lines.iter().skip(self.notes_scroll).take(max_lines).enumerate() {
-            let is_h = line.starts_with('#');
-            s.txt(box_b.x + 14., box_b.y + 12. + i as f32 * 21., box_b.w - 28., 13., usize::from(is_h), if is_h { GOLD } else { TEXT }, line);
-        }
-        s.button(Act::OpenGitHub, area(44., h - 64., 180., 40.), language::msg(Msg::ViewOpenGitHub), 0);
-        s.button(Act::CloseReleaseNotes, area(w - 220., h - 64., 176., 40.), language::msg(Msg::ViewBackEsc), 0);
-    }
-
     fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
         let id = uri.product_id();
         if let Some(pos) = self.catalog_items.iter().position(|e| e.product.id == id) {
             self.catalog_idx = pos;
             self.page = Page::Catalog;
             self.remove_target = None;
-            self.release_notes = false;
-            self.version_picker = false;
+            self.update_tab = UpdateTab::Overview;
+            self.shrink_font_scratch();
             self.post_choice = crate::post_process::PostProcessChoice::defaults_for(
                 &self.catalog_items[pos].product.post_process,
             );
@@ -1476,6 +1883,135 @@ impl DesktopApp {
         } else {
             self.notice = language::format(Msg::ManagerUriProductNotFound, &[("id", id)]);
         }
+    }
+
+    fn paint_first_run_confirm(&self, s: &mut Sheet<'_>, w: f32, h: f32) {
+        let Some(fr) = &self.first_run_prompt else {
+            return;
+        };
+        let Some(item) = fr.items.get(fr.idx) else {
+            return;
+        };
+        let cw = (w - 80.).min(880.).max(560.);
+        let cx = ((w - cw) * 0.5).max(24.);
+        let is_ja = language::japanese();
+        let title = if is_ja { &item.action.title_ja } else { &item.action.title_en };
+        let sum = if is_ja { &item.action.summary_ja } else { &item.action.summary_en };
+        s.txt(cx, 74., cw, 26., 1, TEXT, if is_ja { "初回実行の確認（任意）" } else { "Optional First-Run Action" });
+        s.block(cx, 108., cw, 34., 10., CARD);
+        s.txt(cx + 16., 116., cw - 32., 14., 1, GOLD, &format!("{title} ({})", item.action.id));
+        let mut py = 152.;
+        if matches!(item.previous_state, Some(unpm_engine::first_run::FirstRunState::Unknown { .. })) {
+            s.block(cx, py, cw, 32., 8., 0x422432);
+            s.txt(cx + 14., py + 7., cw - 28., 12., 1, 0xf27d9b, if is_ja { "前回の実行が中断され結果不明です。内容確認なしで再実行しないでください。" } else { "Previous run was interrupted — outcome is unknown." });
+            py += 40.;
+        }
+        if !self.notice.is_empty() {
+            s.block(cx, py, cw, 30., 8., 0x422432);
+            s.txt(cx + 14., py + 6., cw - 28., 12., 0, GOLD, &self.notice);
+            py += 38.;
+        }
+        let ph = (h - py - 122.).max(100.);
+        s.block(cx, py, cw, ph, 10., 0x161428);
+        let wrap_w = (cw - 36.).max(200.);
+        let mut logical_lines: Vec<String> = Vec::new();
+        logical_lines.push(format!("Summary: {sum}"));
+        logical_lines.push(format!("Target: {}", item.action.target));
+        logical_lines.push(format!("Timeout: {}s", item.action.timeout_secs));
+        if item.action.args.is_empty() {
+            logical_lines.push("Args: (none)".to_owned());
+        } else {
+            for (idx, arg) in item.action.args.iter().enumerate() {
+                logical_lines.push(format!("Arg {}: {arg}", idx + 1));
+            }
+        }
+        logical_lines.push(format!("SHA-256: {}", item.inspected.sha256));
+        logical_lines.push(String::new());
+        if item.inspected.is_script {
+            logical_lines.push("--- SCRIPT ---".to_owned());
+            for raw in item.inspected.preview_text.lines() {
+                logical_lines.push(raw.replace('\t', "    "));
+            }
+            logical_lines.push("--- END SCRIPT ---".to_owned());
+        } else {
+            logical_lines.push("(binary executable — ELF header & full SHA-256 verified)".into());
+        }
+        // R2-01 / R2-04 / R3-07: font-measured wrap with zero ellipsis truncation; block Run if layout fails.
+        let mut layout_ok = true;
+        let mut lines: Vec<String> = Vec::new();
+        for raw in logical_lines {
+            if raw.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut canvas = s.canvas(0);
+            let ranges = match canvas.prepare(&raw, 12., 18., Mode::Wrap(wrap_w)) {
+                Ok(t) => t.plan().lines().map(|l| l.bytes()).collect::<Vec<_>>(),
+                Err(_) => {
+                    layout_ok = false;
+                    Vec::new()
+                }
+            };
+            drop(canvas);
+            if ranges.is_empty() {
+                lines.push(raw);
+            } else {
+                for r in ranges {
+                    lines.push(raw[r].to_owned());
+                }
+            }
+        }
+        let cap = ((ph - 32.) / 17.).floor().max(1.) as usize;
+        let max_scroll = lines.len().saturating_sub(cap);
+        fr.max_scroll.set(max_scroll);
+        let start = fr.scroll.get().min(max_scroll);
+        fr.scroll.set(start);
+        let end = (start + cap).min(lines.len());
+        for (i, line) in lines[start..end].iter().enumerate() {
+            if !s.txt_nowrap(cx + 14., py + 10. + i as f32 * 17., wrap_w, 12., 0, SOFT, line) {
+                layout_ok = false;
+            }
+        }
+        if !layout_ok {
+            s.txt(
+                cx + 14.,
+                py + ph - 20.,
+                cw - 28.,
+                11.,
+                1,
+                0xf27d9b,
+                if is_ja {
+                    "開示内容のレイアウトに失敗したため実行できません"
+                } else {
+                    "Disclosure layout failed — execution disabled"
+                },
+            );
+        } else {
+            s.txt(cx + 14., py + ph - 20., cw - 28., 11., 0, DIM, &format!("Lines {}-{} / {}", start + usize::from(!lines.is_empty()), end, lines.len()));
+        }
+        let cy = h - 108.;
+        let cb = area(cx + 4., cy + 3., 17., 17.);
+        s.shape(cb, 4., if fr.consented { GOLD } else { LILAC }, if fr.consented { 0. } else { 1.4 });
+        if fr.consented {
+            s.center(cb, 12., BG, "✓");
+        }
+        s.txt(cx + 30., cy + 2., cw - 40., 13., 0, TEXT, if is_ja { "内容を確認し、この処理を実行することに同意する" } else { "I reviewed this content and consent to run it" });
+        s.hit(Act::FirstRunToggleConsent, area(cx, cy, cw, 28.));
+        s.button(Act::FirstRunSkip, area(cx, h - 66., 210., 44.), if is_ja { "スキップ" } else { "Skip" }, 0);
+        let run_gate = if !layout_ok {
+            GateState::Disabled("disclosure layout failed".into())
+        } else if fr.consented {
+            GateState::Ready
+        } else {
+            GateState::Disabled("consent required".into())
+        };
+        s.button_gated(
+            Act::FirstRunRun,
+            area(cx + cw - 240., h - 66., 240., 44.),
+            if is_ja { "実行する" } else { "Run action" },
+            if fr.consented && layout_ok { GOLD } else { 0 },
+            &run_gate,
+        );
     }
 
     fn paint_remove_confirm(&self, s: &mut Sheet<'_>, w: f32, h: f32) {
@@ -1606,7 +2142,7 @@ impl ApplicationHandler<Event> for DesktopApp {
                 }
             }
             Event::OpenUri(uri) => {
-                if self.busy || self.remove_target.is_some() {
+                if self.busy || self.remove_target.is_some() || self.first_run_prompt.is_some() {
                     let _ = self.deferred_uris.enqueue_or_dispatch(uri, true);
                 } else {
                     self.focus_uri_product(&uri);
@@ -1617,17 +2153,72 @@ impl ApplicationHandler<Event> for DesktopApp {
                 let _ = apply_product_feed(&mut self.feeds, &id, seq, res);
             }
             Event::Progress(st) => self.progress = Some(st),
-            Event::ActionDone(res) => {
+            Event::ActionDone(origin, res) => {
                 self.busy = false;
                 self.progress = None;
                 self.cancel_flag = None;
                 self.ack = false;
+                if origin == ActionOrigin::FirstRun
+                    && let Some(mut p) = self.first_run_prompt.take()
+                {
+                    p.idx += 1;
+                    p.consented = false;
+                    p.scroll.set(0);
+                    if p.idx < p.items.len() {
+                        self.first_run_prompt = Some(p);
+                    }
+                }
                 match res {
                     Ok((msg, pid)) => {
                         self.notice = msg;
                         self.reload_library();
                         if let Some(p) = pid {
                             self.selected_id = Some(p.0);
+                            if matches!(origin, ActionOrigin::Install | ActionOrigin::Update)
+                                && let Some(row) = self.rows.iter().find(|r| r.entry.id == p.0).cloned()
+                            {
+                                match backend::load_first_run_info(&row.entry.root) {
+                                    Ok(info) if !info.actions.is_empty() => {
+                                        let is_update = origin == ActionOrigin::Update;
+                                        match crate::first_run::prepare_disclosures(
+                                            &self.paths,
+                                            p.0,
+                                            &row.entry.root,
+                                            &info.active_dir,
+                                            &info.product_id,
+                                            &info.version,
+                                            &info.files,
+                                            &info.actions,
+                                            is_update,
+                                        ) {
+                                            Ok(items) if !items.is_empty() => {
+                                                self.first_run_prompt = Some(FirstRunPrompt {
+                                                    placement_id: p.0,
+                                                    logical_root: row.entry.root,
+                                                    info,
+                                                    items,
+                                                    idx: 0,
+                                                    consented: false,
+                                                    scroll: std::cell::Cell::new(0),
+                                                    max_scroll: std::cell::Cell::new(0),
+                                                });
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                self.notice = format!(
+                                                    "{} (first-run warning: {e:#})",
+                                                    self.notice
+                                                );
+                                            }
+                                        }
+                                        self.reload_library();
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        self.notice = format!("{} (first-run load failed: {e:#})", self.notice);
+                                    }
+                                }
+                            }
                         }
                         if matches!(self.start_mode, StartMode::NotifyPlan(_)) {
                             self.page = Page::Library;
@@ -1642,7 +2233,11 @@ impl ApplicationHandler<Event> for DesktopApp {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
         match ev {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                if !self.busy {
+                    el.exit();
+                }
+            }
             WindowEvent::Resized(size) => {
                 self.win_w = (size.width as f32 / self.scale).max(1.);
                 self.win_h = (size.height as f32 / self.scale).max(1.);
@@ -1653,10 +2248,12 @@ impl ApplicationHandler<Event> for DesktopApp {
                 ) {
                     let _ = surface.resize(w, h);
                 }
+                self.shrink_font_scratch();
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
+                self.shrink_font_scratch();
                 self.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1695,25 +2292,82 @@ impl ApplicationHandler<Event> for DesktopApp {
                     MouseScrollDelta::LineDelta(_, y) => -y.round() as isize * 3,
                     MouseScrollDelta::PixelDelta(p) => -(p.y / 24.).round() as isize,
                 };
-                if self.release_notes {
+                if let Some(fr) = &mut self.first_run_prompt {
+                    let next = fr
+                        .scroll
+                        .get()
+                        .saturating_add_signed(step)
+                        .min(fr.max_scroll.get());
+                    fr.scroll.set(next);
+                } else if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes {
                     self.notes_scroll = self.notes_scroll.saturating_add_signed(step);
-                } else if self.version_picker {
+                } else if self.page == Page::Update && self.update_tab == UpdateTab::Versions {
                     self.picker_scroll = self.picker_scroll.saturating_add_signed(step);
                 }
                 self.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
-                    self.dispatch(Act::Back);
-                } else if self.release_notes {
+                    if self.first_run_prompt.is_some() {
+                        self.dispatch(Act::FirstRunDismiss);
+                    } else {
+                        self.dispatch(Act::Back);
+                    }
+                } else if let Some(fr) = &mut self.first_run_prompt {
+                    let cur = fr.scroll.get();
+                    let max_s = fr.max_scroll.get();
+                    let next = match event.logical_key {
+                        Key::Named(NamedKey::ArrowDown) => cur.saturating_add(1).min(max_s),
+                        Key::Named(NamedKey::ArrowUp) => cur.saturating_sub(1),
+                        Key::Named(NamedKey::PageDown) => cur.saturating_add(10).min(max_s),
+                        Key::Named(NamedKey::PageUp) => cur.saturating_sub(10),
+                        _ => cur,
+                    };
+                    fr.scroll.set(next);
+                    self.request_redraw();
+                } else if self.page == Page::Update && self.remove_target.is_none() {
                     match event.logical_key {
-                        Key::Named(NamedKey::ArrowDown) => self.notes_scroll += 1,
-                        Key::Named(NamedKey::ArrowUp) => self.notes_scroll = self.notes_scroll.saturating_sub(1),
-                        Key::Named(NamedKey::PageDown) => self.notes_scroll += 10,
-                        Key::Named(NamedKey::PageUp) => self.notes_scroll = self.notes_scroll.saturating_sub(10),
+                        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                            let nav = if matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft)) {
+                                unuit_ui::tab_sheet::TabNav::Prev
+                            } else {
+                                unuit_ui::tab_sheet::TabNav::Next
+                            };
+                            if let Some(next_i) = unuit_ui::tab_sheet::navigate(
+                                3,
+                                Some(self.update_tab.index()),
+                                nav,
+                                |i| self.update_tab_enabled(i),
+                            ) {
+                                self.dispatch(Act::SelectUpdateTab(UpdateTab::from_index(next_i)));
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) if self.update_tab == UpdateTab::ReleaseNotes => {
+                            self.notes_scroll += 1;
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::ArrowUp) if self.update_tab == UpdateTab::ReleaseNotes => {
+                            self.notes_scroll = self.notes_scroll.saturating_sub(1);
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::PageDown) if self.update_tab == UpdateTab::ReleaseNotes => {
+                            self.notes_scroll += 10;
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::PageUp) if self.update_tab == UpdateTab::ReleaseNotes => {
+                            self.notes_scroll = self.notes_scroll.saturating_sub(10);
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::ArrowDown) if self.update_tab == UpdateTab::Versions => {
+                            self.picker_scroll += 1;
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::ArrowUp) if self.update_tab == UpdateTab::Versions => {
+                            self.picker_scroll = self.picker_scroll.saturating_sub(1);
+                            self.request_redraw();
+                        }
                         _ => {}
                     }
-                    self.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => self.render(),
@@ -1747,4 +2401,38 @@ pub fn run(start_mode: StartMode) -> Result<()> {
     el.run_app(&mut app)?;
     ipc_stop.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unuit_ui::tab_sheet::{TabNav, TabSheetLayout, TabSheetSpec, navigate};
+
+    #[test]
+    fn tab_sheet_snaps_across_fractional_scales() {
+        let b = area(44., 182., 912., 400.);
+        let spec = TabSheetSpec {
+            tab_height: 36.,
+            border_width: 1.,
+            sheet_top_radius: 10.,
+            sheet_bottom_radius: 12.,
+            ear_radius: 8.,
+            active_ear_radius: 9.,
+            min_tab_width: 96.,
+            ..TabSheetSpec::default()
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let layout = TabSheetLayout::compute_snapped(b, 3, Some(1), spec, scale)
+                .expect("layout");
+            let ears = layout.ears();
+            for pair in ears.windows(2) {
+                assert_eq!(pair[0].hit.right(), pair[1].hit.x, "scale={scale}");
+            }
+            assert_eq!(ears[0].hit.x, layout.sheet().x);
+            assert_eq!(ears[2].hit.right(), layout.sheet().right());
+        }
+        assert_eq!(navigate(3, Some(0), TabNav::Next, |i| i != 2), Some(1));
+        assert_eq!(navigate(3, Some(1), TabNav::Next, |i| i != 2), Some(0));
+        assert_eq!(navigate(3, Some(0), TabNav::Prev, |i| i != 2), Some(1));
+    }
 }
