@@ -432,6 +432,7 @@ impl App {
             return;
         }
         if let Some(path) = self.os.migrate.take() {
+            self.notice.clear(); // no longer looking
             let result = if self.feed_state_for(id) == FeedState::Ready {
                 self.choose(path, true)
             } else {
