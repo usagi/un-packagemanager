@@ -308,38 +308,15 @@ impl Sheet<'_> {
             (info.width as usize, info.height as usize, data)
         });
         let (sw, sh) = (*sw, *sh);
-        let ox = ((x + self.off.0) * self.z).round() as usize;
-        let oy = ((y + self.off.1) * self.z).round() as usize;
-        let dw = (w * self.z).round().max(1.) as usize;
-        let dh = (w * self.z * sh as f32 / sw as f32).round().max(1.) as usize;
-        for j in 0..dh {
-            for i in 0..dw {
-                let mut a = 0;
-                let mut c = [0u32; 3];
-                for u in 0..3 {
-                    for v in 0..3 {
-                        let k = 4
-                            * ((6 * j + 2 * v + 1) * sh / (6 * dh) * sw
-                                + (6 * i + 2 * u + 1) * sw / (6 * dw));
-                        let alpha = rgba[k + 3] as u32;
-                        for q in 0..3 {
-                            c[q] += alpha * rgba[k + q] as u32;
-                        }
-                        a += alpha;
-                    }
-                }
-                if a == 0 {
-                    continue;
-                }
-                if ox + i < self.stride
-                    && let Some(dst) = self.data.get_mut((oy + j) * self.stride + ox + i)
-                {
-                    let channel =
-                        |k: usize| (c[k] + ((*dst >> (16 - 8 * k)) & 255) * (2295 - a)) / 2295;
-                    *dst = (channel(0) << 16) | (channel(1) << 8) | channel(2);
-                }
-            }
-        }
+        let b = area(x + self.off.0, y + self.off.1, w, w * sh as f32 / sw as f32);
+        let b = PixelGrid::new(self.z).map_or(b, |g| g.snap(b));
+        let [dw, dh] = [b.w, b.h].map(|n| (n * self.z).round().max(1.) as usize);
+        let mut c = self.canvas(0);
+        let _ = match unuit_ui::software::shrink_rgba(rgba, [sw, sh], [dw, dh]) {
+            Ok(small) => c.blit_rgba(&small, dw, dh, b, 255),
+            // Larger than the picture itself.
+            Err(_) => c.blit_rgba(rgba, sw, sh, b, 255),
+        };
     }
     fn brand(&mut self, x: f32, y: f32, large: bool) {
         static MARK: std::sync::OnceLock<(usize, usize, Vec<u8>)> = std::sync::OnceLock::new();

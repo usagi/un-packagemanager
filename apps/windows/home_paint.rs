@@ -598,8 +598,7 @@ impl Sheet<'_> {
                     && let Some(m) = a.shelf.shot(&p.id)
                 {
                     let b = self.area(x, sy, w, room.min(w * 0.62));
-                    let z = self.z;
-                    media::image(&mut self.canvas(0), b, m, z);
+                    media::image(&mut self.canvas(0), b, m);
                     self.hit(Act::Photo, area(x, sy, w, room.min(w * 0.62)));
                 }
             }

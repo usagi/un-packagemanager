@@ -112,7 +112,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
     } else if app.photo {
         let b = p.area(28., 20., w - 56., h - 98.);
         if let Some(m) = app.shelf.shot(app.catalog_id()) {
-            media::image(&mut p.canvas(0), b, m, app.scale);
+            media::image(&mut p.canvas(0), b, m);
         }
         p.txt(32., h - 60., w - 250., 19., 1, TEXT, app.shelf.title(app.catalog_id()));
         p.button(Photo, area(w - 208., h - 68., 180., 44.), crate::language::msg(crate::language::Msg::ViewCloseEsc), 0);

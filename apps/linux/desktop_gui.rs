@@ -26,7 +26,7 @@ use unuit::{Bounds, area};
 use unuit_ui::{
     Field, Mode,
     commands::{Catalog as CommandCatalog, Entry as CommandEntry, State as GateState},
-    software::{Fonts, PixelGrid},
+    software::{FontArc, Fonts, PixelGrid},
     standard::{Prepared, Surface},
 };
 use winit::{
@@ -201,8 +201,7 @@ fn window_attributes() -> winit::window::WindowAttributes {
 fn raise(_: &Window) {}
 
 /// The installed face that fits `pattern` best, at `weight` when the file holds several.
-fn face(pattern: &str, weight: f32) -> Result<ab_glyph::FontArc> {
-    use ab_glyph::VariableFont;
+fn face(pattern: &str, weight: f32) -> Result<FontArc> {
     let style = if weight > 500. { "bold" } else { "regular" };
     let out = std::process::Command::new("fc-match")
         .args(["-f", "%{index}:%{file}", &format!("{pattern}:{style}")])
@@ -211,9 +210,8 @@ fn face(pattern: &str, weight: f32) -> Result<ab_glyph::FontArc> {
     let (index, file) = text.split_once(':').context("fc-match")?;
     // The upper half names a preset of a variable font; the weight is set below instead.
     let index = index.parse::<u32>()? & 0xffff;
-    let mut font = ab_glyph::FontVec::try_from_vec_and_index(std::fs::read(file)?, index)?;
-    font.set_variation(b"wght", weight);
-    Ok(font.into())
+    let font = FontArc::try_from_vec_and_index(std::fs::read(file)?, index)?;
+    Ok(font.with_variations(&[("wght", weight)]))
 }
 fn ui_fonts() -> Result<[Fonts; 4]> {
     const SAMPLE: &str = "あカ日本語";

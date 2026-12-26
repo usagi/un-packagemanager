@@ -34,10 +34,9 @@ sha2="0.10"
 hex="0.4"
 ureq={version="=3.5.2",default-features=false,features=["rustls"]}
 unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"]}
-unuit-ui={version="=3.0.1",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji","routing"]}
+unuit-ui={version="=4.0.0",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji","routing"]}
 winit = { version = "=0.30.13", default-features = false, features = ["x11","rwh_06"] }
 softbuffer = { version = "=0.4.8", default-features = false, features = ["x11","x11-dlopen"] }
-ab_glyph = "=0.2.33"
 serde_json = "1"
 anyhow = "1"
 zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }

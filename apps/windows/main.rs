@@ -18,7 +18,7 @@ use unuit::{
 use unuit_ui::{
     Field, Mode,
     commands::{Catalog as CommandCatalog, Entry as CommandEntry, State as GateState},
-    software::{Fonts, PixelGrid},
+    software::{FontArc, Fonts, PixelGrid},
     standard::{Prepared, Surface},
 };
 use winit::{
@@ -163,7 +163,7 @@ fn launch(root: &Path) -> Result<()> {
 fn font(latin: &str, jp: &str) -> Result<Fonts> {
     let dir = PathBuf::from(std::env::var_os("WINDIR").context("Windows fonts")?).join("Fonts");
     let face = |s: &str| -> Result<_> {
-        Ok(ab_glyph::FontArc::try_from_vec(std::fs::read(
+        Ok(FontArc::try_from_vec(std::fs::read(
             dir.join(s),
         )?)?)
     };

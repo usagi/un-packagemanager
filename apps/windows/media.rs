@@ -1,11 +1,13 @@
 use super::*;
 use std::collections::HashMap;
-use unuit_ui::software::Canvas;
+use unuit_ui::software::{Canvas, shrink_rgba};
 
 pub struct Bitmap {
     w: usize,
     h: usize,
     data: Vec<u8>,
+    /// The size drawn last, so that redrawing does not shrink again.
+    scaled: std::cell::RefCell<Option<([usize; 2], Vec<u8>)>>,
 }
 pub struct Art {
     pub shot: Option<Bitmap>,
@@ -35,29 +37,14 @@ fn decode(bytes: &[u8], icon: bool) -> Result<Bitmap> {
     let (mut w, mut h) = (info.width as usize, info.height as usize);
     // Reduce the retained image once on the worker, before rasterizing small icons.
     let limit = if icon { 360 } else { 1920 };
-    while w.max(h) > limit && w >= 2 && h >= 2 {
-        let mut dst = 0;
-        for y in 0..h / 2 {
-            for x in 0..w / 2 {
-                let p = (2 * y * w + 2 * x) * 4;
-                for channel in 0..4 {
-                    let k = p + channel;
-                    data[dst] = ((data[k] as u16
-                        + data[k + 4] as u16
-                        + data[k + w * 4] as u16
-                        + data[k + w * 4 + 4] as u16
-                        + 2)
-                        / 4) as u8;
-                    dst += 1;
-                }
-            }
-        }
-        w /= 2;
-        h /= 2;
+    if w.max(h) > limit {
+        let to = [w, h].map(|n| (n * limit / w.max(h)).max(1));
+        data = shrink_rgba(&data, [w, h], to).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        [w, h] = to;
     }
     data.truncate(w * h * 4);
     data.shrink_to_fit();
-    Ok(Bitmap { w, h, data })
+    Ok(Bitmap { w, h, data, scaled: Default::default() })
 }
 /// Average the covered source pixels, so that small icons stay clean.
 pub fn fit(m: &Bitmap, px: usize, round: f32) -> Vec<u8> {
@@ -301,42 +288,22 @@ impl App {
         });
     }
 }
-const PANEL: u32 = 0x19172e;
-pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap, dpi: f32) {
+/// Draw a picture whole and centred in `b`.
+pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) {
+    let dpi = c.scale();
     let factor = (b.w / m.w as f32).min(b.h / m.h as f32) * dpi;
-    let w = (m.w as f32 * factor).round() as usize;
-    let h = (m.h as f32 * factor).round() as usize;
-    let x = (b.center().0 * dpi - w as f32 / 2.).round();
-    let y = (b.center().1 * dpi - h as f32 / 2.).round();
-    for j in 0..h {
-        let base = ((2 * j + 1) * m.h / (2 * h)) * m.w;
-        let pixel = |k: usize| {
-            let p = 4 * (base + (2 * k + 1) * m.w / (2 * w));
-            let a = m.data[p + 3] as u32;
-            let channel = |n: usize, shift: usize| {
-                ((m.data[p + n] as u32 * a + ((PANEL >> shift) & 255) * (255 - a)) / 255) << shift
-            };
-            channel(0, 16) | channel(1, 8) | channel(2, 0)
-        };
-        let mut k = 0;
-        while k < w {
-            let color = pixel(k);
-            let first = k;
-            k += 1;
-            while k < w && pixel(k) == color {
-                k += 1
-            }
-            c.rect(
-                Bounds {
-                    x: (x + first as f32) / dpi,
-                    y: (y + j as f32) / dpi,
-                    w: (k - first) as f32 / dpi,
-                    h: 1. / dpi,
-                },
-                0.,
-                color,
-                0.,
-            );
-        }
+    let [w, h] = [m.w, m.h].map(|n| (n as f32 * factor).round().max(1.) as usize);
+    let at = |mid: f32, n: usize| (mid * dpi - n as f32 / 2.).round() / dpi;
+    let dst = Bounds { x: at(b.center().0, w), y: at(b.center().1, h), w: w as f32 / dpi, h: h as f32 / dpi };
+    if w >= m.w || h >= m.h {
+        let _ = c.blit_rgba(&m.data, m.w, m.h, dst, 255);
+        return;
+    }
+    let mut scaled = m.scaled.borrow_mut();
+    if scaled.as_ref().is_none_or(|(size, _)| *size != [w, h]) {
+        *scaled = shrink_rgba(&m.data, [m.w, m.h], [w, h]).ok().map(|d| ([w, h], d));
+    }
+    if let Some((_, data)) = &*scaled {
+        let _ = c.blit_rgba(data, w, h, dst, 255);
     }
 }
