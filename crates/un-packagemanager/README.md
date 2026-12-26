@@ -8,7 +8,7 @@ Connect desktop apps to [UNPackageManager (UNPM)](https://github.com/usagi/un-pa
 
 ```toml
 [dependencies]
-un-packagemanager = "2.2.0"
+un-packagemanager = "2.3.0"
 ```
 
 Replace `sample-app` with the product ID in your package manifest. Call `bundled(PRODUCT, false)` to decide whether to show the command, `bundled(PRODUCT, true)` when the user chooses it, and optionally `notify_update(PRODUCT)` once at startup so UNPM checks for updates silently and opens its unified update dialog only when a newer release exists.
