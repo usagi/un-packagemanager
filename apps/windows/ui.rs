@@ -276,7 +276,7 @@ impl App {
             manager_fetching: false,
             manager_error: None,
             art_seq: 0,
-            query: Field::default(),
+            query: Field::new(unuit_ui::Editor::default(), 64), // steps to undo
             caret: None,
             ime: Default::default(),
             ack: false,
