@@ -51,7 +51,7 @@ The apps and version numbers shown are examples. Select a picture to enlarge it.
 Extract UNPM to a writable folder. Keep `UNPM-NOTICES.md` next to the executable.
 
 - **Get an app.** Choose it under **More apps** and confirm the folder. UNPM offers stable versions by default. Select **Previews too** to include prereleases.
-- **Update.** **Update all** updates what has arrived, one app after another. An app that fails stays on its previous version and the reason is shown. On Windows the update of an open app waits until you close it. On GNU/Linux the new version is used after you open the app again.
+- **Update.** **Update all** updates what has arrived, one app after another. An app that fails stays on its previous version and the reason is shown. On Windows, **Close and update** closes an open app, updates it and opens it again. On GNU/Linux the new version is used after you open the app again.
 - **Remove.** By default this only takes the app off the list. Its folder and settings stay.
 - **UNPM inside an app.** Open `un-packagemanager.exe` in the app folder for an update page about that app alone.
 

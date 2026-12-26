@@ -262,13 +262,18 @@ impl Sheet<'_> {
     pub(super) fn home(&mut self, a: &mut App) {
         let plan = Plan::new(self.w, self.h);
         let gifts = gifts(a);
-        self.backdrop(a, Some(!gifts.is_empty()), false);
+        let guided = a.guided().map(|j| (j.product.clone(), j.row));
+        a.guide_frame = (guided.is_some() && motion_allowed()).then(|| guide::frame(a.guide_from.elapsed().as_secs_f32()));
+        self.backdrop(a, guided.is_none().then_some(!gifts.is_empty()), false);
         self.nav(a);
         let head = a.heading();
         self.title(&head.title, plan.small, plan.width);
         let (sub, ink) = if a.notice.is_empty() { (head.sub, 0xc9c2de) } else { (a.notice.clone(), LILAC) };
         self.txt(MARGIN + 1., if plan.small { 100. } else { 120. }, plan.width, 14.5, 0, ink, &sub);
-        self.gifts(a, &plan, &gifts);
+        match &guided {
+            Some((product, _)) => self.way_out(a, &plan, product),
+            None => self.gifts(a, &plan, &gifts),
+        }
         self.next_step(a, &plan);
         self.shelf_row(a, &plan);
         self.side(a, &plan);
@@ -319,7 +324,7 @@ impl Sheet<'_> {
                         self.block(x - s * 0.5, ly + 24., s, 4., 2., LINE);
                         self.block(x - s * 0.5, ly + 24., (s * share).max(4.), 4., 2., LILAC);
                     }
-                    if *step == Step::Done {
+                    if step.done() {
                         let (mx, my) = (x + s * 0.5 - 4., y + 4.);
                         self.dot(mx, my, 12., BG);
                         self.dot(mx, my, 10., MINT);
@@ -334,6 +339,122 @@ impl Sheet<'_> {
         if gifts.len() > shown {
             let more = format(Msg::HomeMore, &[("count", &(gifts.len() - shown).to_string())]);
             self.txt(plan.width - 60., plan.top - 4., 90., 13.5, 0, SOFT, &more);
+        }
+    }
+
+    /// How to end an app that stays in the corner of the taskbar.
+    fn way_out(&mut self, a: &mut App, plan: &Plan, product: &str) {
+        let (w, h) = (plan.width - 32., plan.act_y - plan.top - 14.);
+        let Some(f) = a.guide_frame else {
+            let [_, _, vw, vh] = guide::STILLS[0].1;
+            let gap = 12.;
+            let pw = ((w - gap * 2.) / 3.).min((h - 48.) * vw / vh);
+            let x = plan.cx - (pw * 3. + gap * 2.) * 0.5;
+            let y = plan.top + (h - 48. - pw * vh / vw).max(0.) * 0.4;
+            for (i, (t, view)) in guide::STILLS.into_iter().enumerate() {
+                let px = x + i as f32 * (pw + gap);
+                self.guide(a, product, area(px, y, pw, pw * vh / vw), view, &guide::frame(t));
+                self.number(px + 12., y + pw * vh / vw + 18., i, true);
+                self.para(px + 32., y + pw * vh / vw + 8., pw - 36., 13.5, 19., TEXT, &if i == 1 { msg(Msg::CloseGuideIconShort).to_owned() } else { guide_line(i, "") }, 2);
+            }
+            return;
+        };
+        let [_, _, vw, vh] = guide::WHOLE;
+        let pw = w.min(h * vw / vh);
+        let b = area(plan.cx - pw * 0.5, plan.top + (h - pw * vh / vw) * 0.5, pw, pw * vh / vw);
+        self.guide_desk(b, guide::WHOLE);
+        // The moving parts come last, over a copy of the finished page.
+        a.guide_still = Some(guide::Still { product: product.into(), at: b, phase: f.phase, stride: self.stride, pixels: vec![] });
+    }
+    fn number(&mut self, cx: f32, cy: f32, i: usize, on: bool) {
+        self.dot(cx, cy, 11.5, if on { GOLD } else { 0x2b2547 });
+        self.center(area(cx - 12., cy - 11., 24., 22.), 13., if on { 0x2a1a08 } else { LILAC }, &(i + 1).to_string());
+    }
+    /// Numbered lines, one of them lit. Returns where the next text goes.
+    fn steps(&mut self, x: f32, y: f32, w: f32, lines: &[String; 3], now: Option<usize>) -> f32 {
+        let mut y = y;
+        for (i, t) in lines.iter().enumerate() {
+            let on = now == Some(i);
+            self.number(x + 12., y + 11., i, on);
+            y += self.para(x + 34., y, w - 34., 14., 21., if on { TEXT } else { 0xc9c2de }, t, 2).max(21.) + 11.;
+        }
+        y
+    }
+    /// The panel of an app that keeps its update waiting.
+    fn waiting_side(&mut self, a: &App, j: &home::Job, x: f32, y: f32, w: f32, bottom: f32) {
+        let guided = a.guided().is_some_and(|g| g.row == j.row);
+        let mut acts = vec![];
+        if j.step == Step::Waiting {
+            acts.push((Act::CloseGuide, msg(if guided { Msg::CloseHowBack } else { Msg::CloseHow }), GateState::Ready));
+            if a.batch.as_ref().is_some_and(|b| b.closable().count() > 1) {
+                acts.push((Act::CloseApp(j.row), msg(Msg::CloseNowThis), GateState::Ready));
+            }
+        }
+        let end = if acts.is_empty() { bottom } else { self.side_chips(x, bottom, w, &acts) };
+        let name = [("name", j.name.as_str())];
+        let (y, text) = match &j.step {
+            Step::Asking => (y, msg(Msg::CloseAskingText).to_owned()),
+            Step::Parts(p) if !p.by.is_empty() => {
+                let file = home::list(&p.files);
+                let part = match &p.what {
+                    Some(what) => format(Msg::CloseUsedPart, &[("what", what), ("file", &file)]),
+                    None => file,
+                };
+                (y, format(Msg::CloseUsedText, &[("by", &home::list(&p.by)), ("part", &part)]))
+            }
+            Step::Parts(_) if j.product == portable::PRODUCT => (y, format!("{} {}", msg(Msg::ClosePartsText), msg(Msg::ClosePartsGame))),
+            Step::Parts(p) => (y, format(Msg::ClosePartsFiles, &[("text", msg(Msg::ClosePartsText)), ("file", &home::list(&p.files))])),
+            _ if guided => {
+                let lines = [0, 1, 2].map(|i| guide_line(i, &j.name));
+                (self.steps(x, y, w, &lines, a.guide_frame.map(|f| f.phase)), msg(Msg::CloseGuideText).to_owned())
+            }
+            _ => {
+                let lines = [msg(Msg::ClosePlanGet).to_owned(), format(Msg::ClosePlanClose, &name), msg(Msg::ClosePlanSwap).to_owned()];
+                let now = (j.step == Step::Closing).then_some(1);
+                (self.steps(x, y, w, &lines, now), msg(Msg::ClosePlanText).to_owned())
+            }
+        };
+        self.para(x, y, w, 13.5, 21., SOFT, &text, ((end - y) / 21.).floor().max(0.) as usize);
+    }
+    /// What the user can do about the apps an update waits for.
+    fn close_step(&mut self, a: &App, plan: &Plan, b: &home::Batch) {
+        let y = plan.act_y;
+        let Some(j) = b.focus(a.pick).filter(|j| j.app()) else {
+            let cw = self.chip_width(msg(Msg::HomeStopWaiting)) + 14.;
+            return self.chip(Act::StopBatch, plan.cx - cw * 0.5, y + 8., cw, msg(Msg::HomeStopWaiting), &GateState::Ready);
+        };
+        let names: Vec<_> = b.closable().map(|j| j.name.as_str()).collect();
+        let (act, label) = match &j.step {
+            Step::Waiting if names.len() > 1 => (Some(Act::CloseApps), format(Msg::CloseNowMany, &[("count", &names.len().to_string())])),
+            Step::Waiting => (Some(Act::CloseApps), msg(Msg::CloseNow).to_owned()),
+            // Opening the app would not end what another one started.
+            Step::Parts(p) if !p.by.is_empty() => (None, String::new()),
+            Step::Parts(_) => (Some(Act::OpenAgain(j.row)), msg(Msg::CloseReopen).to_owned()),
+            // One that cannot be asked would only stay silent again.
+            Step::Still(false) => (None, String::new()),
+            _ => (Some(Act::CloseApp(j.row)), msg(Msg::CloseAgain).to_owned()),
+        };
+        let stop = msg(Msg::HomeStopWaiting);
+        let sw = self.chip_width(stop);
+        let gold = act.is_some() && matches!(j.step, Step::Waiting | Step::Parts(_));
+        let gh = if plan.small { 44. } else { 50. };
+        let mw = match act {
+            None => 0.,
+            Some(_) if gold => self.width(&label, 16., 1) + 60. + 10.,
+            Some(_) => self.chip_width(&label) + 10.,
+        };
+        let x = plan.cx - (mw + sw) * 0.5;
+        if let Some(act) = act {
+            if gold {
+                self.gold(act, area(x, y, mw - 10., gh), &label, &GateState::Ready);
+            } else {
+                self.chip(act, x, y + 8., mw - 10., &label, &GateState::Ready);
+            }
+        }
+        self.chip(Act::StopBatch, x + mw, if gold { y + (gh - 38.) * 0.5 } else { y + 8. }, sw, stop, &GateState::Ready);
+        if j.step == Step::Waiting {
+            let note = format(Msg::CloseWarn, &[("name", &names.join(if language::japanese() { "、" } else { ", " }))]);
+            self.mid(plan.cx, y + gh + 8., plan.width, 13., 0, 0xc9c2de, &note);
         }
     }
 
@@ -364,8 +485,12 @@ impl Sheet<'_> {
             s.chip(act, plan.cx - cw * 0.5, y + 8., cw, t, &a.gate_state(act));
         };
         if let Some(b) = &a.batch {
-            return if b.running {
-                plain(self, Act::StopBatch, msg(if b.only_waiting() { Msg::HomeStopWaiting } else { Msg::HomeStop }))
+            return if b.only_waiting() {
+                self.close_step(a, plan, b)
+            } else if b.running && b.count(|s| *s == Step::Closing) > 0 {
+                // The request cannot be taken back; it is answered within seconds.
+            } else if b.running {
+                plain(self, Act::StopBatch, msg(Msg::HomeStop))
             } else {
                 plain(self, Act::CloseBatch, msg(Msg::HomeClose))
             };
@@ -392,7 +517,12 @@ impl Sheet<'_> {
         let open: Vec<_> = arrived.iter().filter(|r| r.in_use).map(|r| a.app_name(r)).collect();
         if !open.is_empty() {
             note.push_str(if language::japanese() { "" } else { " " });
-            let key = if UPDATES_WHILE_OPEN { Msg::PageReopenNote } else { Msg::HomeInUseNote };
+            let agent = arrived.iter().any(|r| r.in_use && LaunchMode::for_product(&r.product) == LaunchMode::AgentLink);
+            let key = match (UPDATES_WHILE_OPEN, agent) {
+                (true, _) => Msg::PageReopenNote,
+                (_, true) => Msg::HomeInUseNote,
+                _ => Msg::CloseAskNote,
+            };
             note.push_str(&format(key, &[("name", &open.join(", "))]));
         }
         self.mid(plan.cx, note_y, plan.width, 13., 0, DIM, &note);
@@ -482,7 +612,7 @@ impl Sheet<'_> {
                 let Some(r) = a.rows.iter().find(|r| r.id == id) else { return };
                 let job = a.batch.as_ref().and_then(|b| b.jobs.iter().find(|j| j.row == id));
                 // Right after a change the panel is about the version that is now in place.
-                let settled = job.is_some_and(|j| j.step == Step::Done);
+                let settled = job.is_some_and(|j| j.step.done());
                 let offer = (r.update && !settled).then(|| a.offer_for(r)).flatten();
                 let (line, ink) = if let Some(j) = job {
                     step_text(&j.step, &j.to.to_string())
@@ -495,6 +625,9 @@ impl Sheet<'_> {
                     (r.version.to_string(), 0xc9c2de)
                 };
                 head(self, &r.product, &a.app_name(r), &line, ink);
+                if let Some(j) = job.filter(|j| j.app() && (j.step.waits() || j.step == Step::Closing)) {
+                    return self.waiting_side(a, j, x, y0, w, bottom);
+                }
                 let several = a.arrived().len() > 1;
                 let mut acts = vec![];
                 if offer.is_some() && several && a.batch.is_none() {
@@ -555,6 +688,8 @@ impl Sheet<'_> {
                     self.para(x, ty, w, 13.5, 21., PEACH, t, lines(ty));
                 } else if waiting {
                     self.para(x, y0, w, 14., 21., PEACH, msg(Msg::AgentWaiting), lines(y0));
+                } else if let Some(Step::Done(later)) = job.map(|j| &j.step).filter(|_| !agent && later_of(job)) {
+                    self.para(x, y0, w, 14., 21., PEACH, &format(Msg::CloseLaterText, &[("by", &home::list(later))]), lines(y0));
                 } else if let Some(o) = offer {
                     self.changes(o, true, x, y0, w, end);
                 } else {
@@ -798,16 +933,30 @@ fn gifts(a: &App) -> Vec<Gift> {
         })
         .collect()
 }
+fn guide_line(i: usize, name: &str) -> String {
+    match i {
+        0 => msg(Msg::CloseGuideCorner).to_owned(),
+        1 => format(Msg::CloseGuideIcon, &[("name", name)]),
+        _ => msg(Msg::CloseGuideQuit).to_owned(),
+    }
+}
+fn later_of(job: Option<&home::Job>) -> bool {
+    job.is_some_and(|j| matches!(&j.step, Step::Done(l) if !l.is_empty()))
+}
 fn step_text(step: &Step, to: &str) -> (String, u32) {
     match step {
         Step::Queued => (msg(Msg::HomeStepQueued).into(), DIM),
         Step::Waiting => (msg(Msg::HomeStepWaiting).into(), PEACH),
+        Step::Closing => (msg(Msg::CloseStepClosing).into(), PEACH),
+        Step::Asking => (msg(Msg::CloseStepAsking).into(), PEACH),
+        Step::Parts(p) if !p.by.is_empty() => (msg(Msg::CloseStepUsed).into(), PEACH),
+        Step::Still(_) | Step::Parts(_) => (msg(Msg::CloseStepStill).into(), PEACH),
         Step::Downloading(done, total) => {
             let p = if *total == 0 { 0 } else { (done * 100 / total).min(100) };
             (format(Msg::HomeStepDownloading, &[("percent", &p.to_string())]), LILAC)
         }
         Step::Applying => (msg(Msg::HomeStepApplying).into(), LILAC),
-        Step::Done => (format(Msg::HomeStepDone, &[("version", to)]), MINT),
+        Step::Done(_) => (format(Msg::HomeStepDone, &[("version", to)]), MINT),
         Step::Left => (msg(Msg::HomeStepLeft).into(), DIM),
         Step::Failed(_) => (msg(Msg::HomeStepFailed).into(), ROSE),
     }

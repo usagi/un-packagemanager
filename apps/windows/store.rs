@@ -18,6 +18,9 @@ pub struct Policy {
     pub repo: String,
     pub executable: String,
     pub files: Vec<String>,
+    /// Files that other apps use by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<catalog::Shared>,
 }
 impl Policy {
     pub fn for_id(id: &str) -> Result<Self> {
@@ -93,6 +96,7 @@ fn policy(e: &Entry) -> Result<Policy> {
         repo: e.repo.clone(),
         executable: spec.executable.clone(),
         files,
+        shared: p.shared()?,
     };
     ensure!(
         (p.id == PRODUCT) == (e.repo == REPO),

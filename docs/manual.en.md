@@ -23,7 +23,7 @@ Select a picture to enlarge it. The apps and version numbers shown are examples.
 
 [![Three apps with new versions waiting](manual/home-en.png)](manual/home-en.png)
 
-The center shows what has arrived. Choose an app at the bottom to see its changes and actions on the right. Select **Update only this** to update a single app. An app that is open is updated after you close it.
+The center shows what has arrived. Choose an app at the bottom to see its changes and actions on the right. Select **Update only this** to update a single app. For an app that is open, select **Close and update**: UNPM closes it, updates it and opens it again.
 
 **Versions**
 
@@ -74,7 +74,12 @@ UNPM does not change them. An earlier version may still be unable to read settin
 <details>
 <summary>Updating an app that is open</summary>
 
-- **Windows**: The update waits until you close the app. Other apps are updated first. Select **Stop waiting** to leave it on its current version.
+- **Windows**: Other apps are updated first. The update of an open app waits until the app closes.
+  - **Close and update**: UNPM downloads the new version, closes the app, replaces it and opens it again. Streaming and sound stop in the meantime. UNPM never ends an app by force. If the app asks about unsaved work, answer in its window.
+  - To close it yourself, use the × of its window. If UNPM says that it is still running, it stays in the corner of the taskbar: click the “∧” there, right-click the icon of the app and choose “Quit”. UNPM shows the same steps as a moving picture.
+  - If only part of the app is running, select **Open**, then quit the app.
+  - If another app, such as an AI app, uses a part of the app, UNPM shows its name. Quit that app and the update continues. Some parts can be updated without waiting. In that case, open the other app again later to use the new version.
+  - Select **Stop waiting** to leave the app on its current version.
 - **GNU/Linux**: The new version is placed beside the current one, so the app can stay open. The new version is used after you open the app again.
 
 </details>

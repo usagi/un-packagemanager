@@ -98,12 +98,14 @@
 !/apps/windows/center/clipboard.rs
 !/apps/windows/center/folder.rs
 !/apps/windows/center/origin_windows.rs
+!/apps/windows/center/users.rs
 !/apps/windows/channels.rs
 !/apps/windows/events.rs
 !/apps/windows/first_run.rs
 !/apps/windows/gift-closed.png
 !/apps/windows/gift-open.png
 !/apps/windows/home.rs
+!/apps/windows/guide.rs
 !/apps/windows/home_paint.rs
 !/apps/windows/ipc.rs
 !/apps/windows/language.rs

@@ -34,6 +34,8 @@ mod clipboard;
 mod folder;
 #[path = "center/origin_windows.rs"]
 mod origin;
+#[path = "center/users.rs"]
+mod users;
 include!("placement.rs");
 include!("ui.rs");
 mod home;
@@ -67,6 +69,17 @@ type FirstRunJob = Box<dyn FnOnce() -> Result<un_packagemanager::first_run::Firs
 const FOLDER_DIALOG: bool = true;
 /// An open program cannot be replaced; its update waits.
 const UPDATES_WHILE_OPEN: bool = false;
+/// Whether Windows is set to show animations.
+fn motion_allowed() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    if cfg!(feature = "rehearsal") && std::env::var_os("UNPM_TEST_STILL").is_some() {
+        return false;
+    }
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: this query writes one BOOL.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    read.is_err() || on.as_bool()
+}
 /// The folder name of a product that runs on this system.
 fn product_folder(p: &un_packagemanager::catalog::Product) -> Option<&str> {
     p.platform.windows.as_ref().map(|w| w.directory.as_str())
@@ -319,7 +332,9 @@ impl App {
         )
         .map(|v| v.len())
         .map_err(|e| format!("{e:#}"));
-        let in_use = manifest.as_ref().is_some_and(|m| in_use(&entry.path, m));
+        portable::tidy(&entry.path);
+        let offer = self.feeds.get(&entry.product).and_then(|f| f.offers.get(channels::candidate(&f.offers, Some(&entry.version), channel)?));
+        let in_use = manifest.as_ref().is_some_and(|m| in_use(&entry.path, m, offer));
         Install {
             name: label(&entry.path),
             entry,
@@ -353,7 +368,7 @@ impl App {
     }
     fn updater(&self) -> home::Updater {
         let (base, src) = (self.base.clone(), self.source.clone());
-        Box::new(move |r, offer, cancel, tell| update_one(&base, &src, r, offer, None, cancel, tell).map(|_| ()))
+        Box::new(move |r, offer, how, cancel, tell| update_one(&base, &src, r, offer, None, how, cancel, tell).map(|u| u.later))
     }
     fn accept_bundled(&mut self, _: u32) -> Result<()> {
         let r = self
@@ -386,18 +401,15 @@ impl App {
         let rid = r.id;
 
         self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
-            let closed = update_one(&base, &src, &r, &offer, origin, cancel, on_progress)?;
-            Ok((
-                if LaunchMode::for_product(&r.product) == LaunchMode::AgentLink {
+            let done = update_one(&base, &src, &r, &offer, origin, home::How::Plain, cancel, on_progress)?;
+            let text = if LaunchMode::for_product(&r.product) == LaunchMode::AgentLink {
                     crate::language::msg(crate::language::Msg::HomeReloadText)
-                } else if closed {
+                } else if done.closed {
                     crate::language::msg(crate::language::Msg::ManagerUpdatedLaunchRequested)
                 } else {
                     crate::language::msg(crate::language::Msg::ManagerUpdatedFilesVerified)
-                }
-                .into(),
-                Some(rid),
-            ))
+                };
+            Ok((home::with_later(text, &done.later), Some(rid)))
         })?;
         Ok(())
     }

@@ -29,6 +29,11 @@ enum Act {
     UpdateOne(u32),
     StopBatch,
     CloseBatch,
+    /// Close the apps an update waits for, all or one.
+    CloseApps,
+    CloseApp(u32),
+    CloseGuide,
+    OpenAgain(u32),
     Adopt(usize),
     Search,
     Clear,
@@ -140,6 +145,12 @@ struct App {
     found: Vec<home::Found>,
     batch: Option<home::Batch>,
     batch_seq: u64,
+    /// The user wants to see how to close an app.
+    guide: bool,
+    guide_from: std::time::Instant,
+    guide_next: std::time::Instant,
+    guide_frame: Option<guide::Frame>,
+    guide_still: Option<guide::Still>,
     checked_at: Option<std::time::Instant>,
     shelf_first: usize,
     backdrop: Option<Backdrop>,
@@ -282,6 +293,11 @@ impl App {
             found: vec![],
             batch: None,
             batch_seq: 0,
+            guide: false,
+            guide_from: std::time::Instant::now(),
+            guide_next: std::time::Instant::now(),
+            guide_frame: None,
+            guide_still: None,
             checked_at: None,
             shelf_first: 0,
             backdrop: None,
@@ -838,6 +854,23 @@ impl App {
                 if let Some(b) = &self.batch {
                     b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            CloseApps | CloseApp(_) => {
+                self.guide = false;
+                if let Some(b) = &self.batch {
+                    b.ask(|j| match a {
+                        CloseApp(id) => j.row == id,
+                        _ => j.step == home::Step::Waiting && j.app(),
+                    });
+                }
+            }
+            CloseGuide => {
+                self.guide = !self.guide;
+                self.guide_from = std::time::Instant::now();
+            }
+            OpenAgain(id) => {
+                self.choose_pick(home::Pick::App(id))?;
+                start_app(self.row().context(crate::language::msg(crate::language::Msg::ManagerNoInstallation))?)?;
             }
             CloseBatch => {
                 self.batch = None;

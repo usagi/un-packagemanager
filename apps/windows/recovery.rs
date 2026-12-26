@@ -414,37 +414,60 @@ pub(super) fn finish(root: &Path) -> Result<()> {
     let done = trash.join("done");
     move_new(&tx, &done)?;
     let _ = fs::remove_file(path);
-    for (dir, files) in [("new", &p.after), ("old", &p.before)] {
-        let dir = done.join(dir);
-        if directory(&dir).unwrap_or(false) {
-            for (name, expected) in files {
-                if matches_file(&dir, name, expected).unwrap_or(false) {
-                    let _ = fs::remove_file(at(&dir, name));
-                }
-            }
-            prune(&dir, files.keys(), &Files::new());
-            let _ = fs::remove_dir(dir);
-        }
-    }
-    for (n, expected) in [
-        (PLAN, bytes),
-        (
-            if committed { "committed" } else { "ready" },
-            digest(&serde_json::to_vec(&p)?).into_bytes(),
-        ),
-    ] {
-        let f = done.join(n);
-        if fs::read(&f).is_ok_and(|v| v == expected) {
-            let _ = fs::remove_file(f);
-        }
-    }
-    let _ = fs::remove_dir(done);
+    p.discard(&done, &bytes, if committed { "committed" } else { "ready" });
     let _ = fs::remove_dir(trash);
     Ok(())
 }
 
-/// Non-recursively sweeps leftover `.unpm-cleanup-*` directories containing only a
-/// previously running `un-packagemanager.exe` moved aside during a live self-swap.
+impl Plan {
+    /// Delete what a finished update left. A part that another app still runs stays, together
+    /// with the plan that says what it is, for `sweep_stale_cleanup`.
+    fn discard(&self, done: &Path, bytes: &[u8], marker: &str) {
+        let mut kept = false;
+        for (dir, files) in [("new", &self.after), ("old", &self.before)] {
+            let dir = done.join(dir);
+            if directory(&dir).unwrap_or(false) {
+                for (name, expected) in files {
+                    if matches_file(&dir, name, expected).unwrap_or(false) {
+                        // UNPM itself is recognized by its name alone.
+                        kept |= fs::remove_file(at(&dir, name)).is_err() && name != MANAGER;
+                    }
+                }
+                prune(&dir, files.keys(), &Files::new());
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        if kept {
+            return;
+        }
+        for (n, expected) in [(PLAN, bytes), (marker, digest(bytes).as_bytes())] {
+            let f = done.join(n);
+            if fs::read(&f).is_ok_and(|v| v == expected) {
+                let _ = fs::remove_file(f);
+            }
+        }
+        let _ = fs::remove_dir(done);
+    }
+}
+
+/// The plan kept beside parts that were still running, when everything there is as it says.
+fn leftover(root: &Path, done: &Path, names: &[std::ffi::OsString]) -> Result<(Vec<u8>, Plan, &'static str)> {
+    let (bytes, p) = read_plan(&done.join(PLAN))?;
+    ensure!(p.root == checked(root)?, "moved");
+    let marker = if names.iter().any(|n| n == "committed") { "committed" } else { "ready" };
+    ensure!(names.iter().all(|n| n == PLAN || n == marker || n == "old" || n == "new"), "unknown entry");
+    ensure!(regular(&done.join(marker))? && fs::read(done.join(marker))? == digest(&bytes).as_bytes(), "marker");
+    for (dir, files) in [("new", &p.after), ("old", &p.before)] {
+        if directory(&done.join(dir))? {
+            inspect_dir(&done.join(dir), files)?;
+        }
+    }
+    Ok((bytes, p, marker))
+}
+
+/// Non-recursively sweeps leftover `.unpm-cleanup-*` directories: a previously running
+/// `un-packagemanager.exe` moved aside during a live self-swap, or parts that other apps
+/// were running, which come with the plan that lists them.
 /// Validates every directory component against reparse points and verifies the entire
 /// tree contains only recognized leftovers before deleting anything.
 pub(super) fn sweep_stale_cleanup(root: &Path) {
@@ -488,6 +511,13 @@ pub(super) fn sweep_stale_cleanup(root: &Path) {
             Ok(v) => v.into_iter().map(|e| e.file_name()).collect(),
             Err(_) => continue,
         };
+        if done_names.iter().any(|n| n == PLAN) {
+            if let Ok((bytes, plan, marker)) = leftover(root, &done, &done_names) {
+                plan.discard(&done, &bytes, marker);
+                let _ = fs::remove_dir(&path);
+            }
+            continue;
+        }
         let mut valid = true;
         let mut manager_files = Vec::new();
         let mut sub_dirs = Vec::new();

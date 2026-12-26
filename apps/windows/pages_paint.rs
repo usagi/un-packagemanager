@@ -682,7 +682,7 @@ fn close_note(a: &App, r: &home::Row) -> Option<String> {
     } else if a.bundled.is_some() {
         Msg::PageCloseFirst
     } else {
-        Msg::HomeInUseNote
+        Msg::CloseAskNote
     };
     Some(format(key, &[("name", &name)]))
 }

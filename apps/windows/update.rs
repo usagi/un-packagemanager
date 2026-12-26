@@ -1,31 +1,133 @@
 //! Updating a placement on Windows, and what stands in its way.
 use super::*;
-use home::Found;
+use home::{Found, Hold, How, Parts, Step, Talk};
 use std::sync::atomic::AtomicBool;
 
-/// True while a program or library of this placement is loaded by some process.
-pub fn in_use(root: &Path, m: &Manifest) -> bool {
+/// Programs and libraries of this placement that some process has loaded, so that they stop
+/// the update to `offer`.
+fn held(root: &Path, m: &Manifest, offer: Option<&Offer>) -> Vec<PathBuf> {
+    loaded(root, m, |n| !offer.is_some_and(|o| o.may_keep(m, n) && portable::movable(&portable::at(root, n)).is_ok())).collect()
+}
+fn loaded(root: &Path, m: &Manifest, wanted: impl Fn(&str) -> bool) -> impl Iterator<Item = PathBuf> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     m.files
         .keys()
-        .filter(|n| {
-            let n = n.to_ascii_lowercase();
-            (n.ends_with(".exe") || n.ends_with(".dll")) && n != "un-packagemanager.exe"
+        .filter(move |n| {
+            let l = n.to_ascii_lowercase();
+            (l.ends_with(".exe") || l.ends_with(".dll")) && l != "un-packagemanager.exe" && wanted(n)
         })
-        .any(|n| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(portable::at(root, n))
-                .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+        .map(|n| portable::at(root, n))
+        .filter(|p| {
+            std::fs::OpenOptions::new().write(true).open(p).is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
         })
+}
+/// True while something keeps this placement from being updated to `offer`.
+pub fn in_use(root: &Path, m: &Manifest, offer: Option<&Offer>) -> bool {
+    !held(root, m, offer).is_empty()
+}
+/// What is left of an app that has ended itself.
+fn parts(r: &Install, m: &Manifest, offer: &Offer) -> Parts {
+    let files = held(&r.path, m, Some(offer));
+    let by = users::of(&r.path, &files);
+    let names: Vec<_> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+    let what = offer.policy.shared.iter().filter(|s| names.contains(&s.file.rsplit('/').next().unwrap_or_default().to_owned())).find_map(|s| s.what.clone());
+    let what = what.map(|t| if language::japanese() { t.ja } else { t.en });
+    Parts { by, files: names, what }
 }
 
 /// An open program cannot be replaced, so its update has to wait.
-pub fn blocks_update(r: &Install) -> bool {
-    r.manifest.as_ref().is_some_and(|m| in_use(&r.path, m))
+pub fn blocks_update(r: &Install, offer: &Offer) -> bool {
+    r.manifest.as_ref().is_some_and(|m| in_use(&r.path, m, Some(offer)))
 }
 pub fn was_cancelled(e: &anyhow::Error) -> bool {
     e.is::<portable::DownloadCancelled>()
+}
+
+/// What an update that has to wait is waiting for.
+pub fn hold(r: &Install, offer: &Offer) -> Hold {
+    if LaunchMode::for_product(&r.product) != LaunchMode::Application {
+        return Hold::Ask; // it has its own way to stop, and is never asked
+    }
+    let Some(m) = &r.manifest else { return Hold::Stuck };
+    let Ok(exe) = m.executable() else { return Hold::Stuck };
+    let running = origin::Running::find(&r.path, &exe);
+    if running.none() {
+        Hold::Parts(parts(r, m, offer))
+    } else if running.reachable() {
+        Hold::Ask
+    } else {
+        Hold::Stuck
+    }
+}
+
+/// The app is still open, and other updates should not wait for it.
+#[derive(Debug)]
+struct Stays(Step);
+impl std::fmt::Display for Stays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(language::msg(language::Msg::HomeWaiting))
+    }
+}
+impl std::error::Error for Stays {}
+/// The update failed after the app was closed, and the version before was opened again.
+#[derive(Debug)]
+struct Restarted;
+impl std::fmt::Display for Restarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(language::msg(language::Msg::ManagerRestartedThePreviousVersion))
+    }
+}
+/// The step to go on waiting with, when nothing has changed yet.
+pub fn stays(r: &Install, offer: &Offer, e: &anyhow::Error) -> Option<Step> {
+    if let Some(Stays(step)) = e.downcast_ref() {
+        return Some(step.clone());
+    }
+    // Opened again while the package was being fetched.
+    (!e.is::<Restarted>() && blocks_update(r, offer) && validate(r).is_ok()).then_some(Step::Waiting)
+}
+
+/// Close the app at the user's word. The package is ready, so it stays here until the app ends.
+fn close(r: &Install, m: &Manifest, offer: &Offer, talk: &Talk<'_>, cancel: &AtomicBool) -> Result<()> {
+    let exe = m.executable()?;
+    let gone = || !in_use(&r.path, m, Some(offer));
+    'ask: while !gone() {
+        (talk.tell)(Step::Closing);
+        let running = origin::Running::find(&r.path, &exe);
+        let mut step = if running.none() {
+            Step::Parts(parts(r, m, offer))
+        } else {
+            match running.close(&gone)? {
+                origin::Reply::Closed => break,
+                origin::Reply::Declined | origin::Reply::Silent { window: true } => Step::Asking,
+                origin::Reply::Silent { window: false } => Step::Still(true),
+                origin::Reply::Unreachable => Step::Still(false),
+            }
+        };
+        loop {
+            step = match hold(r, offer) {
+                Hold::Parts(p) => Step::Parts(p),
+                Hold::Ask if matches!(step, Step::Parts(_)) => Step::Waiting,
+                Hold::Stuck if matches!(step, Step::Parts(_)) => Step::Still(false),
+                _ => step,
+            };
+            (talk.tell)(step.clone());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if gone() {
+                break 'ask;
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(portable::DownloadCancelled.into());
+            }
+            if (talk.again)() {
+                continue 'ask;
+            }
+            if (talk.leave)() {
+                return Err(Stays(step).into());
+            }
+        }
+    }
+    (talk.tell)(Step::Applying);
+    Ok(())
 }
 
 /// App folders beside the registered ones. Nothing is changed or registered here.
@@ -57,17 +159,23 @@ pub fn discover(apps: &Path, known: &[&Path]) -> Vec<Found> {
     found
 }
 
+pub struct Updated {
+    /// The app was closed and started again.
+    pub closed: bool,
+    /// Other apps that go on with the part they had, until they are opened again.
+    pub later: Vec<String>,
+}
 /// Replace one placement with `offer`. Shared by the review page and the batch.
-/// Returns whether the app was closed and started again.
 pub fn update_one(
     base: &Path,
     src: &Source,
     r: &Install,
     offer: &Offer,
     origin: Option<Arc<origin::Origin>>,
+    how: How<'_>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(portable::TransferProgress),
-) -> Result<bool> {
+) -> Result<Updated> {
     use crate::language::{Msg, format, msg};
     // R3-03: hold external placement lock for the entire update operation.
     let _ext_lock = portable::placement_lock(base, r.id)?;
@@ -75,6 +183,7 @@ pub fn update_one(
     verify_offer(src, offer)?;
     ensure!(channels::load(&r.path)? == r.channel, msg(Msg::ManagerChannelChangedRefreshAndTryAgain));
     let mut closed = false;
+    let mut later = vec![];
     let result = portable::apply_with_shutdown_progress(&r.path, &expected, src, offer, Some(cancel), on_progress, || {
         ensure!(
             channels::load(&r.path)? == r.channel
@@ -86,14 +195,21 @@ pub fn update_one(
             msg(Msg::ManagerChannelOrRegistrationChangedDuringReview)
         );
         if let Some(p) = origin {
-            closed = p.close()?
+            closed = p.close(&|| !in_use(&r.path, &expected, Some(offer)))?
+        } else if let How::Close(talk) = &how {
+            close(r, &expected, offer, talk, cancel)?;
+            closed = true
         }
+        let kept: Vec<_> = loaded(&r.path, &expected, |n| offer.may_keep(&expected, n)).collect();
+        later = users::of(&r.path, &kept);
         Ok(())
     });
+    // It was closed at the user's word, by itself or a moment after being asked.
+    let reopen = matches!(how, How::Reopen);
     if let Err(e) = result {
-        if closed {
+        if closed || reopen && !in_use(&r.path, &expected, Some(offer)) {
             return match portable::resume_previous(&r.path, &expected, || launch(&r.path)) {
-                Ok(()) => Err(e.context(msg(Msg::ManagerRestartedThePreviousVersion))),
+                Ok(()) => Err(e.context(Restarted)),
                 Err(f) => Err(e.context(format(Msg::AutoRecoveryFailed, &[("error", &format!("{f:#}"))]))),
             };
         }
@@ -112,11 +228,11 @@ pub fn update_one(
         current.digest = new.executable_digest()?.to_owned();
         Ok(())
     });
-    if closed {
+    if closed || reopen {
         launch(&r.path).context(msg(Msg::ManagerUpdatedButStartupFailed))?;
     }
     registered.context(msg(Msg::ManagerUpdatedButLibrarySyncFailed))?;
-    Ok(closed)
+    Ok(Updated { closed, later })
 }
 
 #[cfg(test)]
@@ -140,12 +256,12 @@ mod tests {
             executable: None,
             first_run: vec![],
         };
-        assert!(!in_use(dir.path(), &m));
+        assert!(!in_use(dir.path(), &m, None));
         use std::os::windows::fs::OpenOptionsExt;
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&exe).unwrap();
-        assert!(in_use(dir.path(), &m));
+        assert!(in_use(dir.path(), &m, None));
         drop(held);
-        assert!(!in_use(dir.path(), &m));
+        assert!(!in_use(dir.path(), &m, None));
     }
 
     #[test]

@@ -137,7 +137,17 @@ fn in_use(root: &Path) -> bool {
         .filter(|d| d.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
         .any(|d| std::fs::read_link(d.path().join("exe")).is_ok_and(|exe| exe.starts_with(root)))
 }
-fn blocks_update(_: &Install) -> bool {
+fn blocks_update(_: &Install, _: &Offer) -> bool {
+    false
+}
+/// Never needed: a new version goes beside the running one.
+fn hold(_: &Install, _: &Offer) -> home::Hold {
+    home::Hold::Ask
+}
+fn stays(_: &Install, _: &Offer, _: &anyhow::Error) -> Option<home::Step> {
+    None
+}
+fn motion_allowed() -> bool {
     false
 }
 fn was_cancelled(e: &anyhow::Error) -> bool {
@@ -423,14 +433,14 @@ impl App {
     }
     fn updater(&self) -> home::Updater {
         let (base, src) = (self.base.clone(), self.source.inner.clone());
-        Box::new(move |r, offer, cancel, tell| place(&base, &src, &r.path, offer, Some(r), cancel, tell).map(|_| ()))
+        Box::new(move |r, offer, _, cancel, tell| place(&base, &src, &r.path, offer, Some(r), cancel, tell).map(|_| vec![]))
     }
     fn accept_bundled(&mut self, id: u32) -> Result<()> {
         let r = self.row().context(language::msg(language::Msg::ManagerNoInstallation))?.clone();
         let offer = self.candidate().context(language::msg(language::Msg::ManagerNoVersionToSelect))?.clone();
         let update = self.updater();
         self.spawn_with_progress(ActionOrigin::Update, move |cancel, tell| {
-            update(&r, &offer, cancel, tell)?;
+            update(&r, &offer, home::How::Plain, cancel, tell)?;
             Ok((language::msg(language::Msg::ManagerUpdatedFilesVerified).into(), Some(id)))
         })
     }

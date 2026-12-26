@@ -3,9 +3,60 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Replaces one placement with a verified release.
+/// Replaces one placement with a verified release. Returns the other apps that go on with the
+/// part they had until they are opened again.
 pub type Updater =
-    Box<dyn Fn(&Install, &Offer, &AtomicBool, &mut dyn FnMut(portable::TransferProgress)) -> Result<()> + Send>;
+    Box<dyn Fn(&Install, &Offer, How<'_>, &AtomicBool, &mut dyn FnMut(portable::TransferProgress)) -> Result<Vec<String>> + Send>;
+type Asks = std::sync::Mutex<std::collections::BTreeSet<usize>>;
+
+/// What to do about the app itself.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum How<'a> {
+    /// It is not running.
+    Plain,
+    /// Ask it to close, and open it again afterwards.
+    Close(&'a Talk<'a>),
+    /// It has ended since it was asked. Open it again afterwards.
+    Reopen,
+}
+/// The line to the page while an app is being closed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Talk<'a> {
+    pub tell: &'a dyn Fn(Step),
+    /// The user wants it asked once more.
+    pub again: &'a dyn Fn() -> bool,
+    /// Another update can go on in the meantime.
+    pub leave: &'a dyn Fn() -> bool,
+}
+/// Why an update waits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Hold {
+    /// The app is open and can be asked to close.
+    Ask,
+    /// The app is open, and only the user can end it.
+    Stuck,
+    /// The app has ended, but something that belongs to it has not.
+    Parts(Parts),
+}
+/// Programs of an app that run without it.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Parts {
+    /// The other apps that use them. Empty when that cannot be told.
+    pub by: Vec<String>,
+    pub files: Vec<String>,
+    pub what: Option<String>,
+}
+pub fn list(names: &[String]) -> String {
+    names.join(if language::japanese() { "、" } else { ", " })
+}
+/// Says who goes on with the part of the version before.
+pub fn with_later(text: &str, later: &[String]) -> String {
+    use crate::language::{Msg, format};
+    if later.is_empty() {
+        return text.to_owned();
+    }
+    format!("{text} {}", format(Msg::CloseLater, &[("by", &list(later))]))
+}
 pub type Row = Install;
 
 /// What the side panel describes.
@@ -32,12 +83,31 @@ pub enum Step {
     Queued,
     /// The app is open. The update starts after it closes.
     Waiting,
+    /// The app was asked to close.
+    Closing,
+    /// The app may be asking about unsaved work.
+    Asking,
+    /// The app is open without a window. True when it could be asked again.
+    Still(bool),
+    /// Only a helper of the app is running.
+    Parts(Parts),
     Downloading(u64, u64),
     Applying,
-    Done,
+    /// With the other apps that still run a part of the version before.
+    Done(Vec<String>),
     /// Stopped by the user before anything changed.
     Left,
     Failed(String),
+}
+
+impl Step {
+    pub fn done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+    /// Nothing moves until an app has been closed.
+    pub fn waits(&self) -> bool {
+        matches!(self, Self::Waiting | Self::Asking | Self::Still(_) | Self::Parts(_))
+    }
 }
 
 pub struct Job {
@@ -49,9 +119,17 @@ pub struct Job {
     pub step: Step,
 }
 
+impl Job {
+    /// An app with a window, as opposed to a service with its own way to stop.
+    pub fn app(&self) -> bool {
+        LaunchMode::for_product(&self.product) == LaunchMode::Application
+    }
+}
+
 pub struct Batch {
     pub jobs: Vec<Job>,
     pub cancel: Arc<AtomicBool>,
+    asks: Arc<Asks>,
     pub running: bool,
 }
 impl Batch {
@@ -60,45 +138,99 @@ impl Batch {
     }
     /// Files are being fetched or replaced, so the window must stay.
     pub fn busy(&self) -> bool {
-        self.running && self.count(|s| matches!(s, Step::Downloading(..) | Step::Applying)) > 0
+        self.running && self.count(|s| matches!(s, Step::Closing | Step::Downloading(..) | Step::Applying)) > 0
     }
     pub fn only_waiting(&self) -> bool {
-        self.running && !self.busy() && self.count(|s| *s == Step::Waiting) > 0
+        self.running && !self.busy() && self.count(Step::waits) > 0
+    }
+    /// The waiting job the page is about: the chosen one, or the first that UNPM can help with.
+    pub fn focus(&self, pick: Pick) -> Option<&Job> {
+        let waits = || self.jobs.iter().filter(|j| self.running && j.step.waits());
+        waits().find(|j| pick == Pick::App(j.row)).or_else(|| waits().find(|j| j.app())).or_else(|| waits().next())
+    }
+    /// Jobs that one press can close and update.
+    pub fn closable(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| self.running && j.step == Step::Waiting && j.app())
+    }
+    pub fn ask(&self, wanted: impl Fn(&Job) -> bool) {
+        if let Ok(mut asks) = self.asks.lock() {
+            asks.extend((0..self.jobs.len()).filter(|i| self.jobs[*i].step.waits() && wanted(&self.jobs[*i])));
+        }
     }
 }
 
+struct Task {
+    at: usize,
+    row: Install,
+    offer: Offer,
+    /// The user let UNPM close it, so it is opened again after the update.
+    asked: bool,
+    step: Step,
+}
+
 /// Update what is free first, then wait for the apps that are open.
-fn work(update: Updater, tasks: Vec<(usize, Install, Offer)>, cancel: &AtomicBool, tell: &dyn Fn(usize, Step)) {
-    let mut left = tasks;
+/// `asks` holds the jobs whose app the user wants closed now.
+fn work(update: Updater, mut left: Vec<Task>, asks: &Asks, cancel: &AtomicBool, tell: &dyn Fn(usize, Step)) {
+    let wanted = |at: usize| asks.lock().is_ok_and(|a| a.contains(&at));
+    let take = |at: usize| asks.lock().is_ok_and(|mut a| a.remove(&at));
     while !left.is_empty() {
         if cancel.load(Ordering::Relaxed) {
-            left.iter().for_each(|(i, ..)| tell(*i, Step::Left));
+            left.iter().for_each(|t| tell(t.at, Step::Left));
             return;
         }
-        let free = left.iter().position(|(_, r, _)| !blocks_update(r));
-        let Some(at) = free else {
-            left.iter().for_each(|(i, ..)| tell(*i, Step::Waiting));
-            std::thread::sleep(Duration::from_millis(600));
+        let free = left.iter().position(|t| !blocks_update(&t.row, &t.offer));
+        let Some(i) = free.or_else(|| left.iter().position(|t| wanted(t.at))) else {
+            for t in &left {
+                tell(t.at, match hold(&t.row, &t.offer) {
+                    Hold::Parts(p) => Step::Parts(p),
+                    _ if t.step != Step::Waiting => t.step.clone(),
+                    Hold::Stuck => Step::Still(false),
+                    Hold::Ask => Step::Waiting,
+                });
+            }
+            // A press should be answered at once; the rest may take its time.
+            for _ in 0..6 {
+                if cancel.load(Ordering::Relaxed) || left.iter().any(|t| wanted(t.at)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             continue;
         };
-        let (i, r, offer) = left.remove(at);
-        tell(i, Step::Downloading(0, 0));
-        let result = update(&r, &offer, cancel, &mut |p| {
-            tell(i, match p {
+        let mut t = left.remove(i);
+        take(t.at);
+        t.asked |= free.is_none();
+        tell(t.at, Step::Downloading(0, 0));
+        let talk = Talk {
+            tell: &|step| tell(t.at, step),
+            again: &|| take(t.at),
+            leave: &|| left.iter().any(|o| wanted(o.at) || !blocks_update(&o.row, &o.offer)),
+        };
+        let how = match (free, t.asked) {
+            (None, _) => How::Close(&talk),
+            (_, true) => How::Reopen,
+            _ => How::Plain,
+        };
+        let result = update(&t.row, &t.offer, how, cancel, &mut |p| {
+            tell(t.at, match p {
                 portable::TransferProgress::Downloading { done, total } => Step::Downloading(done, total),
                 _ => Step::Applying,
             })
         });
-        tell(i, match result {
-            Ok(_) => Step::Done,
+        let step = match result {
+            Ok(later) => Step::Done(later),
             Err(e) if was_cancelled(&e) => Step::Left,
-            // Opened again while the package was being fetched: nothing has changed, so wait for it.
-            Err(_) if blocks_update(&r) && validate(&r).is_ok() => {
-                left.push((i, r, offer));
-                Step::Waiting
-            }
-            Err(e) => Step::Failed(format!("{e:#}")),
-        });
+            Err(e) => match stays(&t.row, &t.offer, &e) {
+                Some(step) => {
+                    tell(t.at, step.clone());
+                    t.step = step;
+                    left.push(t);
+                    continue;
+                }
+                None => Step::Failed(format!("{e:#}")),
+            },
+        };
+        tell(t.at, step);
     }
 }
 
@@ -197,7 +329,8 @@ impl App {
         use Act::*;
         let Some(b) = self.batch.as_ref().filter(|b| b.running) else { return false };
         match act {
-            Launch(id) => b.jobs.iter().any(|j| j.row == id && !matches!(j.step, Step::Done | Step::Failed(_))),
+            Launch(id) if b.jobs.iter().any(|j| j.row == id && matches!(j.step, Step::Parts(_))) => false,
+            Launch(id) => b.jobs.iter().any(|j| j.row == id && !matches!(j.step, Step::Done(_) | Step::Failed(_))),
             Accept(_) | Install | Register | Adopt(_) | Forget(_) | SetChannel(_) | ManagerUpdate | Review(_)
             | UpdateAll | UpdateOne(_) | Confirm | SelfInstall | WebLinks | Reload => true,
             _ => false,
@@ -218,7 +351,7 @@ impl App {
             });
             let step = match supported {
                 Ok(()) => {
-                    tasks.push((jobs.len(), r.clone(), offer.clone()));
+                    tasks.push(Task { at: jobs.len(), row: r.clone(), offer: offer.clone(), asked: false, step: Step::Waiting });
                     Step::Queued
                 }
                 Err(e) => Step::Failed(e.to_string()),
@@ -234,17 +367,43 @@ impl App {
         }
         ensure!(!jobs.is_empty(), crate::language::msg(crate::language::Msg::ManagerNoVersionToSelect));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (update, proxy, stop) = (self.updater(), self.proxy.clone(), cancel.clone());
+        let asks = Arc::new(Asks::default());
+        let (update, proxy, stop, wanted) = (self.updater(), self.proxy.clone(), cancel.clone(), asks.clone());
         self.batch_seq += 1;
         let seq = self.batch_seq;
         std::thread::Builder::new().name("unpm-batch".into()).spawn(move || {
-            work(update, tasks, &stop, &|i, step| {
+            work(update, tasks, &wanted, &stop, &|i, step| {
                 let _ = proxy.send_event(Completion::Job(seq, i, step));
             });
             let _ = proxy.send_event(Completion::BatchEnd(seq));
         })?;
-        self.batch = Some(Batch { jobs, cancel, running: true });
+        self.guide = false;
+        self.batch = Some(Batch { jobs, cancel, asks, running: true });
         Ok(())
+    }
+    /// The app whose way out is being shown.
+    pub fn guided(&self) -> Option<&Job> {
+        let b = self.batch.as_ref().filter(|b| self.page == Page::Home && b.only_waiting())?;
+        b.focus(self.pick).filter(|j| match j.step {
+            Step::Still(_) => true,
+            Step::Waiting => self.guide && j.app(),
+            _ => false,
+        })
+    }
+    /// A step of the batch arrived. Returns whether anything is different now.
+    pub fn job_step(&mut self, i: usize, step: Step) -> bool {
+        let Some(b) = &mut self.batch else { return false };
+        let Some(j) = b.jobs.get_mut(i).filter(|j| j.step != step) else { return false };
+        j.step = step;
+        if j.step.waits() {
+            self.guide_from = Instant::now();
+        }
+        // While everything waits, the page is about an app that needs the user.
+        let row = b.only_waiting().then(|| b.focus(self.pick).map(|j| j.row)).flatten();
+        if let Some(id) = row.filter(|id| self.pick != Pick::App(*id)) {
+            let _ = self.choose_pick(Pick::App(id));
+        }
+        true
     }
     pub fn end_batch(&mut self) {
         let Some(b) = &mut self.batch else { return };
@@ -255,13 +414,13 @@ impl App {
             .filter_map(|j| {
                 use crate::language::{Msg, format};
                 match &j.step {
-                    Step::Done => Some(format(if j.to < j.from { Msg::PageLogReturned } else { Msg::HomeLogDone }, &[("name", &j.name), ("version", &j.to.to_string())])),
+                    Step::Done(_) => Some(format(if j.to < j.from { Msg::PageLogReturned } else { Msg::HomeLogDone }, &[("name", &j.name), ("version", &j.to.to_string())])),
                     Step::Failed(e) => Some(format(Msg::HomeLogFailed, &[("name", &j.name), ("error", e)])),
                     _ => None,
                 }
             })
             .collect();
-        let done: Vec<u32> = b.jobs.iter().filter(|j| j.step == Step::Done).map(|j| j.row).collect();
+        let done: Vec<u32> = b.jobs.iter().filter(|j| j.step.done()).map(|j| j.row).collect();
         if b.jobs.iter().all(|j| j.step == Step::Left) {
             self.batch = None;
         }
@@ -283,9 +442,27 @@ impl App {
         };
         let say = |title: String, sub: String| Heading { title, sub };
         if let Some(b) = &self.batch {
-            let done = b.count(|s| *s == Step::Done);
+            let done = b.count(Step::done);
+            if let Some(j) = b.jobs.iter().find(|j| b.running && j.step == Step::Closing) {
+                return say(format(Msg::CloseClosing, &[("name", &j.name)]), msg(Msg::CloseClosingSub).into());
+            }
+            if let Some(j) = b.focus(self.pick).filter(|j| b.only_waiting() && j.app()) {
+                let name = [("name", j.name.as_str())];
+                let n = b.closable().count();
+                return match &j.step {
+                    Step::Asking => say(format(Msg::CloseAsking, &name), format(Msg::CloseAskingSub, &name)),
+                    Step::Still(_) => say(format(Msg::CloseStill, &name), msg(Msg::CloseStillSub).into()),
+                    Step::Parts(p) if !p.by.is_empty() => {
+                        let by = list(&p.by);
+                        say(format(Msg::CloseUsed, &[("by", &by)]), format(Msg::CloseUsedSub, &[("name", &j.name), ("by", &by)]))
+                    }
+                    Step::Parts(_) => say(format(Msg::CloseParts, &name), msg(Msg::ClosePartsSub).into()),
+                    _ if n > 1 => say(format(Msg::CloseOpenMany, &[("count", &n.to_string())]), msg(Msg::CloseOpenSub).into()),
+                    _ => say(format(Msg::CloseOpen, &name), msg(Msg::CloseOpenSub).into()),
+                };
+            }
             if b.only_waiting() {
-                let names: Vec<_> = b.jobs.iter().filter(|j| j.step == Step::Waiting).map(|j| j.name.as_str()).collect();
+                let names: Vec<_> = b.jobs.iter().filter(|j| j.step.waits()).map(|j| j.name.as_str()).collect();
                 return say(msg(Msg::HomeWaiting).into(), format(Msg::HomeWaitingSub, &[("name", &names.join(", "))]));
             }
             let back = b.jobs.iter().all(|j| j.to < j.from);
@@ -300,7 +477,13 @@ impl App {
             }
             let rest = b.jobs.len() - done;
             return match (done, rest) {
-                (_, 0) => say(count(Msg::HomeUpdated, done), msg(Msg::HomeUpdatedSub).into()),
+                (_, 0) => {
+                    let mut later: Vec<_> = b.jobs.iter().filter_map(|j| if let Step::Done(l) = &j.step { Some(l.clone()) } else { None }).flatten().collect();
+                    later.sort();
+                    later.dedup();
+                    let sub = if later.is_empty() { msg(Msg::HomeUpdatedSub).into() } else { format(Msg::CloseLater, &[("by", &list(&later))]) };
+                    say(count(Msg::HomeUpdated, done), sub)
+                }
                 (0, _) => say(count(Msg::HomeRemain, rest), msg(Msg::HomeRemainSub).into()),
                 _ => say(count(Msg::HomeUpdated, done), format!("{} {}", count(Msg::HomeRemain, rest), msg(Msg::HomeRemainSub))),
             };
@@ -340,12 +523,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_press_closes_apps_that_can_be_asked_and_no_others() {
+        let job = |row, product: &str, step| Job { row, product: product.into(), name: "A".into(), from: semver::Version::new(1, 0, 0), to: semver::Version::new(2, 0, 0), step };
+        let jobs = vec![
+            job(1, "un-agent-link", Step::Waiting),
+            job(2, "a", Step::Still(false)),
+            job(3, "b", Step::Waiting),
+            job(4, "c", Step::Waiting),
+            job(5, "d", Step::Done(vec![])),
+        ];
+        let b = Batch { jobs, cancel: Default::default(), asks: Default::default(), running: true };
+        assert_eq!(b.closable().map(|j| j.row).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(b.focus(Pick::App(4)).unwrap().row, 4);
+        assert_eq!(b.focus(Pick::App(5)).unwrap().row, 2, "a service is not the first choice");
+        b.ask(|j| j.row >= 4);
+        assert_eq!(b.asks.lock().unwrap().iter().copied().collect::<Vec<_>>(), [3], "only what waits is asked");
+    }
+
+    #[test]
     fn the_window_stays_only_while_files_move() {
         let job = |step| Job { row: 1, product: "a".into(), name: "A".into(), from: semver::Version::new(1, 0, 0), to: semver::Version::new(2, 0, 0), step };
-        let mut b = Batch { jobs: vec![job(Step::Done), job(Step::Waiting)], cancel: Default::default(), running: true };
+        let mut b = Batch { jobs: vec![job(Step::Done(vec![])), job(Step::Waiting)], cancel: Default::default(), asks: Default::default(), running: true };
         assert!(b.only_waiting() && !b.busy());
         b.jobs[1].step = Step::Applying;
         assert!(b.busy() && !b.only_waiting());
+        b.jobs[1].step = Step::Closing;
+        assert!(b.busy(), "a request cannot be taken back");
         b.running = false;
         assert!(!b.busy());
     }

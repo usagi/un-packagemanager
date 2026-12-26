@@ -225,13 +225,20 @@ impl App {
         let mut surface = self.surface.take().unwrap();
         surface.resize(bw, bh).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut buf = surface.buffer_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-        buf.fill(BG);
         self.ipc_blocked.store(
             self.busy || self.pending.is_some() || self.first_run_prompt.is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        paint::draw(self, &mut buf, size.width as usize);
-        buf.present().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let same = buf.age() == 1;
+        let part = paint::draw(self, &mut buf, size.width as usize, same).and_then(|[x, y, w, h]| {
+            let [w, h] = [w, h].map(|n| std::num::NonZeroU32::new(n as u32));
+            Some(softbuffer::Rect { x: x as u32, y: y as u32, width: w?, height: h? })
+        });
+        match part {
+            Some(part) => buf.present_with_damage(&[part]),
+            None => buf.present(),
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some((x, y, h)) = self.caret {
             self.ime.place(&w, x, y, h);
         }
@@ -268,6 +275,9 @@ impl ApplicationHandler<Completion> for App {
         w.request_redraw()
     }
     fn user_event(&mut self, el: &ActiveEventLoop, msg: Completion) {
+        if !matches!(msg, Completion::Job(..)) {
+            self.guide_still = None;
+        }
         let msg = match msg {
             Completion::Wake => {
                 if let Some(w) = self.win.clone() {
@@ -389,12 +399,12 @@ impl ApplicationHandler<Completion> for App {
             }
             Completion::Job(seq, i, step) => {
                 if seq == self.batch_seq {
-                    let job = self.batch.as_mut().and_then(|b| b.jobs.get_mut(i));
-                    let done = job.and_then(|j| {
-                        let done = step == home::Step::Done;
-                        j.step = step;
-                        done.then_some(j.row)
-                    });
+                    let done = step.done();
+                    if !self.job_step(i, step) {
+                        return; // the same report while waiting
+                    }
+                    self.guide_still = None;
+                    let done = self.batch.as_ref().filter(|_| done).map(|b| b.jobs[i].row);
                     if let Some(id) = done
                         && let Ok(entries) = self.registrations()
                         && let Some(entry) = entries.into_iter().find(|e| e.id == id)
@@ -548,6 +558,25 @@ impl ApplicationHandler<Completion> for App {
         self.regions.clear();
         self.win.as_ref().unwrap().request_redraw();
     }
+    /// Keeps the moving picture going, and nothing else.
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        use winit::event_loop::ControlFlow;
+        let Some(w) = self.win.as_ref().filter(|w| self.guided().is_some() && w.is_minimized() != Some(true)) else {
+            return el.set_control_flow(ControlFlow::Wait);
+        };
+        if !motion_allowed() {
+            return el.set_control_flow(ControlFlow::Wait);
+        }
+        // Drawing wakes this up again, so the pace is kept here and not by the wait alone.
+        let now = std::time::Instant::now();
+        if now >= self.guide_next {
+            self.guide_next = now + std::time::Duration::from_millis(33);
+            if self.guide_frame != Some(guide::frame(self.guide_from.elapsed().as_secs_f32())) {
+                w.request_redraw();
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(self.guide_next));
+    }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: E) {
         let w = self.win.as_ref().unwrap().clone();
         match e {
@@ -688,6 +717,7 @@ impl ApplicationHandler<Completion> for App {
             self.ime.reset();
         }
         w.set_ime_allowed(typing);
+        self.guide_still = None;
         w.request_redraw()
     }
 }

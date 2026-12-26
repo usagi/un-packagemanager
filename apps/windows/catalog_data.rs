@@ -106,7 +106,22 @@ pub struct Product {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", rename = "extensions")]
     pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
-#[derive(Clone, Deserialize, Serialize, Debug)]
+/// A program or library that other apps start or load by themselves.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub struct Shared {
+    #[serde(skip_deserializing, default)]
+    pub file: String,
+    /// The copy that is running may go on beside a newer version of the app.
+    #[serde(default)]
+    pub keep_running: bool,
+    /// What it is to the user, such as "MCP server".
+    #[serde(default)]
+    pub what: Option<Text>,
+}
+const SHARED: &str = "used-by-others";
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Text {
     pub ja: String,
@@ -216,6 +231,36 @@ fn service_launch_is_product_scoped() {
 }
 
 #[test]
+fn files_used_by_others_are_declared_in_an_extension() {
+    let doc = |more: &str| {
+        format!(
+            r#"schema = 4
+id = "a-demo"
+name = "Demo"
+summary = {{ ja = "あ", en = "a" }}
+description = {{ ja = "あ", en = "a" }}
+[platform.windows-x86_64]
+package-schema = 2
+directory = "Demo"
+executable = "demo.exe"
+files = ["demo.exe", "demo-cli.exe", "LICENSE"]
+{more}"#
+        )
+    };
+    let parse = |more: &str| Product::parse(doc(more).as_bytes());
+    assert!(parse("").unwrap().shared().unwrap().is_empty());
+    let one = parse("[extensions.used-by-others.\"demo-cli.exe\"]\nkeep-running = true\nwhat = { ja = \"部品\", en = \"part\" }\n").unwrap();
+    let [s] = &one.shared().unwrap()[..] else { panic!() };
+    assert!(s.file == "demo-cli.exe" && s.keep_running && s.what.as_ref().unwrap().en == "part");
+    // Nothing is replaced under a running program unless the app says so.
+    assert!(!parse("[extensions.used-by-others.\"demo-cli.exe\"]\n").unwrap().shared().unwrap()[0].keep_running);
+    for bad in ["demo.exe", "LICENSE", "other.exe", "un-packagemanager.exe"] {
+        assert!(parse(&format!("[extensions.used-by-others.\"{bad}\"]\nkeep-running = true\n")).is_err(), "{bad}");
+    }
+    assert!(parse("[extensions.used-by-others.\"demo-cli.exe\"]\nkeep-running = \"yes\"\n").is_err());
+}
+
+#[test]
 fn extensions_min_unpm_validation() {
     let base = r#"
 schema = 4
@@ -306,8 +351,24 @@ impl Product {
             .and_then(|s| semver::Version::parse(s).ok())
             .filter(|v| v.build.is_empty())
     }
+    /// The files the app says others use. Older versions of UNPM ignore this.
+    pub fn shared(&self) -> Result<Vec<Shared>> {
+        let Some(table) = self.extensions.get(SHARED) else { return Ok(vec![]) };
+        let table: std::collections::BTreeMap<String, Shared> =
+            serde_json::from_value(table.clone()).with_context(|| format!("invalid extensions.{SHARED}"))?;
+        Ok(table.into_iter().map(|(file, s)| Shared { file, ..s }).collect())
+    }
     pub fn validate(&self) -> Result<()> {
         let p = self;
+        for s in p.shared()? {
+            let known = p.platform.windows.as_ref().is_some_and(|w| w.files.contains(&s.file) && w.executable != s.file);
+            ensure!(
+                known && (s.file.ends_with(".exe") || s.file.ends_with(".dll")),
+                "extensions.{SHARED}: '{}' must be an .exe or .dll in the Windows files, and not the app itself",
+                s.file
+            );
+            ensure!(s.what.is_none_or(|t| t.valid(40)), "extensions.{SHARED}: invalid 'what' for '{}'", s.file);
+        }
         if let Some(val) = p.extensions.get("min-unpm") {
             let s = val
                 .as_str()

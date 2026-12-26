@@ -284,6 +284,13 @@ impl Offer {
     pub fn repo(&self) -> &str {
         &self.policy.repo
     }
+    /// Whether `name` may be moved aside while another app runs it. The app promises this for
+    /// a newer version beside a running older part, and never the other way round.
+    pub fn may_keep(&self, current: &Manifest, name: &str) -> bool {
+        self.version > current.version
+            && current.executable().is_ok_and(|exe| exe != name)
+            && self.policy.shared.iter().any(|s| s.keep_running && s.file == name)
+    }
     pub fn megabytes(&self) -> f64 {
         self.size as f64 / 1048576.0
     }
@@ -776,6 +783,28 @@ pub(crate) fn move_new(_src: &Path, _dst: &Path) -> Result<()> {
 pub(crate) mod recovery;
 pub use recovery::discover as recover_all;
 
+/// Whether a file can be renamed now. Windows allows it for a program that is running.
+pub fn movable(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        return File::options().access_mode(DELETE).open(path).map(drop);
+    }
+    #[cfg(not(windows))]
+    File::options().write(true).open(path).map(drop)
+}
+
+/// Remove parts of earlier versions that nothing runs any more.
+pub fn tidy(root: &Path) {
+    if recovery::has_stale_cleanup(root)
+        && !root.join(PENDING).exists()
+        && let Ok(_guard) = lock(root)
+    {
+        recovery::sweep_stale_cleanup(root);
+    }
+}
+
 fn recover_locked(root: &Path) -> Result<()> {
     recovery::finish(root)?;
     recovery::sweep_stale_cleanup(root);
@@ -870,7 +899,7 @@ pub fn apply_with_shutdown_progress(
     );
     // A game may hold either NPClient DLL independently of the app.
     let clients = ["NPClient.dll", "NPClient64.dll"];
-    let check_write = |name: &str| -> Result<()> {
+    let check = |name: &str, last: bool| -> Result<()> {
         let Some(target) = member_file(root, name)? else {
             // Newly added file in incoming release: verify parent directory is writable.
             ensure!(
@@ -879,10 +908,9 @@ pub fn apply_with_shutdown_progress(
             );
             return Ok(());
         };
-        File::options()
-            .write(true)
-            .open(&target)
-            .map_err(|err| {
+        // A part that others keep running is moved aside, which needs less than writing to it.
+        let opened = if last && offer.may_keep(expected, name) { movable(&target) } else { File::options().write(true).open(&target).map(drop) };
+        opened.map_err(|err| {
                 let message = if clients.contains(&name) {
                     crate::language::format(
                         crate::language::Msg::GameBusy,
@@ -899,7 +927,7 @@ pub fn apply_with_shutdown_progress(
         Ok(())
     };
     for name in clients.into_iter().filter(|_| vet) {
-        check_write(name)?;
+        check(name, false)?;
     }
     // F-03: fail closed BEFORE shutdown/backup if any newly added file collides with an existing file.
     for name in next.files.keys() {
@@ -934,7 +962,7 @@ pub fn apply_with_shutdown_progress(
         check_names.remove(MANAGER);
     }
     for name in check_names {
-        check_write(name)?;
+        check(name, true)?;
     }
     recovery::run(root, expected.files.clone(), &next, staging, |_| Ok(()))
 }
@@ -1006,6 +1034,7 @@ fn schema3_manifest_supports_min_unpm_executable_and_first_run() {
         repo: "usagi/demo".into(),
         executable: "old-demo.exe".into(),
         files: vec!["old-demo.exe".into()],
+        shared: vec![],
     };
     let mut files = BTreeMap::new();
     files.insert("new-demo.exe".into(), "1".repeat(64));

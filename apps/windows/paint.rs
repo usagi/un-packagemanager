@@ -8,6 +8,8 @@ fn draw_focus(a: Act) -> bool {
 }
 
 include!("sheet.rs");
+#[path = "guide.rs"]
+pub mod guide;
 #[path = "home_paint.rs"]
 mod home_paint;
 #[path = "pages_paint.rs"]
@@ -79,10 +81,20 @@ impl Sheet<'_> {
     }
 }
 
-pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
+/// Returns the only part that changed, as left, top, width and height in pixels, when it is less than the page.
+/// `same` says that `buf` still holds what was drawn last.
+pub fn draw(app: &mut App, buf: &mut [u32], stride: usize, same: bool) -> Option<[usize; 4]> {
     let mut fonts = app.fonts.take().unwrap();
     app.caret = None;
     let (w, h) = (app.win_w, app.win_h);
+    let buf_rows = buf.len() / stride.max(1);
+    let kept = app.guide_still.take().filter(|s| {
+        let now = guide::frame(app.guide_from.elapsed().as_secs_f32());
+        s.pixels.len() == buf.len() && s.stride == stride && s.phase == now.phase && app.guided().is_some()
+    });
+    if kept.is_none() {
+        buf.fill(BG);
+    }
     let mut p = Sheet {
         data: buf,
         stride,
@@ -97,6 +109,21 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         down: app.pressed,
     };
 
+    if let Some(still) = kept {
+        let f = guide::frame(app.guide_from.elapsed().as_secs_f32());
+        // The pointer's edge may reach a little past the picture.
+        let b = still.at;
+        let [l, t, r, d] = p.canvas(0).region(area(b.x + app.offset.0 - 4., b.y + app.offset.1 - 4., b.w + 8., b.h + 8.));
+        let (l, t, r, d) = if same { (l, t, r, d) } else { (0, 0, stride, buf_rows) };
+        for y in t..d {
+            p.data[y * stride + l..y * stride + r].copy_from_slice(&still.pixels[y * stride + l..y * stride + r]);
+        }
+        p.guide_moves(app, &still.product, still.at, guide::WHOLE, &f);
+        app.guide_frame = Some(f);
+        app.guide_still = Some(still);
+        app.fonts = Some(fonts);
+        return same.then_some([l, t, r - l, d - t]);
+    }
     if app.first_run_prompt.is_some() {
         p.backdrop(app, None, true);
         if let Some(fr) = &app.first_run_prompt
@@ -126,9 +153,15 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
         p.deferred(app, (w - 640.) * 0.5, 58., 640., true);
     }
 
+    if let (Some(mut still), Some(f)) = (app.guide_still.take(), app.guide_frame) {
+        still.pixels = p.data.to_vec();
+        p.guide_moves(app, &still.product, still.at, guide::WHOLE, &f);
+        app.guide_still = Some(still);
+    }
     if app.busy {
         p.buttons.retain(|(a, _)| *a == CancelTransfer);
     }
     app.regions = p.buttons;
     app.fonts = Some(fonts);
+    None
 }
