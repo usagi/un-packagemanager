@@ -33,8 +33,8 @@ unpm-build={path="../../crates/unpm-build"}
 sha2="0.10"
 hex="0.4"
 ureq={version="=3.5.2",default-features=false,features=["rustls"]}
-unuit={version="=2.0.0",default-features=false,features=["layout","input","widgets"]}
-unuit-ui={version="=4.0.0",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji","routing"]}
+unuit={version="=2.1.0",default-features=false,features=["layout","input","widgets"]}
+unuit-ui={version="=4.2.0",default-features=false,features=["system-fonts","i18n-toml","data","expressive","color-emoji","routing","controls"]}
 winit = { version = "=0.30.13", default-features = false, features = ["x11","rwh_06"] }
 softbuffer = { version = "=0.4.8", default-features = false, features = ["x11","x11-dlopen"] }
 serde_json = "1"

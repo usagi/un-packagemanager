@@ -26,6 +26,7 @@ use unuit::{Bounds, area};
 use unuit_ui::{
     Field, Mode,
     commands::{Catalog as CommandCatalog, Entry as CommandEntry, State as GateState},
+    controls,
     software::{FontArc, Fonts, PixelGrid},
     standard::{Prepared, Surface},
 };

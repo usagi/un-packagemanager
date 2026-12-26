@@ -1,3 +1,19 @@
+/// The standard keys of the UN apps, as far as this window uses them.
+const CONTROLS: controls::Controls = {
+    use controls::{Act::*, Edit::*};
+    controls::STANDARD.pick(&[
+        Find,
+        Commands,
+        Refresh,
+        Close,
+        Edit(SelectAll),
+        Edit(Copy),
+        Edit(Cut),
+        Edit(Paste),
+        Edit(Undo),
+        Edit(Redo),
+    ])
+};
 impl App {
     fn dispatch(&mut self, el: &ActiveEventLoop, a: Act) {
         if let Err(e) = self.activate(el, a) {
@@ -20,6 +36,13 @@ impl App {
         }
         if self.query.composing() {
             return;
+        }
+        let typing = if self.focus == Some(Act::Search) { controls::Typing::Field } else { controls::Typing::No };
+        let target = controls::key(&e.logical_key, e.physical_key, self.mods).and_then(|i| CONTROLS.key(i, e.repeat, typing));
+        match target {
+            Some(controls::Target::App(act)) => return self.standard(el, act),
+            Some(controls::Target::Field(edit)) => return self.edit_query(edit),
+            None => {}
         }
         if self.focus == Some(Act::Search) {
             let movement = match key {
@@ -44,28 +67,7 @@ impl App {
                     if let Some(m) = movement {
                         self.query.key(K::Move(m), self.mods.shift_key());
                     } else if self.mods.control_key() {
-                        match key {
-                            Key::Character("a" | "A") => {
-                                self.query.key(K::SelectAll, false);
-                            }
-                            Key::Character("v" | "V") => match clipboard_text() {
-                                Ok(t) if t.chars().count() <= 160 && !t.contains(['\r', '\n']) => {
-                                    let _ = self.query.insert(&t);
-                                }
-                                _ => {
-                                    self.record_notice(crate::language::msg(
-                                        crate::language::Msg::EventsPasteAShortSingleLineOf,
-                                    ))
-                                }
-                            },
-                            Key::Character("z" | "Z") => {
-                                self.query.undo();
-                            }
-                            Key::Character("y" | "Y") => {
-                                self.query.redo();
-                            }
-                            _ => {}
-                        }
+                        // No other shortcut is text.
                     } else if key == Key::Named(N::Backspace) {
                         self.query.key(K::Backspace, false);
                     } else if key == Key::Named(N::Delete) {
@@ -73,12 +75,7 @@ impl App {
                     } else if let Some(s) = e.text.filter(|t| !t.chars().any(char::is_control)) {
                         let _ = self.query.insert(&s);
                     }
-                    if self.query.value() != old {
-                        self.sync();
-                        self.sync_pick();
-                        self.notice.clear();
-                        self.pressed = None;
-                    }
+                    self.query_changed(&old);
                     return;
                 }
             }
@@ -96,25 +93,6 @@ impl App {
                     prev.map_or(0, |i| (i + 1) % n)
                 };
                 self.focus = Some(self.regions[i].0);
-            }
-            Key::Named(N::Escape) if !e.repeat => {
-                if self.first_run_prompt.is_some() {
-                    self.dispatch(el, Act::FirstRunDismiss)
-                } else if self.pending.is_some() {
-                    self.dispatch(el, Act::Cancel)
-                } else if self.photo.is_some() {
-                    self.dispatch(el, Act::Back)
-                } else if self.bundled.is_some()
-                    && (self.page == Page::Log || self.update_tab == UpdateTab::Versions)
-                {
-                    self.dispatch(el, Act::Home)
-                } else if self.page == Page::Update {
-                    self.dispatch(el, Act::Back)
-                } else if self.page != Page::Home {
-                    self.dispatch(el, Act::Home)
-                } else if !self.query.value().is_empty() {
-                    self.dispatch(el, Act::Clear)
-                }
             }
             Key::Named(N::Enter | N::Space) if !e.repeat => {
                 if let Some(a) = self
@@ -172,10 +150,84 @@ impl App {
             Key::Named(N::ArrowLeft | N::ArrowUp | N::ArrowRight | N::ArrowDown) => {
                 self.step(matches!(key, Key::Named(N::ArrowRight | N::ArrowDown)))
             }
-            Key::Character("f" | "F" | "k" | "K") if self.mods.control_key() && self.page == Page::Home => {
-                self.focus = Some(Act::Search)
+            _ => {}
+        }
+    }
+    /// What the standard keys do here.
+    fn standard(&mut self, el: &ActiveEventLoop, act: controls::Act) {
+        use controls::Act as A;
+        let front = self.first_run_prompt.is_some() || self.pending.is_some() || self.photo.is_some();
+        match act {
+            A::Close => self.close_front(el),
+            // There is only the list of apps to search, so both keys lead to it.
+            A::Find | A::Commands if !front && self.page == Page::Home => self.focus = Some(Act::Search),
+            // Only where the page has the same button, or shows what has arrived.
+            A::Refresh if !front && (self.page == Page::Home || self.regions.iter().any(|(a, _)| *a == Act::Reload)) => {
+                self.dispatch(el, Act::Reload)
             }
             _ => {}
+        }
+    }
+    fn close_front(&mut self, el: &ActiveEventLoop) {
+        if self.first_run_prompt.is_some() {
+            self.dispatch(el, Act::FirstRunDismiss)
+        } else if self.pending.is_some() {
+            self.dispatch(el, Act::Cancel)
+        } else if self.photo.is_some() {
+            self.dispatch(el, Act::Back)
+        } else if self.bundled.is_some()
+            && (self.page == Page::Log || self.update_tab == UpdateTab::Versions)
+        {
+            self.dispatch(el, Act::Home)
+        } else if self.page == Page::Update {
+            self.dispatch(el, Act::Back)
+        } else if self.page != Page::Home {
+            self.dispatch(el, Act::Home)
+        } else if !self.query.value().is_empty() {
+            self.dispatch(el, Act::Clear)
+        }
+    }
+    fn edit_query(&mut self, edit: controls::Edit) {
+        use controls::Edit;
+        use unuit_ui::Key as K;
+        let old = self.query.value().to_string();
+        match edit {
+            Edit::SelectAll => {
+                self.query.key(K::SelectAll, false);
+            }
+            Edit::Copy | Edit::Cut => {
+                let text = self.query.selected().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                if let Err(e) = self.copy_text(&text) {
+                    return self.record_notice(format!("{e:#}"));
+                }
+                if edit == Edit::Cut {
+                    self.query.key(K::Delete, false);
+                }
+            }
+            Edit::Paste => match clipboard_text() {
+                Ok(t) if t.chars().count() <= 160 && !t.contains(['\r', '\n']) => {
+                    let _ = self.query.insert(&t);
+                }
+                _ => self.record_notice(crate::language::msg(crate::language::Msg::EventsPasteAShortSingleLineOf)),
+            },
+            Edit::Undo => {
+                self.query.undo();
+            }
+            Edit::Redo => {
+                self.query.redo();
+            }
+        }
+        self.query_changed(&old);
+    }
+    fn query_changed(&mut self, old: &str) {
+        if self.query.value() != old {
+            self.sync();
+            self.sync_pick();
+            self.notice.clear();
+            self.pressed = None;
         }
     }
     /// Move the choice in the version list, over the installed one.

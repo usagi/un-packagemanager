@@ -1782,15 +1782,15 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "unuit"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e4506cacf5857d5ff4f7ff3ef9a10a23513aae6cb20e8223c5c99007d6d1a26"
+checksum = "9780a281d80a919427962577a500dcccc60af88689c0d1c430c520ed566e23f1"
 
 [[package]]
 name = "unuit-canvas"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e51292cce5fb61dc44879a1dff793fec827688bfde6b1a3303aa0eb1b350472"
+checksum = "7182102bd95d49561c70154ee0ffb883b22a0b9e3c2064a91263967924fd6a70"
 dependencies = [
  "ab_glyph_rasterizer",
  "png",
@@ -1811,9 +1811,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.0.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88e4203c1378c7ba7170391649f601832d558260da7813d71d0ffa9983e2f22c"
+checksum = "f31d5b63d61054baf78187d84be41abd31c655fe6bc4c6683860a4befff34097"
 dependencies = [
  "toml",
  "unuit",
