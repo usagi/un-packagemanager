@@ -40,6 +40,21 @@ fn check_updates_at_startup() -> io::Result<bool> {
 
 The probe makes no network requests and does not register the app. Launching (`bundled(PRODUCT, true)` or `notify_update(PRODUCT)`) hashes the manager binary and checks ownership/permissions (on GNU/Linux: regular file, owned by effective UID, not group/world writable, executable) against the manifest or per-user runtime/launcher record (`runtime-v1/active`, then `launcher.json`). `notify_update` never blocks on the network and stays silent (no window, no error dialog) when up to date, offline, set to manual channel, or within the 24-hour per-version cooldown.
 
+## Let UNPM close the app for an update
+
+An app that stays in the corner of the taskbar cannot be updated until it really ends. Call `on_close_request` once at startup (since 2.3.0). UNPM then shows "Close and update", and the app hears about it even without a visible window.
+
+```rust,ignore
+let proxy = event_loop.create_proxy();
+un_packagemanager::on_close_request(move || {
+    let _ = proxy.send_event(AppEvent::Quit); // the same path as your own Quit command
+})?;
+```
+
+- Quit for real, including helper processes. UNPM waits up to 15 seconds for the files to be free, then updates and starts the app again. It never ends the app by force.
+- If you ask about unsaved work first, or cannot quit now, call `decline_close()` when the question appears. The update continues once the app ends.
+- Without this call, UNPM can only close an app that has exactly one visible window.
+
 Keep the app running until asked to close. Save changes and release resources before exiting. UNPM handles update notification, confirmation and restart. Use [unpm-build](https://crates.io/crates/unpm-build) to package the app with the [separately distributed manager](https://github.com/usagi/un-packagemanager/releases/latest).
 
 ## 日本語
@@ -54,5 +69,14 @@ Keep the app running until asked to close. Save changes and release resources be
 - UNPM・`un-package.json`・検証済みランチャーがなければ `Ok(false)` を返します。この場合はメニューを非表示にします。管理情報の不備や権限・照合・起動の失敗は `Err` として利用者に伝えてください。
 
 起動時の `Ok(true)` は子プロセスの起動成功を示します。更新の通知・確認・再起動は UNPM が担当します。アプリは終了要求を待ち、変更を保存してリソースを解放し、終了してください。
+
+### 更新のためにアプリを閉じられるようにする
+
+タスクバーの隅に残るアプリは、本当に終わるまで更新できません。起動時に一度 `on_close_request` を呼んでおくと（2.3.0 以降）、UNPM の「閉じて更新」が、窓が見えていない時にも届きます。
+
+- 渡した関数は専用のスレッドで呼ばれます。イベントループへ伝えるだけにし、× ではなく、アプリ自身の「終了」と同じ道を通してください。子プロセスも終わらせます。
+- UNPM は、ファイルが空くまで最大 15 秒待ち、更新して開き直します。強制終了はしません。
+- 保存の確認を出す時や、いま終われない時は、その時点で `decline_close()` を呼びます。アプリが終われば、更新は続きます。
+- 呼んでいないアプリは、見えている窓が 1 つだけの時に限り、UNPM から閉じられます。
 
 配布には [UNPM 本体](https://github.com/usagi/un-packagemanager/releases/latest)を別途取得し、[unpm-build](https://crates.io/crates/unpm-build) で同梱します。

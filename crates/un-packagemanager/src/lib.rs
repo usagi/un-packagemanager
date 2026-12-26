@@ -1,5 +1,5 @@
 //! App-side bridge. Never searches PATH, starts an update silently, or changes cwd.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -94,6 +94,118 @@ pub fn notify_update(product: &str) -> io::Result<bool> {
         )?,
     }
     Ok(true)
+}
+
+/// Let UNPM close this app for an update the user has just agreed to, even while
+/// it has no visible window. Call it once at startup and keep the app running.
+///
+/// `quit` runs on its own thread, once per request, and should only pass the request
+/// on, for example to the event loop. Take the same path as the app's own Quit
+/// command, not the one of the window's close button, and end helper processes too.
+/// UNPM then replaces the files and starts the app again. It never ends the app by
+/// force. When the app asks about unsaved work or cannot quit, call [`decline_close`].
+///
+/// Does nothing on other systems, where an app is updated while it runs.
+/// Available since 2.3.0.
+pub fn on_close_request(quit: impl FnMut() + Send + 'static) -> io::Result<()> {
+    #[cfg(windows)]
+    return close::listen(quit);
+    #[cfg(not(windows))]
+    {
+        drop(quit);
+        Ok(())
+    }
+}
+
+/// Tell UNPM that this app stays open for now. Harmless when UNPM is not waiting,
+/// so it can be called whenever closing leads to a question. Available since 2.3.0.
+pub fn decline_close() -> io::Result<()> {
+    #[cfg(windows)]
+    close::decline()?;
+    Ok(())
+}
+
+/// Two named events, both limited to the session and to this process ID. Neither
+/// approves an update: the first is a request, the second only stops one.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod close {
+    use std::{
+        ffi::c_void,
+        io::{self, Error},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::null,
+    };
+    type Handle = *mut c_void;
+    const INFINITE: u32 = u32::MAX;
+    const EVENT_MODIFY_STATE: u32 = 2;
+    const FILE_NOT_FOUND: i32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(security: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+        fn SetEvent(event: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    }
+
+    fn name(kind: &str) -> Vec<u16> {
+        let name = format!(r"Local\UNPM.{kind}.v1.{}", std::process::id());
+        name.encode_utf16().chain([0]).collect()
+    }
+
+    pub fn listen(mut quit: impl FnMut() + Send + 'static) -> io::Result<()> {
+        // SAFETY: the name is NUL-terminated and live; a valid handle is owned once.
+        let event = unsafe {
+            let h = CreateEventW(null(), 0, 0, name("CloseToUpdate").as_ptr());
+            if h.is_null() {
+                return Err(Error::last_os_error());
+            }
+            OwnedHandle::from_raw_handle(h)
+        };
+        std::thread::Builder::new().name("unpm-close".into()).spawn(move || {
+            // SAFETY: the thread owns the event for as long as it waits.
+            while unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == 0 {
+                quit();
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn decline() -> io::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, name("CancelClose").as_ptr());
+            if h.is_null() {
+                let e = Error::last_os_error();
+                return if e.raw_os_error() == Some(FILE_NOT_FOUND) { Ok(()) } else { Err(e) };
+            }
+            let event = OwnedHandle::from_raw_handle(h);
+            if SetEvent(event.as_raw_handle()) == 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_arrives_each_time_and_a_refusal_needs_a_waiting_manager() {
+        use std::{sync::mpsc, time::Duration};
+        decline().unwrap();
+        let (tx, rx) = mpsc::channel();
+        listen(move || tx.send(()).unwrap()).unwrap();
+        // SAFETY: as above.
+        unsafe {
+            let ask = OwnedHandle::from_raw_handle(OpenEventW(EVENT_MODIFY_STATE, 0, name("CloseToUpdate").as_ptr()));
+            for _ in 0..2 {
+                assert_ne!(SetEvent(ask.as_raw_handle()), 0);
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let no = OwnedHandle::from_raw_handle(CreateEventW(null(), 1, 0, name("CancelClose").as_ptr()));
+            assert_ne!(WaitForSingleObject(no.as_raw_handle(), 0), 0);
+            decline().unwrap();
+            assert_eq!(WaitForSingleObject(no.as_raw_handle(), 0), 0);
+        }
+    }
 }
 
 fn spawn_manager(dir: &Path, manager: &Path, args: &[&str]) -> io::Result<()> {
