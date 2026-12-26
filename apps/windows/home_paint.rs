@@ -213,8 +213,11 @@ impl Sheet<'_> {
 
     pub(super) fn nav(&mut self, a: &mut App) {
         self.brand(MARGIN, 11., false);
-        let w = self.w;
-        let mut x = MARGIN + 176.;
+        // The running version, on the same baseline as the name beside it.
+        let (w, version) = (self.w, env!("CARGO_PKG_VERSION"));
+        let vw = self.width(version, 12., 0);
+        self.txt(MARGIN + 147., 26., vw + 4., 12., 0, DIM, version);
+        let mut x = MARGIN + 173. + vw;
         let tab = |s: &mut Self, act: Act, x: f32, t: &str, on: bool| {
             let tw = s.width(t, 15., 1);
             let b = area(x - 10., 12., tw + 20., 36.);
