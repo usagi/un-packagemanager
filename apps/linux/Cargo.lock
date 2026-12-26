@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "unpm-linux"
-version = "2.7.1"
+version = "2.7.2"
 dependencies = [
  "anyhow",
  "flate2",
