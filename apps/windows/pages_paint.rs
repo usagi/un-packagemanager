@@ -18,7 +18,8 @@ impl Sheet<'_> {
         let plan = Plan::bare(self.w, self.h);
         let Some(r) = a.row().cloned() else { return };
         let offer = a.candidate().cloned();
-        self.backdrop(a, Some(offer.is_some()), true);
+        let guided = home_paint::guided(a);
+        self.backdrop(a, guided.is_none().then_some(offer.is_some() || a.batch.is_some()), true);
         self.nav(a);
         let name = a.app_name(&r);
         let state = a.feed_state_for(&r.product);
@@ -37,10 +38,23 @@ impl Sheet<'_> {
                 _ => (Msg::HomeLooking, msg(Msg::HomeLookingSub).to_owned()),
             }
         };
-        self.title(msg(title), plan.small, plan.width);
+        let (title, sub) = match &a.batch {
+            Some(b) => {
+                let head = a.heading();
+                // There is only one app here, so nothing has to be counted.
+                let failed = b.jobs.iter().find(|j| matches!(j.step, home::Step::Failed(_)));
+                (failed.map_or(head.title, |j| home_paint::step_text(&j.step, "").0), head.sub)
+            }
+            None => (msg(title).to_owned(), sub),
+        };
+        self.title(&title, plan.small, plan.width);
         let (sub, ink) = if a.notice.is_empty() || a.busy || a.done { (sub, 0xc9c2de) } else { (a.notice.clone(), LILAC) };
         self.txt(MARGIN + 1., if plan.small { 100. } else { 120. }, plan.width, 14.5, 0, ink, &sub);
-        if let Some(o) = &offer {
+        if let Some(product) = &guided {
+            self.way_out(a, &plan, product);
+        } else if a.batch.is_some() {
+            self.gifts(a, &plan, &home_paint::gifts(a));
+        } else if let Some(o) = &offer {
             let gift = Gift {
                 row: r.id,
                 product: r.product.clone(),
@@ -53,8 +67,10 @@ impl Sheet<'_> {
         }
         let y = plan.act_y;
         let service = LaunchMode::for_product(&r.product) != LaunchMode::Application;
-        let launchable = !a.opened_by_app() && !service && r.problem.is_none();
-        if a.busy {
+        // It was opened again after the update.
+        let running = a.done && r.in_use && !UPDATES_WHILE_OPEN;
+        let launchable = !a.opened_by_app() && !service && !running && r.problem.is_none();
+        if a.busy || a.batch.is_some() {
             self.next_step(a, &plan);
         } else if let Some(o) = &offer {
             let label = accept_label(a, &r, o);
@@ -73,16 +89,34 @@ impl Sheet<'_> {
             }
         }
         let (x, w) = (plan.side_x, plan.side_w);
+        if let Some(j) = a.batch.as_ref().and_then(|b| b.jobs.first()) {
+            let y = self.about_head(a, &r, &home_paint::step_text(&j.step, &j.to.to_string()), x, 80., w);
+            let end = self.h - 22.;
+            if j.step.waits() || j.step == home::Step::Closing {
+                self.waiting_side(a, j, x, y, w, end);
+            } else if let home::Step::Failed(e) = &j.step {
+                let y = y + self.para(x, y, w, 14., 21., SOFT, msg(Msg::HomeFailedText), 3) + 8.;
+                self.para(x, y, w, 13.5, 21., PEACH, e, ((end - y) / 21.).max(0.) as usize);
+            } else if let Some(o) = &offer {
+                self.changes(o, o.version > r.version, x, y, w, end);
+            }
+            return;
+        }
         let foot = [(Back, msg(Msg::HomeClose), a.gate_state(Back)), (Reload, msg(Msg::HomeCheckAgain), a.gate_state(Reload))];
         let end = self.side_chips(x, self.h - 22., w, &foot);
         self.about(a, &r, offer.as_ref(), x, 80., w, end);
     }
 
+    /// The app's picture and name over one line. Returns where the next text goes.
+    fn about_head(&mut self, a: &App, r: &home::Row, line: &(String, u32), x: f32, y: f32, w: f32) -> f32 {
+        self.tile_icon(a, &r.product, x, y, 54., 255);
+        self.txt(x + 68., y + 2., w - 68., 19., 1, TEXT, &a.app_name(r));
+        self.txt(x + 68., y + 30., w - 68., 13.5, 0, line.1, &line.0);
+        y + 72.
+    }
     /// What one version means for this app, from `y` down to `end`.
     #[allow(clippy::too_many_arguments)]
     fn about(&mut self, a: &App, r: &home::Row, offer: Option<&Offer>, x: f32, y: f32, w: f32, end: f32) {
-        self.tile_icon(a, &r.product, x, y, 54., 255);
-        self.txt(x + 68., y + 2., w - 68., 19., 1, TEXT, &a.app_name(r));
         let line = match offer {
             Some(o) => {
                 let day = o.published_at.as_deref().map(home_paint::day).unwrap_or_default();
@@ -90,8 +124,7 @@ impl Sheet<'_> {
             }
             None => r.version.to_string(),
         };
-        self.txt(x + 68., y + 30., w - 68., 13.5, 0, 0xc9c2de, &line);
-        let y = y + 72.;
+        let y = self.about_head(a, r, &(line, 0xc9c2de), x, y, w);
         let Some(o) = offer else {
             let end = self.facts(x, end, w, &[(msg(Msg::HomePlace), display(&r.path))]);
             let (text, ink) = match &r.problem {
@@ -679,8 +712,6 @@ fn close_note(a: &App, r: &home::Row) -> Option<String> {
         return None;
     } else if UPDATES_WHILE_OPEN {
         Msg::PageReopenNote
-    } else if a.bundled.is_some() {
-        Msg::PageCloseFirst
     } else {
         Msg::CloseAskNote
     };

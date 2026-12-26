@@ -867,7 +867,6 @@ messages! {
     PageReturnTo => ("page.return_to", "Return to %{version}", "%{version} に戻す"),
     PageReturnRestart => ("page.return_restart", "Return to %{version} and reopen", "%{version} に戻して開き直す"),
     PageWillRestart => ("page.will_restart", "%{name} is closed, updated and opened again.", "%{name} をいったん閉じ、更新してから開き直します。"),
-    PageCloseFirst => ("page.close_first", "Close %{name} first.", "先に %{name} を閉じてください。"),
     PageReturning => ("page.returning", "Returning to the earlier version", "前の版に戻しています"),
     PageReturned => ("page.returned", "Returned to the earlier version", "前の版に戻りました"),
     PageReturnedSub => ("page.returned_sub", "To stay on it, choose \"Choose myself\" under Versions.", "このまま使うなら、「版を選ぶ」で「自分で選ぶ」にしておけます。"),

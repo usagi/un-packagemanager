@@ -1000,7 +1000,7 @@ impl App {
                     (self.page, self.update_tab) = self.notes_from;
                     self.shrink_font_scratch();
                 } else if self.bundled.is_some() {
-                    el.exit()
+                    self.leave(el)
                 } else {
                     self.manual = None;
                     self.page = Page::Home;
@@ -1287,13 +1287,43 @@ impl App {
                 self.picked = true;
             }
             Accept(id) if self.page == Page::Update && self.selected == Some(id) => {
-                self.accept_bundled(id)?;
+                if self.asks_to_close() {
+                    let offer = self.candidate().cloned().context(crate::language::msg(
+                        crate::language::Msg::ManagerNoVersionToSelect,
+                    ))?;
+                    self.start_batch(&[id], Some(offer))?;
+                    self.manual = None;
+                    self.done = false;
+                    self.notice.clear();
+                    self.pick = home::Pick::App(id);
+                } else {
+                    self.accept_bundled(id)?;
+                }
                 self.ack = false;
                 self.update_tab = UpdateTab::Overview;
             }
             _ => {}
         }
         Ok(())
+    }
+    /// In the window that comes with an app: whether the update asks before it closes the app.
+    /// An app that opened this window has agreed to that already.
+    fn asks_to_close(&self) -> bool {
+        !UPDATES_WHILE_OPEN
+            && !self.will_restart()
+            && self.row().is_some_and(|r| {
+                LaunchMode::for_product(&r.product) == LaunchMode::Application && (r.in_use || !self.opened_by_app())
+            })
+    }
+    /// Close the window, unless files are being fetched or replaced.
+    fn leave(&mut self, el: &ActiveEventLoop) {
+        if let Some(b) = &self.batch {
+            if b.busy() {
+                return self.record_notice(crate::language::msg(crate::language::Msg::HomeUpdatingSub));
+            }
+            b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        el.exit()
     }
     /// Open the first-run review after an install or update that declares actions.
     fn offer_first_run(&mut self, id: u32, is_update: bool) {

@@ -383,7 +383,8 @@ impl App {
     }
     /// The app whose way out is being shown.
     pub fn guided(&self) -> Option<&Job> {
-        let b = self.batch.as_ref().filter(|b| self.page == Page::Home && b.only_waiting())?;
+        let shown = self.page == Page::Home || self.bundled.is_some() && self.page == Page::Update && self.update_tab == UpdateTab::Overview;
+        let b = self.batch.as_ref().filter(|b| shown && b.only_waiting())?;
         b.focus(self.pick).filter(|j| match j.step {
             Step::Still(_) => true,
             Step::Waiting => self.guide && j.app(),
@@ -421,7 +422,10 @@ impl App {
             })
             .collect();
         let done: Vec<u32> = b.jobs.iter().filter(|j| j.step.done()).map(|j| j.row).collect();
-        if b.jobs.iter().all(|j| j.step == Step::Left) {
+        // The window of one app has its own page for this.
+        self.done = self.bundled.is_some() && done.len() == b.jobs.len();
+        let told = self.done && b.jobs.iter().all(|j| j.step == Step::Done(vec![]));
+        if told || b.jobs.iter().all(|j| j.step == Step::Left) {
             self.batch = None;
         }
         results.iter().for_each(|line| self.push_history(line));

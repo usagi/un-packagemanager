@@ -638,15 +638,7 @@ impl ApplicationHandler<Completion> for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: E) {
         let w = self.win.as_ref().unwrap().clone();
         match e {
-            E::CloseRequested if self.batch.as_ref().is_some_and(home::Batch::busy) => {
-                self.record_notice(language::msg(language::Msg::HomeUpdatingSub));
-            }
-            E::CloseRequested if !self.busy => {
-                if let Some(b) = &self.batch {
-                    b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                el.exit()
-            }
+            E::CloseRequested if !self.busy => self.leave(el),
             E::Resized(_) | E::ScaleFactorChanged { .. } => {
                 self.pressed = None;
                 self.regions.clear();

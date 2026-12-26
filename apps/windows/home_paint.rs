@@ -262,8 +262,7 @@ impl Sheet<'_> {
     pub(super) fn home(&mut self, a: &mut App) {
         let plan = Plan::new(self.w, self.h);
         let gifts = gifts(a);
-        let guided = a.guided().map(|j| (j.product.clone(), j.row));
-        a.guide_frame = (guided.is_some() && motion_allowed()).then(|| guide::frame(a.guide_from.elapsed().as_secs_f32()));
+        let guided = guided(a);
         self.backdrop(a, guided.is_none().then_some(!gifts.is_empty()), false);
         self.nav(a);
         let head = a.heading();
@@ -271,7 +270,7 @@ impl Sheet<'_> {
         let (sub, ink) = if a.notice.is_empty() { (head.sub, 0xc9c2de) } else { (a.notice.clone(), LILAC) };
         self.txt(MARGIN + 1., if plan.small { 100. } else { 120. }, plan.width, 14.5, 0, ink, &sub);
         match &guided {
-            Some((product, _)) => self.way_out(a, &plan, product),
+            Some(product) => self.way_out(a, &plan, product),
             None => self.gifts(a, &plan, &gifts),
         }
         self.next_step(a, &plan);
@@ -343,7 +342,7 @@ impl Sheet<'_> {
     }
 
     /// How to end an app that stays in the corner of the taskbar.
-    fn way_out(&mut self, a: &mut App, plan: &Plan, product: &str) {
+    pub(super) fn way_out(&mut self, a: &mut App, plan: &Plan, product: &str) {
         let (w, h) = (plan.width - 32., plan.act_y - plan.top - 14.);
         let Some(f) = a.guide_frame else {
             let [_, _, vw, vh] = guide::STILLS[0].1;
@@ -381,7 +380,7 @@ impl Sheet<'_> {
         y
     }
     /// The panel of an app that keeps its update waiting.
-    fn waiting_side(&mut self, a: &App, j: &home::Job, x: f32, y: f32, w: f32, bottom: f32) {
+    pub(super) fn waiting_side(&mut self, a: &App, j: &home::Job, x: f32, y: f32, w: f32, bottom: f32) {
         let guided = a.guided().is_some_and(|g| g.row == j.row);
         let mut acts = vec![];
         if j.step == Step::Waiting {
@@ -1005,7 +1004,13 @@ impl Sheet<'_> {
     }
 }
 
-fn gifts(a: &App) -> Vec<Gift> {
+/// The app whose way out is on the page, with the moment of the moving picture.
+pub(super) fn guided(a: &mut App) -> Option<String> {
+    let product = a.guided().map(|j| j.product.clone());
+    a.guide_frame = (product.is_some() && motion_allowed()).then(|| guide::frame(a.guide_from.elapsed().as_secs_f32()));
+    product
+}
+pub(super) fn gifts(a: &App) -> Vec<Gift> {
     if let Some(b) = &a.batch {
         return b
             .jobs
@@ -1044,7 +1049,7 @@ fn guide_line(i: usize, name: &str) -> String {
 fn later_of(job: Option<&home::Job>) -> bool {
     job.is_some_and(|j| matches!(&j.step, Step::Done(l) if !l.is_empty()))
 }
-fn step_text(step: &Step, to: &str) -> (String, u32) {
+pub(super) fn step_text(step: &Step, to: &str) -> (String, u32) {
     match step {
         Step::Queued => (msg(Msg::HomeStepQueued).into(), DIM),
         Step::Waiting => (msg(Msg::HomeStepWaiting).into(), PEACH),
