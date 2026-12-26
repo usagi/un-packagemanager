@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use un_packagemanager::catalog::{Entry as Listing, LaunchMode, PostProcess, PostProcessMode};
+use un_packagemanager::catalog::{Entry as Listing, LaunchMode, Media, PostProcess, PostProcessMode};
 use un_packagemanager::first_run::PreparedFirstRun;
 use un_packagemanager::post_process::PostProcessChoice;
 use un_packagemanager::store::Store;
@@ -49,6 +49,14 @@ use unpm_engine::feed::{FeedState, ProductFeed as EngineProductFeed, apply_produ
 use unpm_engine::sanitize::https_url_ok;
 fn open_https_url(url: &str) -> Result<()> {
     ensure!(https_url_ok(url), "invalid HTTPS URL");
+    if cfg!(feature = "rehearsal")
+        && let Some(file) = std::env::var_os("UNPM_TEST_URLS")
+    {
+        // A trial on a hidden desktop must not open the everyday browser.
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().create(true).append(true).open(file)?, "{url}")?;
+        return Ok(());
+    }
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SHOW_WINDOW_CMD};
     use windows::core::HSTRING;
     let op = HSTRING::from("open");

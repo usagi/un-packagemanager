@@ -57,6 +57,7 @@ enum Act {
     SelectVersion(usize),
     OpenUrlReleases,
     OpenUrlHomepage,
+    OpenUrlDownload,
     CancelTransfer,
     TogglePostProcess(u8),
     ToggleRemoveOption(u8),
@@ -70,7 +71,8 @@ enum Act {
     SelfInstall,
     WebLinks,
     Install,
-    Photo,
+    Photo(usize),
+    PhotoStep(bool),
     ManagerUpdate,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,7 +90,9 @@ enum Completion {
     Manager(u64, Result<Option<manager::Asset>, String>),
     Switched(Result<(), String>),
     Catalog(Result<Vec<Listing>, String>, bool),
-    Images(u64, String, media::Art, Option<String>),
+    /// One picture for the choice with this number.
+    Image(u64, usize, Result<media::Bitmap, String>),
+    Large(u64, usize, media::Bitmap),
     Icon(String, String, media::Bitmap),
     Job(u64, usize, home::Step),
     BatchEnd(u64),
@@ -138,7 +142,8 @@ struct App {
     notes_from: (Page, UpdateTab),
     progress: Option<portable::TransferProgress>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    photo: bool,
+    /// The picture that is shown large.
+    photo: Option<usize>,
     pick: home::Pick,
     /// The user chose something, so new arrivals no longer move the choice.
     picked: bool,
@@ -287,7 +292,7 @@ impl App {
             notes_from: (Page::Home, UpdateTab::Overview),
             progress: None,
             cancel_flag: None,
-            photo: false,
+            photo: None,
             pick: home::Pick::App(0),
             picked: false,
             found: vec![],
@@ -328,8 +333,7 @@ impl App {
     }
     fn focus_uri_product(&mut self, uri: &unpm_engine::ipc::UnpmUri) {
         let id = uri.product_id();
-        self.photo = false;
-        self.shrink_font_scratch();
+        self.close_photo();
         if id == manager::ID {
             self.page = Page::Settings;
         } else if let Some(pos) = self.shelf.entries.iter().position(|e| e.product.id == id) {
@@ -672,17 +676,7 @@ impl App {
                     )
                 }
             }
-            OpenUrlHomepage => {
-                if self
-                    .current()
-                    .and_then(|e| e.product.homepage.as_deref())
-                    .is_some_and(https_url_ok)
-                {
-                    GateState::Ready
-                } else {
-                    GateState::Disabled("".into())
-                }
-            }
+            OpenUrlHomepage | OpenUrlDownload if self.link(act).is_none() => GateState::Disabled("".into()),
             _ => GateState::Ready,
         }
     }
@@ -967,12 +961,9 @@ impl App {
                     open_https_url(&url)?;
                 }
             }
-            OpenUrlHomepage => {
-                if let Some(url) = self
-                    .current()
-                    .and_then(|e| e.product.homepage.as_deref())
-                {
-                    open_https_url(url)?;
+            OpenUrlHomepage | OpenUrlDownload => {
+                if let Some(url) = self.link(a) {
+                    open_https_url(&url)?;
                 }
             }
             Launch(id) if self.selected == Some(id) => {
@@ -1003,9 +994,8 @@ impl App {
                 self.done = false;
             }
             Back => {
-                if self.photo {
-                    self.photo = false;
-                    self.shrink_font_scratch();
+                if self.photo.is_some() {
+                    self.close_photo();
                 } else if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes {
                     (self.page, self.update_tab) = self.notes_from;
                     self.shrink_font_scratch();
@@ -1021,12 +1011,9 @@ impl App {
                     self.done = false
                 }
             }
-            Photo => {
-                self.photo = !self.photo;
-                if !self.photo {
-                    self.shrink_font_scratch();
-                }
-            }
+            Photo(_) if self.photo.is_some() => self.close_photo(),
+            Photo(i) => self.open_photo(i),
+            PhotoStep(next) => self.step_photo(next),
             Copy => {
                 let text = if self.page == Page::Log {
                     self.details_text()

@@ -102,7 +102,7 @@ impl App {
                     self.dispatch(el, Act::FirstRunDismiss)
                 } else if self.pending.is_some() {
                     self.dispatch(el, Act::Cancel)
-                } else if self.photo {
+                } else if self.photo.is_some() {
                     self.dispatch(el, Act::Back)
                 } else if self.bundled.is_some()
                     && (self.page == Page::Log || self.update_tab == UpdateTab::Versions)
@@ -128,7 +128,7 @@ impl App {
                 if self.page == Page::Update && self.update_tab == UpdateTab::ReleaseNotes
                     && self.first_run_prompt.is_none()
                     && self.pending.is_none()
-                    && !self.photo =>
+                    && self.photo.is_none() =>
             {
                 let step: isize = match key {
                     Key::Named(N::ArrowUp) => -1,
@@ -142,7 +142,7 @@ impl App {
                 if self.page == Page::Update && self.update_tab == UpdateTab::Versions
                     && self.first_run_prompt.is_none()
                     && self.pending.is_none()
-                    && !self.photo =>
+                    && self.photo.is_none() =>
             {
                 self.step_version(key == Key::Named(N::ArrowDown));
             }
@@ -161,9 +161,14 @@ impl App {
                     p.scroll.set(next);
                 }
             }
+            Key::Named(N::ArrowLeft | N::ArrowRight)
+                if self.photo.is_some() && self.first_run_prompt.is_none() && self.pending.is_none() =>
+            {
+                self.step_photo(key == Key::Named(N::ArrowRight))
+            }
             _ if self.first_run_prompt.is_some()
                 || self.pending.is_some()
-                || self.photo => {}
+                || self.photo.is_some() => {}
             Key::Named(N::ArrowLeft | N::ArrowUp | N::ArrowRight | N::ArrowDown) => {
                 self.step(matches!(key, Key::Named(N::ArrowRight | N::ArrowDown)))
             }
@@ -229,6 +234,7 @@ impl App {
             self.busy || self.pending.is_some() || self.first_run_prompt.is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.load_art();
         let same = buf.age() == 1;
         let part = paint::draw(self, &mut buf, size.width as usize, same).and_then(|[x, y, w, h]| {
             let [w, h] = [w, h].map(|n| std::num::NonZeroU32::new(n as u32));
@@ -323,7 +329,7 @@ impl ApplicationHandler<Completion> for App {
             Completion::Catalog(result, done) => {
                 self.shelf.loading = !done;
                 match result {
-                    Ok(list) if self.pending.is_none() && !self.photo && !self.busy => {
+                    Ok(list) if self.pending.is_none() && self.photo.is_none() && !self.busy => {
                         let current = self.catalog_id().to_owned();
                         self.product = list.iter().position(|e| e.product.id == current).unwrap_or(0);
                         self.shelf.entries = list;
@@ -343,9 +349,7 @@ impl ApplicationHandler<Completion> for App {
                         }
                         self.sync_pick();
                         self.load_icons();
-                        if self.on_new() {
-                            self.load_art();
-                        }
+                        self.retry_art();
                         if let Some(uri) = self.pending_open_uri.clone() {
                             let found = self
                                 .shelf
@@ -378,15 +382,17 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
-            Completion::Images(seq, id, art, error) => {
-                if seq == self.art_seq && id == self.catalog_id() {
-                    self.shelf.art.insert(id, art);
-                    if let Some(msg) = error {
-                        self.shelf.message = msg
-                    }
-                    if let Some(w) = &self.win {
-                        w.request_redraw()
-                    }
+            Completion::Image(seq, i, shot) => {
+                self.add_shot(seq, i, shot);
+                if let Some(w) = &self.win {
+                    w.request_redraw()
+                }
+                return;
+            }
+            Completion::Large(seq, i, large) => {
+                self.add_large(seq, i, large);
+                if let Some(w) = &self.win {
+                    w.request_redraw()
                 }
                 return;
             }
@@ -624,7 +630,7 @@ impl ApplicationHandler<Completion> for App {
             E::MouseWheel { delta, .. }
                 if !self.busy
                     && self.pending.is_none()
-                    && !self.photo
+                    && self.photo.is_none()
                     && !self.query.composing() =>
             {
                 let dy = match delta {
@@ -668,7 +674,7 @@ impl ApplicationHandler<Completion> for App {
                 if self.page != Page::Update
                     && !self.busy
                     && self.pending.is_none()
-                    && !self.photo =>
+                    && self.photo.is_none() =>
             {
                 if let Err(e) = self.reload() {
                     self.record_notice(format!("{e:#}"));

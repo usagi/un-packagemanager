@@ -2,7 +2,7 @@
 //! this file holds placements, packages and processes on this system.
 use crate::{
     backend::{self, LinuxSpec},
-    catalog_data::{Entry as Listing, LaunchMode, PostProcess, PostProcessMode, Product},
+    catalog_data::{Entry as Listing, LaunchMode, Media, PostProcess, PostProcessMode, Product},
     first_run::PreparedFirstRun,
     language,
     post_process::PostProcessChoice,

@@ -120,6 +120,13 @@ pub struct Shared {
     pub what: Option<Text>,
 }
 const SHARED: &str = "used-by-others";
+/// Pages for people. UNPM itself never downloads from them.
+#[derive(Clone, Default, Deserialize)]
+struct Links {
+    #[serde(default)]
+    download: Option<String>,
+}
+const LINKS: &str = "links";
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -136,7 +143,7 @@ pub struct Media {
     credit: String,
     license: String,
     usage: Vec<String>,
-    alt: Option<Text>,
+    pub alt: Option<Text>,
 }
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +265,13 @@ files = ["demo.exe", "demo-cli.exe", "LICENSE"]
         assert!(parse(&format!("[extensions.used-by-others.\"{bad}\"]\nkeep-running = true\n")).is_err(), "{bad}");
     }
     assert!(parse("[extensions.used-by-others.\"demo-cli.exe\"]\nkeep-running = \"yes\"\n").is_err());
+
+    assert_eq!(parse("").unwrap().download_page().unwrap(), None);
+    let page = |url: &str| parse(&format!("[extensions.links]\ndownload = {url}\n"));
+    assert_eq!(page("\"https://example.org/get\"").unwrap().download_page().unwrap().unwrap(), "https://example.org/get");
+    for bad in ["\"http://example.org/\"", "\"https://me@example.org/\"", "\"file:///c:/x\"", "\"\"", "1"] {
+        assert!(page(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -358,6 +372,12 @@ impl Product {
             serde_json::from_value(table.clone()).with_context(|| format!("invalid extensions.{SHARED}"))?;
         Ok(table.into_iter().map(|(file, s)| Shared { file, ..s }).collect())
     }
+    /// The page where people can download the app. Older versions of UNPM ignore this.
+    pub fn download_page(&self) -> Result<Option<String>> {
+        let Some(table) = self.extensions.get(LINKS) else { return Ok(None) };
+        let links: Links = serde_json::from_value(table.clone()).with_context(|| format!("invalid extensions.{LINKS}"))?;
+        Ok(links.download)
+    }
     pub fn validate(&self) -> Result<()> {
         let p = self;
         for s in p.shared()? {
@@ -368,6 +388,9 @@ impl Product {
                 s.file
             );
             ensure!(s.what.is_none_or(|t| t.valid(40)), "extensions.{SHARED}: invalid 'what' for '{}'", s.file);
+        }
+        if let Some(url) = p.download_page()? {
+            ensure!(unpm_engine::sanitize::https_url_ok(&url), "extensions.{LINKS}: invalid 'download'");
         }
         if let Some(val) = p.extensions.get("min-unpm") {
             let s = val

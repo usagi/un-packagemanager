@@ -23,7 +23,7 @@ Select a picture to enlarge it. The apps and version numbers shown are examples.
 
 [![Three apps with new versions waiting](manual/home-en.png)](manual/home-en.png)
 
-The center shows what has arrived. Choose an app at the bottom to see its changes and actions on the right. Select **Update only this** to update a single app. For an app that is open, select **Close and update**: UNPM closes it, updates it and opens it again.
+The center shows what has arrived. Choose an app at the bottom to see its changes and actions on the right. Select a picture of the app to see it large, and use the ← and → keys for the others. A small window shows fewer pictures, or none. The links under the name open the website (or GitHub) and the download page in your browser. Select **Update only this** to update a single app. For an app that is open, select **Close and update**: UNPM closes it, updates it and opens it again.
 
 **Versions**
 

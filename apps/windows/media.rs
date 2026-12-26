@@ -9,11 +9,69 @@ pub struct Bitmap {
     /// The size drawn last, so that redrawing does not shrink again.
     scaled: std::cell::RefCell<Option<([usize; 2], Vec<u8>)>>,
 }
-pub struct Art {
-    pub shot: Option<Bitmap>,
-    english: Option<Bitmap>,
+pub enum Shot {
+    Loading,
+    Ready(Bitmap),
+    Failed(String),
 }
-fn decode(bytes: &[u8], icon: bool) -> Result<Bitmap> {
+/// The pictures of the chosen product, small enough to stay in memory.
+pub struct Art {
+    id: String,
+    list: Vec<Media>,
+    pub shots: Vec<Shot>,
+    /// The picture that is shown large, in its own size.
+    large: Option<(usize, Bitmap)>,
+}
+impl Art {
+    fn is_for(&self, e: &Listing, list: &[&Media]) -> bool {
+        self.id == e.product.id && self.list.iter().map(|m| &m.sha256).eq(list.iter().map(|m| &m.sha256))
+    }
+    /// The best picture there is at the moment.
+    pub fn largest(&self, i: usize) -> Option<&Bitmap> {
+        match (&self.large, self.shots.get(i)) {
+            (Some((at, b)), _) if *at == i => Some(b),
+            (_, Some(Shot::Ready(b))) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn alt(&self, i: usize) -> &str {
+        let text = self.list.get(i).and_then(|m| m.alt.as_ref());
+        text.map_or("", |t| if language::japanese() { &t.ja } else { &t.en })
+    }
+    /// The pictures that can be shown large.
+    pub fn ready(&self) -> Vec<usize> {
+        (0..self.shots.len()).filter(|i| matches!(self.shots[*i], Shot::Ready(_))).collect()
+    }
+}
+/// The pictures to show in one language, in catalog order. An English picture stands in for the one
+/// with the same name, or for the one right before it.
+fn gallery(all: &[Media], japanese: bool) -> Vec<&Media> {
+    let role = |r: &str| all.iter().filter(|m| m.role == r).collect::<Vec<_>>();
+    let mut list = role("screenshot");
+    if list.is_empty() {
+        list = role("cover");
+    }
+    let english = |m: &Media| m.path.ends_with("-en.png");
+    let named = |m: &Media| {
+        let stem = m.path.trim_end_matches(".png");
+        format!("{}-en.png", stem.strip_suffix("-ja").unwrap_or(stem))
+    };
+    let base: Vec<usize> = (0..list.len()).filter(|i| !english(list[*i])).collect();
+    if base.is_empty() {
+        return list;
+    }
+    let pick = |i: usize| {
+        let by_name = list.iter().find(|m| m.path == named(list[i]));
+        let next = list.get(i + 1).filter(|m| english(m) && !base.iter().any(|b| named(list[*b]) == m.path));
+        *by_name.or(next).unwrap_or(&list[i])
+    };
+    base.iter().map(|i| if japanese { list[*i] } else { pick(*i) }).collect()
+}
+/// Icons are drawn small, pictures beside the text, and one picture at a time large.
+const ICON: usize = 360;
+const SMALL: usize = 760;
+const LARGE: usize = 1920;
+fn decode(bytes: &[u8], limit: usize) -> Result<Bitmap> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(
         png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
@@ -36,7 +94,6 @@ fn decode(bytes: &[u8], icon: bool) -> Result<Bitmap> {
     }
     let (mut w, mut h) = (info.width as usize, info.height as usize);
     // Reduce the retained image once on the worker, before rasterizing small icons.
-    let limit = if icon { 360 } else { 1920 };
     if w.max(h) > limit {
         let to = [w, h].map(|n| (n * limit / w.max(h)).max(1));
         data = shrink_rgba(&data, [w, h], to).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -45,6 +102,11 @@ fn decode(bytes: &[u8], icon: bool) -> Result<Bitmap> {
     data.truncate(w * h * 4);
     data.shrink_to_fit();
     Ok(Bitmap { w, h, data, scaled: Default::default() })
+}
+impl Bitmap {
+    pub fn size(&self) -> (f32, f32) {
+        (self.w as f32, self.h as f32)
+    }
 }
 /// Average the covered source pixels, so that small icons stay clean.
 pub fn fit(m: &Bitmap, px: usize, round: f32) -> Vec<u8> {
@@ -98,7 +160,7 @@ pub fn fit(m: &Bitmap, px: usize, round: f32) -> Vec<u8> {
 }
 pub struct Shelf {
     pub entries: Vec<Listing>,
-    pub art: HashMap<String, Art>,
+    pub art: Option<Art>,
     pub message: String,
     pub loading: bool,
     /// Icons of every listed product, with the digest they were loaded for.
@@ -110,7 +172,7 @@ impl Default for Shelf {
     fn default() -> Self {
         Self {
             entries: vec![],
-            art: HashMap::new(),
+            art: None,
             message: String::new(),
             loading: false,
             icons: HashMap::new(),
@@ -146,24 +208,38 @@ impl Shelf {
         }
         Some(cache.entry((id.to_owned(), px)).or_insert_with(|| fit(icon, px as usize, round).into()).clone())
     }
-    pub fn shot(&self, id: &str) -> Option<&Bitmap> {
-        let art = self.art.get(id)?;
-        if !language::japanese() && art.english.is_some() {
-            return art.english.as_ref();
-        }
-        art.shot.as_ref()
-    }
 }
 /// The icon of one product, for a window without the catalog.
 pub fn icon_of(base: &Path, id: &str) -> Option<Bitmap> {
     let store = Store::open(base).ok()?;
     let entry = store.cached().ok()?.into_iter().find(|e| e.product.id == id)?;
     let media = entry.product.media.iter().find(|m| m.role == "icon")?;
-    decode(&store.image(&entry, media).ok()?, true).ok()
+    decode(&store.image(&entry, media).ok()?, ICON).ok()
 }
 impl App {
     pub fn current(&self) -> Option<&Listing> {
         self.shelf.entries.get(self.product)
+    }
+    /// The catalog entry the side panel is about.
+    pub fn shown(&self) -> Option<&Listing> {
+        use home::Pick;
+        let id = match self.pick {
+            Pick::New(i) => return self.shelf.entries.get(i),
+            Pick::App(id) => &self.rows.iter().find(|r| r.id == id)?.product,
+            Pick::Found(i) => &self.found.get(i)?.id,
+        };
+        self.shelf.entries.iter().find(|e| e.product.id == *id)
+    }
+    /// The page of the product that a link opens.
+    pub fn link(&self, act: Act) -> Option<String> {
+        let e = self.shown()?;
+        let github = format!("https://github.com/{}", e.repo);
+        let url = match act {
+            Act::OpenUrlHomepage => e.product.homepage.clone().unwrap_or(github),
+            Act::OpenUrlDownload => e.product.download_page().ok()?.unwrap_or(github + "/releases"),
+            _ => return None,
+        };
+        https_url_ok(&url).then_some(url)
     }
     pub fn catalog_id(&self) -> &str {
         self.current().map_or("", |e| e.product.id.as_str())
@@ -173,16 +249,13 @@ impl App {
             return Ok(());
         }
         self.product = i % self.shelf.entries.len();
-        self.photo = false;
+        self.photo = None;
         // Typing in the search moves the choice too, and must go on.
         if self.focus != Some(Act::Search) {
             self.focus = None;
         }
         self.pressed = None;
         self.regions.clear();
-        if self.shelf.shot(self.catalog_id()).is_none() {
-            self.load_art();
-        }
         if self.feed_state_for(self.catalog_id()) == FeedState::Ready {
             self.feed_id = self.catalog_id().to_owned();
             return Ok(());
@@ -241,63 +314,116 @@ impl App {
             let Ok(store) = Store::open(&base) else { return };
             for (e, m) in wanted {
                 // A missing icon is drawn as a letter; the app itself is unaffected.
-                if let Ok(b) = store.image(&e, &m).and_then(|b| decode(&b, true)) {
+                if let Ok(b) = store.image(&e, &m).and_then(|b| decode(&b, ICON)) {
                     let _ = proxy.send_event(Completion::Icon(e.product.id.clone(), m.sha256.clone(), b));
                 }
             }
         });
     }
+    /// Get the pictures of the chosen product, once for each choice and language.
     pub fn load_art(&mut self) {
-        let Some(e) = self.current().cloned() else {
+        if self.page != Page::Home || self.bundled.is_some() {
             return;
-        };
-        let id = e.product.id.clone();
-        self.shelf.art.retain(|key, _| key == &id);
-
-        let proxy = self.proxy.clone();
-        let base = self.base.clone();
+        }
+        let Some(e) = self.shown() else { return };
+        let list = gallery(&e.product.media, language::japanese());
+        if self.shelf.art.as_ref().is_some_and(|a| a.is_for(e, &list)) {
+            return;
+        }
+        let (e, list) = (e.clone(), list.into_iter().cloned().collect::<Vec<_>>());
         self.art_seq += 1;
-        let seq = self.art_seq;
+        self.photo = None;
+        let shots = list.iter().map(|_| Shot::Loading).collect();
+        self.shelf.art = Some(Art { id: e.product.id.clone(), list: list.clone(), shots, large: None });
+        if list.is_empty() {
+            return;
+        }
+        let (base, proxy, seq) = (self.base.clone(), self.proxy.clone(), self.art_seq);
         std::thread::spawn(move || {
-            let Ok(store) = Store::open(&base) else {
-                return;
-            };
-            let mut error = None;
-            let mut get = |role: &str, english: bool| {
-                let m = e
-                    .product
-                    .media
-                    .iter()
-                    .find(|m| m.role == role && (!english || m.path.ends_with("-en.png")))?;
-                match store.image(&e, m).and_then(|b| decode(&b, role == "icon")) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        error = Some(crate::language::format(
-                            crate::language::Msg::ImageLoadError,
-                            &[("error", &e.to_string())],
-                        ));
-                        None
-                    }
+            for (i, m) in list.iter().enumerate() {
+                let shot = Store::open(&base).and_then(|s| s.image(&e, m)).and_then(|b| decode(&b, SMALL));
+                if proxy.send_event(Completion::Image(seq, i, shot.map_err(|e| format!("{e:#}")))).is_err() {
+                    return;
                 }
-            };
-            let art = Art {
-                shot: get("screenshot", false).or_else(|| get("cover", false)),
-                english: get("screenshot", true).or_else(|| get("cover", true)),
-            };
-            let _ = proxy.send_event(Completion::Images(seq, id, art, error));
+            }
         });
     }
+    /// Show one picture large. The small one stands in until the whole one is read.
+    pub fn open_photo(&mut self, i: usize) {
+        let Some(e) = self.shown().cloned() else { return };
+        let Some(art) = &mut self.shelf.art else { return };
+        match art.shots.get(i) {
+            Some(Shot::Ready(_)) => {}
+            Some(Shot::Failed(error)) => {
+                let text = language::format(language::Msg::ImageLoadError, &[("error", error)]);
+                return self.record_notice(text);
+            }
+            _ => return,
+        }
+        art.large = None;
+        self.photo = Some(i);
+        let m = art.list[i].clone();
+        let (base, proxy, seq) = (self.base.clone(), self.proxy.clone(), self.art_seq);
+        std::thread::spawn(move || {
+            // The small picture stays when the file is gone in the meantime.
+            if let Ok(b) = Store::open(&base).and_then(|s| s.image(&e, &m)).and_then(|b| decode(&b, LARGE)) {
+                let _ = proxy.send_event(Completion::Large(seq, i, b));
+            }
+        });
+    }
+    pub fn step_photo(&mut self, next: bool) {
+        let (Some(at), Some(art)) = (self.photo, &self.shelf.art) else { return };
+        let ready = art.ready();
+        let Some(k) = ready.iter().position(|i| *i == at) else { return };
+        let n = ready.len();
+        if n > 1 {
+            self.open_photo(ready[(k + if next { 1 } else { n - 1 }) % n]);
+        }
+    }
+    pub fn close_photo(&mut self) {
+        self.photo = None;
+        if let Some(art) = &mut self.shelf.art {
+            art.large = None;
+        }
+        self.shrink_font_scratch();
+    }
+    pub fn add_shot(&mut self, seq: u64, i: usize, shot: Result<Bitmap, String>) {
+        if let Err(error) = &shot {
+            let text = language::format(language::Msg::ImageLoadError, &[("error", error)]);
+            // Every choice of the app tries again; once in the log is enough.
+            if !self.history.contains(&text) {
+                self.push_history(&text);
+            }
+        }
+        if let Some(slot) = self.shelf.art.as_mut().filter(|_| seq == self.art_seq).and_then(|a| a.shots.get_mut(i)) {
+            *slot = shot.map_or_else(Shot::Failed, Shot::Ready);
+        }
+    }
+    pub fn add_large(&mut self, seq: u64, i: usize, large: Bitmap) {
+        if let Some(art) = self.shelf.art.as_mut().filter(|_| seq == self.art_seq && self.photo == Some(i)) {
+            art.large = Some((i, large));
+        }
+    }
+    /// Pictures that could not be read are asked for again.
+    pub fn retry_art(&mut self) {
+        if self.shelf.art.as_ref().is_some_and(|a| a.shots.iter().any(|s| matches!(s, Shot::Failed(_)))) {
+            self.shelf.art = None;
+        }
+    }
 }
-/// Draw a picture whole and centred in `b`.
-pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) {
-    let dpi = c.scale();
+/// Where a picture goes when it is drawn whole and centred in `b`.
+fn place(b: Bounds, m: &Bitmap, dpi: f32) -> (Bounds, [usize; 2]) {
     let factor = (b.w / m.w as f32).min(b.h / m.h as f32) * dpi;
     let [w, h] = [m.w, m.h].map(|n| (n as f32 * factor).round().max(1.) as usize);
     let at = |mid: f32, n: usize| (mid * dpi - n as f32 / 2.).round() / dpi;
-    let dst = Bounds { x: at(b.center().0, w), y: at(b.center().1, h), w: w as f32 / dpi, h: h as f32 / dpi };
+    (Bounds { x: at(b.center().0, w), y: at(b.center().1, h), w: w as f32 / dpi, h: h as f32 / dpi }, [w, h])
+}
+/// Draw a picture whole and centred in `b`. Returns where it is.
+pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) -> Bounds {
+    let (dst, [w, h]) = place(b, m, c.scale());
     if w >= m.w || h >= m.h {
         let _ = c.blit_rgba(&m.data, m.w, m.h, dst, 255);
-        return;
+        return dst;
     }
     let mut scaled = m.scaled.borrow_mut();
     if scaled.as_ref().is_none_or(|(size, _)| *size != [w, h]) {
@@ -305,5 +431,38 @@ pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) {
     }
     if let Some((_, data)) = &*scaled {
         let _ = c.blit_rgba(data, w, h, dst, 255);
+    }
+    dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pictures_follow_the_language() {
+        let list = |names: &[&str]| -> Vec<Media> {
+            let one = |n: &&str| {
+                let (role, path) = n.split_once(':').unwrap_or(("screenshot", n));
+                serde_json::json!({ "role": role, "path": path, "sha256": "", "credit": "", "license": "", "usage": [] })
+            };
+            serde_json::from_value(names.iter().map(one).collect()).unwrap()
+        };
+        let check = |names: &[&str], ja: &[&str], en: &[&str]| {
+            let all = list(names);
+            for (japanese, want) in [(true, ja), (false, en)] {
+                let got: Vec<_> = gallery(&all, japanese).into_iter().map(|m| m.path.as_str()).collect();
+                assert_eq!(got, want, "{names:?} {japanese}");
+            }
+        };
+        check(&["icon:i.png"], &[], &[]);
+        check(&["a.png", "b.png", "a-en.png", "b-en.png"], &["a.png", "b.png"], &["a-en.png", "b-en.png"]);
+        check(&["a-ja.png", "a-en.png", "b.png"], &["a-ja.png", "b.png"], &["a-en.png", "b.png"]);
+        // Only a picture right before an English one of another name is replaced by it.
+        check(&["a.png", "view-en.png", "b.png"], &["a.png", "b.png"], &["view-en.png", "b.png"]);
+        check(&["a.png", "b.png", "a-en.png"], &["a.png", "b.png"], &["a-en.png", "b.png"]);
+        check(&["a-en.png"], &["a-en.png"], &["a-en.png"]);
+        // A cover stands in where there are no screenshots.
+        check(&["cover:c.png", "a.png"], &["a.png"], &["a.png"]);
+        check(&["cover:c.png", "cover:c-en.png"], &["c.png"], &["c-en.png"]);
     }
 }

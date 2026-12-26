@@ -605,8 +605,9 @@ impl Sheet<'_> {
             s.tile_icon(a, id, x, y, 54., 255);
             s.txt(x + 68., y + 2., w - 68., 19., 1, TEXT, name);
             s.txt(x + 68., y + 30., w - 68., 13.5, 0, ink, line);
+            s.links(a, x + 68., y + 53., w - 68.);
         };
-        let y0 = y + 72.;
+        let y0 = y + if a.shown().is_some() { 88. } else { 72. };
         match a.pick {
             Pick::App(id) => {
                 let Some(r) = a.rows.iter().find(|r| r.id == id) else { return };
@@ -698,7 +699,10 @@ impl Sheet<'_> {
                         (_, true) => msg(Msg::HomeServiceText),
                         _ => summary(a, &r.product),
                     };
-                    self.para(x, y0, w, 14., 21., SOFT, text, lines(y0));
+                    let used = self.para(x, y0, w, 14., 21., SOFT, text, lines(y0));
+                    if !reload {
+                        self.pictures(a, x, y0 + used + 12., w, end - y0 - used - 22.);
+                    }
                 }
             }
             Pick::New(i) => {
@@ -715,9 +719,6 @@ impl Sheet<'_> {
                 let mut acts = vec![];
                 if !main {
                     acts.push((Act::Install, msg(Msg::HomeGet), a.gate_state(Act::Install)));
-                }
-                if a.gate_state(Act::OpenUrlHomepage) == GateState::Ready {
-                    acts.push((Act::OpenUrlHomepage, msg(Msg::HomeWebsite), GateState::Ready));
                 }
                 let mut end = bottom;
                 if !acts.is_empty() {
@@ -738,18 +739,16 @@ impl Sheet<'_> {
                 end -= 28.;
                 self.txt(x, end, w, 13., 1, DIM, msg(Msg::HomeReceive));
                 end -= 8.;
-                if let Some(o) = offer {
+                let used = self.para(x, y0, w, 14., 21., SOFT, summary(a, &p.id), 4);
+                // In a low window the pictures take the place of the size, which the next page shows.
+                let room = end - y0 - used - 22.;
+                let pictures = a.shelf.art.as_ref().is_some_and(|a| !a.shots.is_empty());
+                if let Some(o) = offer
+                    && (!pictures || room >= 100.)
+                {
                     end = self.facts(x, end, w, &[(msg(Msg::HomeSize), format!("{} MB", megabytes(o.megabytes())))]);
                 }
-                let used = self.para(x, y0, w, 14., 21., SOFT, summary(a, &p.id), 4);
-                let (sy, room) = (y0 + used + 12., end - y0 - used - 22.);
-                if room > 90.
-                    && let Some(m) = a.shelf.shot(&p.id)
-                {
-                    let b = self.area(x, sy, w, room.min(w * 0.62));
-                    media::image(&mut self.canvas(0), b, m);
-                    self.hit(Act::Photo, area(x, sy, w, room.min(w * 0.62)));
-                }
+                self.pictures(a, x, y0 + used + 12., w, end - y0 - used - 22.);
             }
             Pick::Found(i) => {
                 let Some(f) = a.found.get(i) else { return };
@@ -789,6 +788,108 @@ impl Sheet<'_> {
             self.dot(x + 4., ly + 10.5, 3., 0x8d7bbd);
             ly += self.para(x + 18., ly, w - 18., 14., 21., 0xeee7f5, &t, left.min(3)) + 5.;
         }
+    }
+    /// The pages of the product, as quiet links.
+    fn links(&mut self, a: &App, x: f32, y: f32, w: f32) {
+        let mut lx = x;
+        for act in [Act::OpenUrlHomepage, Act::OpenUrlDownload] {
+            let Some(url) = a.link(act) else { continue };
+            // A repository is not called a website.
+            let t = match act {
+                Act::OpenUrlDownload => msg(Msg::HomeDownload),
+                _ if url.starts_with("https://github.com/") => "GitHub",
+                _ => msg(Msg::HomeWebsite),
+            };
+            let tw = self.width(t, 13., 0) + 2.;
+            if lx + tw > x + w {
+                return;
+            }
+            let b = area(lx - 5., y - 3., tw + 10., 26.);
+            let ink = if self.hot(b) { TEXT } else { LILAC };
+            self.txt(lx, y, tw + 4., 13., 0, ink, t);
+            self.block(lx, y + 19., tw - 2., 1., 0., mix(BG, ink, 0.5));
+            self.hit(act, b);
+            lx += tw + 18.;
+        }
+    }
+    /// The pictures of the product: the first one large, the others below it.
+    fn pictures(&mut self, a: &App, x: f32, y: f32, w: f32, room: f32) {
+        let n = a.shelf.art.as_ref().map_or(0, |a| a.shots.len());
+        let cell = (w - 3. * 8.) / 4.;
+        if n == 0 || room < cell * 0.62 {
+            return;
+        }
+        let strip = if n > 1 { cell * 0.62 + 8. } else { 0. };
+        // In a low window a row of small ones says more than one that is hardly larger.
+        let first = room - strip >= 96.;
+        let mut sy = y;
+        if first {
+            let h = (room - strip).min(w * 0.62);
+            let used = self.picture(a, 0, area(x, y, w, h));
+            sy += used + 8.;
+        }
+        let from = usize::from(first);
+        for k in 0..(n - from).min(4) {
+            self.picture(a, from + k, area(x + k as f32 * (cell + 8.), sy, cell, cell * 0.62));
+        }
+        if n - from > 4 {
+            // The rest can be reached from any picture that is shown large.
+            let t = format!("+{}", n - from - 4);
+            let tw = self.width(&t, 12., 1) + 12.;
+            let b = area(x + w - tw, sy + cell * 0.62 - 20., tw, 20.);
+            self.shape(b, 5., BG, 0.);
+            self.center(b, 12., TEXT, &t);
+        }
+    }
+    /// One picture at the top of `b`. Returns the height used.
+    fn picture(&mut self, a: &App, i: usize, b: Bounds) -> f32 {
+        let Some(shot) = a.shelf.art.as_ref().and_then(|a| a.shots.get(i)) else { return 0. };
+        let media::Shot::Ready(m) = shot else {
+            self.shape(b, 6., CHIP, 0.);
+            self.shape(b, 6., LINE, 1.);
+            if matches!(shot, media::Shot::Failed(_)) {
+                self.center(area(b.x + 4., b.y, b.w - 8., b.h), 11., DIM, msg(Msg::HomeNoPicture));
+                self.hit(Act::Photo(i), b);
+            }
+            return b.h;
+        };
+        let size = m.size();
+        let h = b.h.min(b.w * size.1 / size.0);
+        let on = area(b.x, b.y, h * size.0 / size.1, h);
+        let to = self.area(on.x, on.y, on.w, on.h);
+        media::image(&mut self.canvas(0), to, m);
+        self.shape(on, 3., if self.hot(on) { LILAC } else { EDGE }, 1.);
+        self.hit(Act::Photo(i), on);
+        h
+    }
+    pub(super) fn photo(&mut self, a: &App, i: usize) {
+        let (w, h) = (self.w, self.h);
+        let Some(art) = &a.shelf.art else { return };
+        let ready = art.ready();
+        if let Some(m) = art.largest(i) {
+            let to = self.area(28., 20., w - 56., h - 106.);
+            let on = media::image(&mut self.canvas(0), to, m);
+            let (ox, oy) = self.off;
+            self.hit(Act::Photo(i), area(on.x - ox, on.y - oy, on.w, on.h));
+        }
+        let mut x = w - 28.;
+        let mut put = |s: &mut Self, act: Act, bw: f32, t: &str| {
+            x -= bw;
+            s.button(act, area(x, h - 62., bw, 44.), t, 0);
+            x -= 10.;
+        };
+        put(self, Act::Back, 150., msg(Msg::ViewCloseEsc));
+        let mut name = a.shown().map_or(String::new(), |e| e.product.name.clone());
+        if ready.len() > 1 {
+            put(self, Act::PhotoStep(true), 92., msg(Msg::PhotoNext));
+            put(self, Act::PhotoStep(false), 92., msg(Msg::PhotoPrevious));
+            let at = ready.iter().position(|k| *k == i).map_or(1, |k| k + 1);
+            name = format!("{name}    {at} / {}", ready.len());
+        }
+        let alt = art.alt(i);
+        let tw = x - 36.;
+        self.txt(28., h - if alt.is_empty() { 53. } else { 64. }, tw, 17., 1, TEXT, &name);
+        self.txt(28., h - 36., tw, 13.5, 0, SOFT, alt);
     }
     pub(super) fn segment(&mut self, act: Act, b: Bounds, t: &str, on: bool, ready: bool) {
         self.shape(b, 10., if on { 0x2b2547 } else { CHIP }, 0.);
