@@ -388,7 +388,9 @@ impl App {
         self.spawn_with_progress(ActionOrigin::Update, move |cancel, on_progress| {
             let closed = update_one(&base, &src, &r, &offer, origin, cancel, on_progress)?;
             Ok((
-                if closed {
+                if LaunchMode::for_product(&r.product) == LaunchMode::AgentLink {
+                    crate::language::msg(crate::language::Msg::HomeReloadText)
+                } else if closed {
                     crate::language::msg(crate::language::Msg::ManagerUpdatedLaunchRequested)
                 } else {
                     crate::language::msg(crate::language::Msg::ManagerUpdatedFilesVerified)

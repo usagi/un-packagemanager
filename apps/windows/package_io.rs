@@ -882,18 +882,19 @@ pub fn apply_with_shutdown_progress(
         File::options()
             .write(true)
             .open(&target)
-            .with_context(|| {
-                if clients.contains(&name) {
+            .map_err(|err| {
+                let message = if clients.contains(&name) {
                     crate::language::format(
                         crate::language::Msg::GameBusy,
                         &[("name", &name.to_string())],
                     )
                 } else {
                     crate::language::format(
-                        crate::language::Msg::AppBusy,
+                        busy_message(&expected.id, &err),
                         &[("name", &name.to_string())],
                     )
-                }
+                };
+                anyhow::Error::new(err).context(message)
             })?;
         Ok(())
     };
@@ -936,6 +937,32 @@ pub fn apply_with_shutdown_progress(
         check_write(name)?;
     }
     recovery::run(root, expected.files.clone(), &next, staging, |_| Ok(()))
+}
+
+fn busy_message(product: &str, error: &std::io::Error) -> crate::language::Msg {
+    use crate::{catalog::LaunchMode, language::Msg};
+    // Sharing violation or a file held by a mapped image.
+    if LaunchMode::for_product(product) == LaunchMode::AgentLink
+        && matches!(error.raw_os_error(), Some(32 | 1224))
+    {
+        Msg::AgentBusy
+    } else {
+        Msg::AppBusy
+    }
+}
+
+#[test]
+fn busy_advice_is_placement_specific() {
+    use crate::language::Msg;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("item.exe");
+    fs::write(&path, b"test").unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let _held = File::options().read(true).share_mode(0).open(&path).unwrap();
+    let error = File::options().write(true).open(&path).unwrap_err();
+    assert_eq!(busy_message("un-agent-link", &error), Msg::AgentBusy);
+    assert_eq!(busy_message("unvet", &error), Msg::AppBusy);
+    assert_eq!(busy_message("un-agent-link", &std::io::Error::from_raw_os_error(5)), Msg::AppBusy);
 }
 
 #[test]

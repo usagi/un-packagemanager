@@ -501,6 +501,10 @@ impl Sheet<'_> {
                     acts.push((Act::UpdateOne(id), msg(Msg::HomeUpdateThis), a.gate_state(Act::UpdateOne(id))));
                 }
                 let service = LaunchMode::for_product(&r.product) != LaunchMode::Application;
+                // Programs that were already connected keep running the version they started with.
+                let agent = LaunchMode::for_product(&r.product) == LaunchMode::AgentLink;
+                let reload = agent && settled;
+                let waiting = cfg!(windows) && agent && job.is_some_and(|j| j.step == Step::Waiting);
                 if !service {
                     acts.push((Act::Launch(id), msg(Msg::HomeLaunch), a.gate_state(Act::Launch(id))));
                 }
@@ -536,8 +540,9 @@ impl Sheet<'_> {
                         .to_owned(),
                     ));
                 }
-                // In a low window the changes matter more than the facts.
-                if offer.is_some() && end - rows.len() as f32 * 36. - y0 < 80. {
+                // In a low window the changes and the advice matter more than the facts.
+                let need = if reload || waiting || failed.is_some() { 168. } else { 80. };
+                if (offer.is_some() || reload || waiting || failed.is_some()) && end - rows.len() as f32 * 36. - y0 < need {
                     rows.clear();
                 }
                 let end = self.facts(x, end, w, &rows);
@@ -548,10 +553,16 @@ impl Sheet<'_> {
                         ty += self.para(x, ty, w, 14., 21., SOFT, msg(Msg::HomeFailedText), 3) + 8.;
                     }
                     self.para(x, ty, w, 13.5, 21., PEACH, t, lines(ty));
+                } else if waiting {
+                    self.para(x, y0, w, 14., 21., PEACH, msg(Msg::AgentWaiting), lines(y0));
                 } else if let Some(o) = offer {
                     self.changes(o, true, x, y0, w, end);
                 } else {
-                    let text = if service { msg(Msg::HomeServiceText) } else { summary(a, &r.product) };
+                    let text = match (reload, service) {
+                        (true, _) => msg(Msg::HomeReloadText),
+                        (_, true) => msg(Msg::HomeServiceText),
+                        _ => summary(a, &r.product),
+                    };
                     self.para(x, y0, w, 14., 21., SOFT, text, lines(y0));
                 }
             }
