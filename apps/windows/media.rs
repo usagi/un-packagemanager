@@ -187,7 +187,10 @@ impl App {
         }
         self.product = i % self.shelf.entries.len();
         self.photo = false;
-        self.focus = None;
+        // Typing in the search moves the choice too, and must go on.
+        if self.focus != Some(Act::Search) {
+            self.focus = None;
+        }
         self.pressed = None;
         self.regions.clear();
         if self.shelf.shot(self.catalog_id()).is_none() {

@@ -178,14 +178,17 @@ impl App {
         if self.page != Page::Home {
             return;
         }
-        if self.shelf_items().contains(&self.pick) {
+        let items = self.shelf_items();
+        // A search that finds nothing leaves both the choice and the typed text alone.
+        let kept = items.is_empty() && matches!(self.pick, Pick::App(id) if self.rows.iter().any(|r| r.id == id));
+        if kept || items.contains(&self.pick) {
             if let Pick::App(id) = self.pick {
                 self.selected = Some(id);
             }
             return;
         }
-        let first = self.arrived().first().map(|r| Pick::App(r.id));
-        if let Some(pick) = first.or_else(|| self.shelf_items().first().copied()) {
+        let first = self.arrived().into_iter().map(|r| Pick::App(r.id)).find(|p| items.contains(p));
+        if let Some(pick) = first.or_else(|| items.first().copied()) {
             let _ = self.choose_pick(pick);
         }
     }

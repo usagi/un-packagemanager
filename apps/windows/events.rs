@@ -232,6 +232,9 @@ impl App {
         );
         paint::draw(self, &mut buf, size.width as usize);
         buf.present().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some((x, y, h)) = self.caret {
+            self.ime.place(&w, x, y, h);
+        }
         self.surface = Some(surface);
         Ok(())
     }
@@ -441,6 +444,7 @@ impl ApplicationHandler<Completion> for App {
                     self.checked_at = Some(std::time::Instant::now());
                 }
                 if !self.picked
+                    && self.query.value().is_empty()
                     && self.page == Page::Home
                     && let Some(id) = self.arrived().first().map(|r| r.id)
                 {
@@ -678,7 +682,12 @@ impl ApplicationHandler<Completion> for App {
             },
             _ => return,
         }
-        w.set_ime_allowed(self.focus == Some(Act::Search));
+        let typing = self.focus == Some(Act::Search);
+        if !typing || !w.has_focus() {
+            // The system may forget the place once the field or the window is left.
+            self.ime.reset();
+        }
+        w.set_ime_allowed(typing);
         w.request_redraw()
     }
 }

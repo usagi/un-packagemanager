@@ -1690,9 +1690,9 @@ checksum = "6e4506cacf5857d5ff4f7ff3ef9a10a23513aae6cb20e8223c5c99007d6d1a26"
 
 [[package]]
 name = "unuit-canvas"
-version = "2.3.1"
+version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c7520abbc9d1984a564402b16cb9b40847579f6a201a1cbe655733da4eccca2"
+checksum = "4f767c3d7fc64274efb88befca55c0ff73169cfb8483cc908e0b751ce304b37b"
 dependencies = [
  "ab_glyph",
  "png",
@@ -1721,6 +1721,7 @@ dependencies = [
  "unuit",
  "unuit-canvas",
  "unuit-line",
+ "winit",
 ]
 
 [[package]]

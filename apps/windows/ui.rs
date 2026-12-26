@@ -115,6 +115,9 @@ struct App {
     art_seq: u64,
     product: usize,
     query: Field,
+    /// The text caret as drawn: left, top and height.
+    caret: Option<(f32, f32, f32)>,
+    ime: unuit_ui::ImeAnchor,
     ack: bool,
     busy: bool,
     done: bool,
@@ -257,6 +260,8 @@ impl App {
             manager_error: None,
             art_seq: 0,
             query: Field::default(),
+            caret: None,
+            ime: Default::default(),
             ack: false,
             busy: false,
             done: false,

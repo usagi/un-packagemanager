@@ -248,7 +248,7 @@ impl Sheet<'_> {
         tab(self, Act::Settings, sx, t, a.page == Page::Settings);
         if a.page == Page::Home {
             let fw = (w * 0.2).clamp(170., 236.);
-            self.search(&mut a.query, sx - fw - 26., 11., fw);
+            a.caret = self.search(&mut a.query, sx - fw - 26., 11., fw);
         }
     }
 

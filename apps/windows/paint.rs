@@ -16,7 +16,8 @@ mod pages_paint;
 pub mod popup;
 
 impl Sheet<'_> {
-    fn search(&mut self, q: &mut Field, x: f32, y: f32, w: f32) {
+    /// Returns the text caret, where input candidates belong.
+    fn search(&mut self, q: &mut Field, x: f32, y: f32, w: f32) -> Option<(f32, f32, f32)> {
         let h = 38.;
         let b = area(x, y, w, h);
         self.shape(b, 9., CARD, 0.);
@@ -46,11 +47,12 @@ impl Sheet<'_> {
                 DIM,
                 crate::language::msg(crate::language::Msg::ViewSearchNameOrVersionCtrlF),
             );
-            return;
+            return None;
         }
         let inner_w = (w - 82.).max(60.);
         let tb = self.area(x + 40., y + 2., inner_w, h - 4.);
         let active = self.focus == Some(Search);
+        let mut caret = None;
         let mut c = self.canvas(0);
         if let Ok(p) = c.prepare(&t, 14., h - 4., Mode::Natural)
             && let Ok(g) = q.layout(p.plan(), inner_w)
@@ -63,7 +65,9 @@ impl Sheet<'_> {
                 c.rect(tb.local(r.start, 27., r.end - r.start, 1.), 0., GOLD, 0.)
             }
             if active && let Some(cx) = g.caret {
-                c.rect(tb.local(cx, 6., 1., 22.), 0., GOLD, 0.)
+                let b = tb.local(cx, 6., 1., 22.);
+                c.rect(b, 0., GOLD, 0.);
+                caret = Some((b.x, b.y, b.h));
             }
         }
         if !t.is_empty() {
@@ -71,11 +75,13 @@ impl Sheet<'_> {
             self.center(cb, 18., LILAC, "×");
             self.hit(Clear, cb)
         }
+        caret
     }
 }
 
 pub fn draw(app: &mut App, buf: &mut [u32], stride: usize) {
     let mut fonts = app.fonts.take().unwrap();
+    app.caret = None;
     let (w, h) = (app.win_w, app.win_h);
     let mut p = Sheet {
         data: buf,

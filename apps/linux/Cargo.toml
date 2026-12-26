@@ -14,7 +14,7 @@ path = "main.rs"
 [features]
 rehearsal = []
 default = ["gui"]
-gui = ["dep:ab_glyph","dep:png","dep:unuit","unuit-ui/system-fonts","unuit-ui/data","unuit-ui/expressive","unuit-ui/color-emoji","dep:winit","dep:softbuffer"]
+gui = ["dep:ab_glyph","dep:png","dep:unuit","unuit-ui/system-fonts","unuit-ui/data","unuit-ui/expressive","unuit-ui/color-emoji","unuit-ui/routing","dep:winit","dep:softbuffer"]
 
 [dependencies]
 ab_glyph={version="=0.2.33",optional=true}
