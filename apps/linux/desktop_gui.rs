@@ -6,7 +6,7 @@ use crate::{
     first_run::PreparedFirstRun,
     language,
     post_process::PostProcessChoice,
-    self_update as manager,
+    self_install, self_update as manager,
     store::{LinuxCatalogStore, LinuxOffer as Offer, LinuxSource},
 };
 use anyhow::{Context, Result, ensure};
@@ -339,7 +339,7 @@ impl App {
             },
             ipc_blocked,
         });
-        h.self_installed = crate::self_install::is_healthy_installed(&h.os.paths);
+        h.entries = h.find_entries();
         h.reload()?;
         h.sync_catalog(false)?;
         if h.os.review {
@@ -444,8 +444,18 @@ impl App {
         Ok(())
     }
     fn releases_arrived(&mut self, _: &str) {}
+    fn find_entries(&self) -> self_install::Entries {
+        self_install::entries(&self.os.paths)
+    }
+    fn set_web_links(&self, on: bool) -> Result<()> {
+        if on && !self_install::install_self(&self.os.paths, true, false)?.uri_registered {
+            self_install::remove_links(&self.os.paths)?;
+            anyhow::bail!(language::msg(language::Msg::HomeSetLinksFailed));
+        }
+        if on { Ok(()) } else { self_install::remove_links(&self.os.paths) }
+    }
     fn install_unpm(&self) -> Result<String> {
-        let report = crate::self_install::install_self(&self.os.paths, true, true)?;
+        let report = crate::self_install::install_self(&self.os.paths, false, true)?;
         Ok(language::format(
             language::Msg::ViewSelfInstallDone,
             &[("path", &display(&report.launcher_exe))],

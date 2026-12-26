@@ -199,7 +199,7 @@ impl App {
         match act {
             Launch(id) => b.jobs.iter().any(|j| j.row == id && !matches!(j.step, Step::Done | Step::Failed(_))),
             Accept(_) | Install | Register | Adopt(_) | Forget(_) | SetChannel(_) | ManagerUpdate | Review(_)
-            | UpdateAll | UpdateOne(_) | Confirm | SelfInstall | Reload => true,
+            | UpdateAll | UpdateOne(_) | Confirm | SelfInstall | WebLinks | Reload => true,
             _ => false,
         }
     }

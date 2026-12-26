@@ -11,7 +11,7 @@ use un_packagemanager::store::Store;
 use un_packagemanager::channels::{self, Channel};
 use un_packagemanager::language;
 use un_packagemanager::portable::{self, Manifest, Offer, Source};
-use un_packagemanager::self_update as manager;
+use un_packagemanager::{self_install, self_update as manager};
 use unuit::{
     Bounds, area,
 };
@@ -269,7 +269,7 @@ impl App {
             initial_uri,
             ipc_blocked,
         });
-        h.self_installed = un_packagemanager::self_install::is_healthy_installed(&h.base);
+        h.entries = h.find_entries();
         h.reload()?;
         h.sync_catalog(false)?;
         if bundled {
@@ -445,8 +445,18 @@ impl App {
             }
         }
     }
+    fn find_entries(&self) -> self_install::Entries {
+        self_install::entries(&self.base)
+    }
+    fn set_web_links(&self, on: bool) -> Result<()> {
+        if on {
+            self_install::install_self(&self.base, true, false).map(drop)
+        } else {
+            self_install::remove_links(&self.base)
+        }
+    }
     fn install_unpm(&self) -> Result<String> {
-        let report = un_packagemanager::self_install::install_self(&self.base, true, true)?;
+        let report = un_packagemanager::self_install::install_self(&self.base, false, true)?;
         let msg = crate::language::format(
             crate::language::Msg::ViewSelfInstallDone,
             &[("path", &display(&report.launcher_exe))],

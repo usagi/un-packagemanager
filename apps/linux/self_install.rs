@@ -114,6 +114,57 @@ pub fn is_healthy_installed(paths: &UserPaths) -> bool {
     matches!(check_health(paths), SelfInstallHealth::Installed(_))
 }
 
+/// Where the installed launcher can be opened from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Entries {
+    pub menu: bool,
+    pub links: bool,
+}
+
+pub fn entries(paths: &UserPaths) -> Entries {
+    match load_meta(paths) {
+        Ok(Some(m)) if is_healthy_installed(paths) => Entries {
+            menu: own_entry(&m.desktop_entry, &m.desktop_sha256),
+            links: m.uri_registered && own_entry(&m.uri_desktop_entry, &m.uri_desktop_sha256),
+        },
+        _ => Entries::default(),
+    }
+}
+
+/// Whether a recorded desktop entry is still the one UNPM wrote.
+fn own_entry(path: &Option<PathBuf>, sha256: &Option<String>) -> bool {
+    path.as_ref()
+        .and_then(|p| fs::read(p).ok())
+        .is_some_and(|b| sha256.as_deref() == Some(sha256_bytes(&b).as_str()))
+}
+
+fn save_meta(paths: &UserPaths, meta: &SelfInstallMeta) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
+    serde_json::to_writer_pretty(&mut tmp, meta)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(meta_path(paths))?;
+    Ok(())
+}
+
+/// Stop opening `unpm://` links. The launcher and its menu entry stay.
+pub fn remove_links(paths: &UserPaths) -> Result<()> {
+    if let Some(mut meta) = load_meta(paths)? {
+        if own_entry(&meta.uri_desktop_entry, &meta.uri_desktop_sha256)
+            && let Some(p) = &meta.uri_desktop_entry
+        {
+            fs::remove_file(p)?;
+        }
+        meta.uri_registered = false;
+        meta.uri_desktop_entry = None;
+        meta.uri_desktop_sha256 = None;
+        save_meta(paths, &meta)?;
+    }
+    Ok(())
+}
+
 pub fn scan_legacy_systemd_units(paths: &UserPaths) -> Vec<(PathBuf, String)> {
     let mut dirs = Vec::new();
     if let Some(cfg_root) = paths.config_dir.parent() {
@@ -291,6 +342,16 @@ pub fn install_self_with_force(
     let mut written_uri_desktop = None;
     let mut uri_desktop_sha256 = None;
     let mut actual_uri_registered = false;
+    // What an earlier install added stays, and stays on record for its removal.
+    if let Some(m) = &prev_meta {
+        if own_entry(&m.desktop_entry, &m.desktop_sha256) {
+            (written_desktop, desktop_sha256) = (m.desktop_entry.clone(), m.desktop_sha256.clone());
+        }
+        if own_entry(&m.uri_desktop_entry, &m.uri_desktop_sha256) {
+            (written_uri_desktop, uri_desktop_sha256) = (m.uri_desktop_entry.clone(), m.uri_desktop_sha256.clone());
+            actual_uri_registered = m.uri_registered;
+        }
+    }
 
     if let Some(apps) = applications_dir(paths) {
         if desktop_entry {
@@ -328,13 +389,7 @@ pub fn install_self_with_force(
         uri_desktop_entry: written_uri_desktop.clone(),
         uri_desktop_sha256,
     };
-    fs::create_dir_all(&paths.data_dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&paths.data_dir)?;
-    serde_json::to_writer_pretty(&mut tmp, &meta)?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(meta_path(paths))?;
+    save_meta(paths, &meta)?;
 
     let legacy_systemd_units = scan_legacy_systemd_units(paths);
     Ok(SelfInstallReport {

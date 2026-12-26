@@ -82,7 +82,7 @@ UNPM does not change them. An earlier version may still be unable to read settin
 <details>
 <summary>Updating UNPM and adding it to the Start menu</summary>
 
-**Settings** shows the version of UNPM and whether a newer one is available. Select **Update and restart** to install it. Select **Add** next to **Start menu** (**App menu** on GNU/Linux) to keep UNPM in one place and open it from there.
+**Settings** shows the version of UNPM and whether a newer one is available. Select **Update and restart** to install it. Select **Add** next to **Start menu** (**App menu** on GNU/Linux) to keep UNPM in one place and open it from there. Select **Turn on** next to **Open from websites** to let “Open in UNPM” on websites open UNPM, and **Turn off** to stop. Opening a link does not install anything by itself.
 
 The same can be done with commands. Run them as your normal user, without administrator rights.
 

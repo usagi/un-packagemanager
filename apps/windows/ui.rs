@@ -63,6 +63,7 @@ enum Act {
     OpenDeferredUri,
     DismissDeferredUri,
     SelfInstall,
+    WebLinks,
     Install,
     Photo,
     ManagerUpdate,
@@ -156,7 +157,7 @@ struct App {
     deferred_uris: unpm_engine::ipc::DeferredUriQueue,
     pending_open_uri: Option<unpm_engine::ipc::UnpmUri>,
     ipc_blocked: Arc<std::sync::atomic::AtomicBool>,
-    self_installed: bool,
+    entries: self_install::Entries,
     first_run_prompt: Option<FirstRunPrompt>,
 }
 /// The still part of a page: size, row length and whether the box is open.
@@ -298,7 +299,7 @@ impl App {
             deferred_uris: unpm_engine::ipc::DeferredUriQueue::default(),
             pending_open_uri: initial_uri,
             ipc_blocked,
-            self_installed: false,
+            entries: Default::default(),
             first_run_prompt: None,
         }
     }
@@ -1239,8 +1240,14 @@ impl App {
             }
             SelfInstall => {
                 let msg = self.install_unpm()?;
-                self.self_installed = true;
+                self.entries = self.find_entries();
                 self.record_notice(msg);
+            }
+            WebLinks => {
+                let result = self.set_web_links(!self.entries.links);
+                self.entries = self.find_entries();
+                result?;
+                self.notice.clear();
             }
             Confirm => self.confirm()?,
             Cancel => {

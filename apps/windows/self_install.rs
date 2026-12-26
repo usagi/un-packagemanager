@@ -89,6 +89,51 @@ pub fn is_healthy_installed(base: &Path) -> bool {
     matches!(check_health(base), SelfInstallHealth::Installed(_))
 }
 
+/// Where the installed launcher can be opened from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Entries {
+    pub menu: bool,
+    pub links: bool,
+}
+
+pub fn entries(base: &Path) -> Entries {
+    if !is_healthy_installed(base) {
+        return Entries::default();
+    }
+    let dest = launcher_exe_path(base);
+    Entries {
+        menu: load_meta(base).ok().flatten().is_some_and(|m| own_shortcut(&m, &dest).is_some()),
+        links: owns_uri_handler(&dest),
+    }
+}
+
+/// The recorded shortcut, if it still opens the installed launcher.
+fn own_shortcut(meta: &SelfInstallMeta, dest: &Path) -> Option<PathBuf> {
+    meta.shortcut_path.clone().filter(|p| {
+        p.is_file()
+            && resolve_lnk_target(p)
+                .is_some_and(|t| t.canonicalize().ok() == dest.canonicalize().ok() || t == dest)
+    })
+}
+
+fn save_meta(base: &Path, meta: &SelfInstallMeta) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(base)?;
+    serde_json::to_writer_pretty(&mut tmp, meta)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(meta_path(base))?;
+    Ok(())
+}
+
+/// Stop opening `unpm://` links. The launcher and its shortcut stay.
+pub fn remove_links(base: &Path) -> Result<()> {
+    remove_hkcu_uri_handler_if_owned(&launcher_exe_path(base))?;
+    if let Some(mut meta) = load_meta(base)? {
+        meta.uri_registered = false;
+        save_meta(base, &meta)?;
+    }
+    Ok(())
+}
+
 pub fn load_meta(base: &Path) -> Result<Option<SelfInstallMeta>> {
     let p = meta_path(base);
     if !p.try_exists()? {
@@ -282,10 +327,9 @@ fn write_hkcu_uri_handler(launcher_exe: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn remove_hkcu_uri_handler_if_owned(launcher_exe: &Path) -> Result<bool> {
+fn owns_uri_handler(launcher_exe: &Path) -> bool {
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
-        REG_SZ,
+        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, REG_SZ,
     };
     fn wide_z(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -293,7 +337,7 @@ fn remove_hkcu_uri_handler_if_owned(launcher_exe: &Path) -> Result<bool> {
     let cmd_key = wide_z(r"Software\Classes\unpm\shell\open\command");
     let mut hkey = std::ptr::null_mut();
     if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, cmd_key.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
-        return Ok(false);
+        return false;
     }
     let mut rtype: u32 = 0;
     let mut len: u32 = 0;
@@ -327,10 +371,16 @@ fn remove_hkcu_uri_handler_if_owned(launcher_exe: &Path) -> Result<bool> {
         }
     }
     unsafe { RegCloseKey(hkey) };
-    if !owned {
+    owned
+}
+
+#[cfg(windows)]
+fn remove_hkcu_uri_handler_if_owned(launcher_exe: &Path) -> Result<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    if !owns_uri_handler(launcher_exe) {
         return Ok(false);
     }
-    let root_key = wide_z(r"Software\Classes\unpm");
+    let root_key: Vec<u16> = "Software\\Classes\\unpm\0".encode_utf16().collect();
     let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, root_key.as_ptr()) };
     ensure!(rc == 0, "RegDeleteTreeW unpm failed (err {rc})");
     Ok(true)
@@ -427,17 +477,11 @@ pub fn install_self_with_force(
         write_hkcu_uri_handler(&dest)?;
     }
 
-    let mut shortcut_path = None;
+    // What an earlier install added stays, and stays on record for its removal.
+    let register_uri = register_uri || owns_uri_handler(&dest);
+    let mut shortcut_path = prev_meta.as_ref().and_then(|m| own_shortcut(m, &dest));
     if create_shortcut {
-        let reuse = prev_meta
-            .as_ref()
-            .and_then(|m| m.shortcut_path.clone())
-            .filter(|p| {
-                p.is_file()
-                    && resolve_lnk_target(p)
-                        .is_some_and(|t| t.canonicalize().ok() == dest.canonicalize().ok() || t == dest)
-            });
-        let lnk = match reuse {
+        let lnk = match shortcut_path {
             Some(p) => p,
             None => {
                 let programs = crate::post_process::start_menu_programs_dir()?;
@@ -456,10 +500,7 @@ pub fn install_self_with_force(
         uri_registered: register_uri,
         shortcut_path: shortcut_path.clone(),
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(base)?;
-    serde_json::to_writer_pretty(&mut tmp, &meta)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(meta_path(base))?;
+    save_meta(base, &meta)?;
 
     let legacy_references = scan_legacy_shortcuts(base);
     Ok(SelfInstallReport {

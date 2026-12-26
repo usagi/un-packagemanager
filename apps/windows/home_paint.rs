@@ -713,7 +713,7 @@ impl Sheet<'_> {
         let small = self.h < 620.;
         self.title(msg(Msg::HomeNavSettings), small, 400.);
         let w = (self.w - MARGIN * 2.).min(860.);
-        let step = if small { 78. } else { 92. };
+        let step = if small { 74. } else { 92. };
         let mut y = if small { 116. } else { 140. };
         if !a.notice.is_empty() {
             self.txt(MARGIN + 1., y - 14., w, 13.5, 0, LILAC, &a.notice);
@@ -734,13 +734,18 @@ impl Sheet<'_> {
         } else {
             (Msg::HomeSetStartText, Msg::HomeSetStartDone)
         };
-        let rows: [(&str, String, Option<(Act, &str)>); 4] = [
+        let rows: [(&str, String, Option<(Act, &str)>); 5] = [
             (msg(Msg::HomeSetLanguage), String::new(), Some((Act::Language, language::label()))),
             (msg(Msg::HomeSetUnpm), version, next.is_some().then(|| (Act::ManagerUpdate, msg(Msg::HomeSetUnpmUpdate)))),
             (
                 msg(if cfg!(target_os = "linux") { Msg::PageMenu } else { Msg::HomeSetStart }),
-                msg(if a.self_installed { menu.1 } else { menu.0 }).into(),
-                (!a.self_installed).then(|| (Act::SelfInstall, msg(Msg::HomeSetStartButton))),
+                msg(if a.entries.menu { menu.1 } else { menu.0 }).into(),
+                (!a.entries.menu).then(|| (Act::SelfInstall, msg(Msg::HomeSetStartButton))),
+            ),
+            (
+                msg(Msg::HomeSetLinks),
+                msg(if a.entries.links { Msg::HomeSetLinksDone } else { Msg::HomeSetLinksText }).into(),
+                Some((Act::WebLinks, msg(if a.entries.links { Msg::HomeSetLinksOff } else { Msg::HomeSetLinksButton }))),
             ),
             (msg(Msg::HomeSetFolder), msg(Msg::HomeSetFolderText).into(), Some((Act::Register, msg(Msg::HomeSetFolderButton)))),
         ];
