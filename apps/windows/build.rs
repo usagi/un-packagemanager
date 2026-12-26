@@ -24,6 +24,9 @@ fn main() {
         "strip=symbols",
         "-C",
         "link-arg=/Brepro",
+        // Run on PCs without the Visual C++ runtime, like the main program.
+        "-C",
+        "target-feature=+crt-static",
         "--remap-path-prefix",
     ])
     .arg(format!("{}=/build/unpm", manifest_dir.display()));

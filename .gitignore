@@ -1,5 +1,8 @@
 # Public source inventory. Review new paths before adding them.
 /*
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
 !/.gitattributes
 !/.gitignore
 !/CATALOG.md
