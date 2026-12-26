@@ -1654,7 +1654,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unpm-atelier"
-version = "2.7.2"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "hex",
