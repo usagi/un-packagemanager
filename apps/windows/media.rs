@@ -249,7 +249,7 @@ impl App {
             return Ok(());
         }
         self.product = i % self.shelf.entries.len();
-        self.photo = None;
+        self.close_photo();
         // Typing in the search moves the choice too, and must go on.
         if self.focus != Some(Act::Search) {
             self.focus = None;
@@ -332,7 +332,7 @@ impl App {
         }
         let (e, list) = (e.clone(), list.into_iter().cloned().collect::<Vec<_>>());
         self.art_seq += 1;
-        self.photo = None;
+        self.close_photo();
         let shots = list.iter().map(|_| Shot::Loading).collect();
         self.shelf.art = Some(Art { id: e.product.id.clone(), list: list.clone(), shots, large: None });
         if list.is_empty() {
@@ -361,7 +361,12 @@ impl App {
             _ => return,
         }
         art.large = None;
-        self.photo = Some(i);
+        if self.photo.replace(i).is_none() {
+            // What is behind the picture takes no more keys.
+            self.focus = self.focus.filter(|f| *f != Act::Search);
+            let from = self.regions.iter().find(|(a, _)| *a == Act::Photo(i)).map(|r| r.1);
+            self.photo_from = from.filter(|_| motion_allowed()).map(|b| (b, std::time::Instant::now()));
+        }
         let m = art.list[i].clone();
         let (base, proxy, seq) = (self.base.clone(), self.proxy.clone(), self.art_seq);
         std::thread::spawn(move || {
@@ -382,6 +387,9 @@ impl App {
     }
     pub fn close_photo(&mut self) {
         self.photo = None;
+        self.photo_from = None;
+        self.photo_under = None;
+        self.photo_at = None;
         if let Some(art) = &mut self.shelf.art {
             art.large = None;
         }
@@ -411,12 +419,58 @@ impl App {
         }
     }
 }
+/// How long a picture takes to reach its full size.
+const GROWTH: f32 = 0.18;
+/// How far the picture has grown, from 0 to 1.
+pub fn growth(since: std::time::Instant) -> f32 {
+    let t = (since.elapsed().as_secs_f32() / GROWTH).min(1.);
+    1. - (1. - t).powi(3)
+}
+/// The card for pictures of these sizes in a window, and the part of it for the picture. All pictures
+/// of an app share it, so that the buttons stay in place from one to the next.
+pub fn card(w: f32, h: f32, sizes: impl Iterator<Item = (f32, f32)>) -> (Bounds, Bounds) {
+    const PAD: f32 = 10.;
+    const BAR: f32 = 64.;
+    // A low or narrow window has no room to spare.
+    let room = if w < 900. || h < 620. { (w - 32. - 2. * PAD, h - 28. - PAD - BAR) } else { (w * 0.68, h * 0.69) };
+    let (mut pw, mut ph) = (0f32, 0f32);
+    for (iw, ih) in sizes {
+        let s = (room.0 / iw).min(room.1 / ih);
+        (pw, ph) = (pw.max(iw * s), ph.max(ih * s));
+    }
+    // The name and the buttons need some width under a tall picture.
+    let cw = (pw + 2. * PAD).max(560.).min(w - 32.);
+    let ch = PAD + ph + BAR;
+    let (x, y) = ((w - cw) * 0.5, (h - ch) * 0.5);
+    (Bounds { x, y, w: cw, h: ch }, Bounds { x: x + PAD, y: y + PAD, w: cw - 2. * PAD, h: ph })
+}
 /// Where a picture goes when it is drawn whole and centred in `b`.
 fn place(b: Bounds, m: &Bitmap, dpi: f32) -> (Bounds, [usize; 2]) {
     let factor = (b.w / m.w as f32).min(b.h / m.h as f32) * dpi;
     let [w, h] = [m.w, m.h].map(|n| (n as f32 * factor).round().max(1.) as usize);
     let at = |mid: f32, n: usize| (mid * dpi - n as f32 / 2.).round() / dpi;
     (Bounds { x: at(b.center().0, w), y: at(b.center().1, h), w: w as f32 / dpi, h: h as f32 / dpi }, [w, h])
+}
+/// The same place as `image`, from the nearest pixels. Quick enough for every frame of a movement.
+pub fn moving_image(page: &mut [u32], stride: usize, dpi: f32, b: Bounds, m: &Bitmap) {
+    let (dst, [w, h]) = place(b, m, dpi);
+    let (left, top) = ((dst.x * dpi).round() as isize, (dst.y * dpi).round() as isize);
+    let columns: Vec<_> = (0..w)
+        .filter_map(|x| {
+            let to = left.checked_add_unsigned(x)?.try_into().ok().filter(|x: &usize| *x < stride)?;
+            Some((to, x * m.w / w * 4))
+        })
+        .collect();
+    for y in 0..h {
+        let Ok(to) = usize::try_from(top + y as isize) else { continue };
+        let Some(row) = page.get_mut(to * stride..(to + 1) * stride) else { break };
+        let from = &m.data[y * m.h / h * m.w * 4..][..m.w * 4];
+        for (x, k) in &columns {
+            let p = &from[*k..*k + 4];
+            let ink = u32::from_be_bytes([0, p[0], p[1], p[2]]);
+            row[*x] = if p[3] == 255 { ink } else { paint::mix(row[*x], ink, p[3] as f32 / 255.) };
+        }
+    }
 }
 /// Draw a picture whole and centred in `b`. Returns where it is.
 pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) -> Bounds {
@@ -438,6 +492,35 @@ pub fn image(c: &mut Canvas, b: Bounds, m: &Bitmap) -> Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_image_lands_where_the_still_one_does() {
+        let data = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 0]].concat();
+        let m = Bitmap { w: 2, h: 2, data, scaled: Default::default() };
+        let mut page = vec![1u32; 12 * 10];
+        moving_image(&mut page, 12, 2., Bounds { x: 1., y: 1., w: 4., h: 3. }, &m);
+        // Six pixels square, centred in the eight by six pixels from (2, 2).
+        let at = |x: usize, y: usize| page[y * 12 + x];
+        assert_eq!([at(3, 2), at(8, 2), at(3, 7), at(8, 7)], [0xff0000, 0xff00, 0xff, 1]);
+        assert_eq!([at(2, 2), at(9, 2), at(3, 1), at(3, 8)], [1; 4]);
+        // Parts outside of the page are left out.
+        for (x, y) in [(-3., -2.), (4., 3.), (90., 90.), (-90., -90.)] {
+            moving_image(&mut page, 12, 2., Bounds { x, y, w: 4., h: 3. }, &m);
+        }
+    }
+    #[test]
+    fn card_fits_every_window() {
+        let sizes = [(1600., 1000.), (558., 950.), (4096., 1.), (1., 4096.), (1200., 630.)];
+        for (w, h) in [(760., 520.), (899., 700.), (1180., 760.), (1500., 619.), (2560., 1400.)] {
+            for n in 1..=sizes.len() {
+                for list in [&sizes[..n], &sizes[n - 1..n]] {
+                    let (c, p) = card(w, h, list.iter().copied());
+                    assert!(c.x >= 14. && c.y >= 12. && c.right() <= w - 14. && c.bottom() <= h - 12., "{w} {h} {c:?}");
+                    assert!(p.x > c.x && p.y > c.y && p.right() < c.right() && p.bottom() < c.bottom() - 50.);
+                }
+            }
+        }
+    }
     #[test]
     fn pictures_follow_the_language() {
         let list = |names: &[&str]| -> Vec<Media> {

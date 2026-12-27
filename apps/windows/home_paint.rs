@@ -861,34 +861,82 @@ impl Sheet<'_> {
         self.hit(Act::Photo(i), on);
         h
     }
-    pub(super) fn photo(&mut self, a: &App, i: usize) {
-        let (w, h) = (self.w, self.h);
+    /// The page as it was, dark, behind a picture that is shown large.
+    fn behind(&mut self, a: &mut App, grown: f32) {
+        let kept = a.photo_under.take().filter(|(stride, page)| *stride == self.stride && page.len() == self.data.len());
+        if let Some((_, page)) = &kept {
+            self.data.copy_from_slice(page);
+        } else {
+            // Nothing there answers to the pointer or to keys.
+            let was = (self.mouse, self.focus.take(), self.down.take());
+            self.mouse = (-1., -1.);
+            self.home(a);
+            (self.mouse, self.focus, self.down) = was;
+            self.buttons.clear();
+            (a.caret, a.guide_still, a.guide_frame) = (None, None, None);
+        }
+        if grown < 1. {
+            // Drawing the page takes longer than a step, so the movement starts after it.
+            if let (None, Some((_, since))) = (&kept, &mut a.photo_from) {
+                *since = std::time::Instant::now();
+            }
+            a.photo_under = kept.or_else(|| Some((self.stride, self.data.to_vec())));
+        }
+        let keep = 256 - (150. * grown) as u32;
+        for p in self.data.iter_mut() {
+            *p = ((*p & 0xff00ff) * keep >> 8 & 0xff00ff) | ((*p & 0xff00) * keep >> 8 & 0xff00);
+        }
+    }
+    /// One picture large, over the page it belongs to.
+    pub(super) fn photo(&mut self, a: &mut App, i: usize) {
+        let grown = a.photo_from.map_or(1., |(_, since)| media::growth(since));
+        self.behind(a, grown);
         let Some(art) = &a.shelf.art else { return };
         let ready = art.ready();
+        let sizes = ready.iter().filter_map(|k| match &art.shots[*k] {
+            media::Shot::Ready(m) => Some(m.size()),
+            _ => None,
+        });
+        let (card, view) = media::card(self.w, self.h, sizes);
+        a.photo_at = Some(card);
+        if let (Some((from, _)), true) = (a.photo_from, grown < 1.) {
+            let at = |a: f32, b: f32| a + (b - a) * grown;
+            let b = area(at(from.x, view.x), at(from.y, view.y), at(from.w, view.w), at(from.h, view.h));
+            // The small picture is enough while it moves.
+            if let Some(media::Shot::Ready(m)) = art.shots.get(i) {
+                let to = self.area(b.x, b.y, b.w, b.h);
+                media::moving_image(self.data, self.stride, self.z, to, m);
+            }
+            return;
+        }
+        let edge = self.area(card.x, card.y, card.w, card.h);
+        self.canvas(0).glow(edge, 14., 28., 0, 0.7);
+        self.shape(card, 14., CARD, 0.);
+        self.shape(card, 14., 0x63587e, 1.);
         if let Some(m) = art.largest(i) {
-            let to = self.area(28., 20., w - 56., h - 106.);
+            let to = self.area(view.x, view.y, view.w, view.h);
             let on = media::image(&mut self.canvas(0), to, m);
             let (ox, oy) = self.off;
             self.hit(Act::Photo(i), area(on.x - ox, on.y - oy, on.w, on.h));
         }
-        let mut x = w - 28.;
+        let (mut x, y) = (view.right(), view.bottom() + 11.);
         let mut put = |s: &mut Self, act: Act, bw: f32, t: &str| {
             x -= bw;
-            s.button(act, area(x, h - 62., bw, 44.), t, 0);
-            x -= 10.;
+            s.button(act, area(x, y, bw, 42.), t, 0);
+            x -= 8.;
         };
-        put(self, Act::Back, 150., msg(Msg::ViewCloseEsc));
+        put(self, Act::Back, 124., msg(Msg::ViewCloseEsc));
         let mut name = a.shown().map_or(String::new(), |e| e.product.name.clone());
         if ready.len() > 1 {
-            put(self, Act::PhotoStep(true), 92., msg(Msg::PhotoNext));
-            put(self, Act::PhotoStep(false), 92., msg(Msg::PhotoPrevious));
+            put(self, Act::PhotoStep(true), 80., msg(Msg::PhotoNext));
+            put(self, Act::PhotoStep(false), 80., msg(Msg::PhotoPrevious));
             let at = ready.iter().position(|k| *k == i).map_or(1, |k| k + 1);
             name = format!("{name}    {at} / {}", ready.len());
         }
         let alt = art.alt(i);
-        let tw = x - 36.;
-        self.txt(28., h - if alt.is_empty() { 53. } else { 64. }, tw, 17., 1, TEXT, &name);
-        self.txt(28., h - 36., tw, 13.5, 0, SOFT, alt);
+        let (left, tw) = (view.x + 4., x - view.x - 8.);
+        self.txt(left, y + if alt.is_empty() { 9. } else { 0. }, tw, 15.5, 1, TEXT, &name);
+        self.txt(left, y + 24., tw, 13., 0, SOFT, alt);
     }
     pub(super) fn segment(&mut self, act: Act, b: Bounds, t: &str, on: bool, ready: bool) {
         self.shape(b, 10., if on { 0x2b2547 } else { CHIP }, 0.);

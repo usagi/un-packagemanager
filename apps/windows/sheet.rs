@@ -25,7 +25,7 @@ fn tone_color(t: Tone) -> u32 {
         Tone::Neutral => SOFT,
     }
 }
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let mut s = 0;
     for i in [0, 8, 16] {
         let x = ((a >> i) & 255) as f32;

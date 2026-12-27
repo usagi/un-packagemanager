@@ -619,7 +619,19 @@ impl ApplicationHandler<Completion> for App {
     /// Keeps the moving picture going, and nothing else.
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
-        let Some(w) = self.win.as_ref().filter(|w| self.guided().is_some() && w.is_minimized() != Some(true)) else {
+        if let (Some((_, since)), Some(w)) = (self.photo_from, &self.win) {
+            let now = std::time::Instant::now();
+            if media::growth(since) >= 1. {
+                self.photo_from = None;
+                w.request_redraw();
+            } else if now >= self.guide_next {
+                self.guide_next = now + std::time::Duration::from_millis(15);
+                w.request_redraw();
+            }
+            let wait = ControlFlow::WaitUntil(self.guide_next);
+            return el.set_control_flow(if self.photo_from.is_some() { wait } else { ControlFlow::Wait });
+        }
+        let Some(w) = self.win.as_ref().filter(|w| self.guided().is_some() && self.photo.is_none() && w.is_minimized() != Some(true)) else {
             return el.set_control_flow(ControlFlow::Wait);
         };
         if !motion_allowed() {
@@ -706,8 +718,14 @@ impl ApplicationHandler<Completion> for App {
                 ..
             } => {
                 let hit = self.target();
+                let (x, y) = self.pos;
+                let front = self.pending.is_none() && self.first_run_prompt.is_none();
+                let outside = front && self.photo_at.is_some_and(|b| x < b.x || y < b.y || x >= b.right() || y >= b.bottom());
+                let was_outside = std::mem::replace(&mut self.pressed_outside, state == ElementState::Pressed && outside);
                 if state == ElementState::Pressed {
                     self.pressed = hit;
+                } else if was_outside && outside {
+                    self.dispatch(el, Act::Back)
                 } else if self.pressed.take() == hit
                     && let Some(a) = hit
                 {

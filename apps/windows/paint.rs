@@ -90,7 +90,7 @@ pub fn draw(app: &mut App, buf: &mut [u32], stride: usize, same: bool) -> Option
     let buf_rows = buf.len() / stride.max(1);
     let kept = app.guide_still.take().filter(|s| {
         let now = guide::frame(app.guide_from.elapsed().as_secs_f32());
-        s.pixels.len() == buf.len() && s.stride == stride && s.phase == now.phase && app.guided().is_some()
+        s.pixels.len() == buf.len() && s.stride == stride && s.phase == now.phase && app.guided().is_some() && app.photo.is_none()
     });
     if kept.is_none() {
         buf.fill(BG);

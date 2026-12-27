@@ -144,6 +144,13 @@ struct App {
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The picture that is shown large.
     photo: Option<usize>,
+    /// Where the picture grows from, and since when.
+    photo_from: Option<(Bounds, std::time::Instant)>,
+    /// The page behind the picture while it grows, with its row length.
+    photo_under: Option<(usize, Vec<u32>)>,
+    /// The card around the picture. A click outside of it closes the picture.
+    photo_at: Option<Bounds>,
+    pressed_outside: bool,
     pick: home::Pick,
     /// The user chose something, so new arrivals no longer move the choice.
     picked: bool,
@@ -293,6 +300,10 @@ impl App {
             progress: None,
             cancel_flag: None,
             photo: None,
+            photo_from: None,
+            photo_under: None,
+            photo_at: None,
+            pressed_outside: false,
             pick: home::Pick::App(0),
             picked: false,
             found: vec![],

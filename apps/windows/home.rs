@@ -296,7 +296,7 @@ impl App {
     pub fn choose_pick(&mut self, pick: Pick) -> Result<()> {
         self.pick = pick;
         self.manual = None;
-        self.photo = None;
+        self.close_photo();
         match pick {
             Pick::App(id) => self.select(id),
             Pick::New(i) => self.browse(i)?,
