@@ -37,6 +37,7 @@ mod folder;
 mod origin;
 #[path = "center/users.rs"]
 mod users;
+mod storage;
 include!("placement.rs");
 include!("ui.rs");
 mod home;

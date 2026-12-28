@@ -52,7 +52,7 @@ Extract UNPM to a writable folder. Keep `UNPM-NOTICES.md` next to the executable
 
 - **Get an app.** Choose it under **More apps** and confirm the folder. UNPM offers stable versions by default. Select **Previews too** to include prereleases. For an app marked **Preview only**, select **Get preview** and check the version and folder. Only this copy will receive future preview offers.
 - **Update.** **Update all** updates what has arrived, one app after another. An app that fails stays on its previous version and the reason is shown. On Windows, **Close and update** closes an open app, updates it and opens it again. On GNU/Linux the new version is used after you open the app again.
-- **Remove.** By default this only takes the app off the list. Its folder and settings stay.
+- **Manage.** Unregister keeps your app and settings. Uninstall moves the entire app folder to the Recycle Bin or Trash. Supported apps also offer separate cache cleanup.
 - **UNPM inside an app.** Open `un-packagemanager.exe` in the app folder for an update page about that app alone.
 
 You need an internet connection to get and update apps. The standalone app shows the saved catalog first. On launch, it checks for new apps in the background if the last refresh was at least 10 minutes ago. Select **Check apps and catalog** to refresh immediately.

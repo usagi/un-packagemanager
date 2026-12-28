@@ -38,6 +38,8 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
+#[path = "../windows/storage.rs"]
+mod storage;
 include!("../windows/ui.rs");
 #[path = "../windows/home.rs"]
 mod home;
@@ -505,16 +507,18 @@ impl App {
             intent,
             remove_opts: Default::default(),
             ledger_count: 0,
+            storage: Default::default(),
         });
         Ok(())
     }
     fn confirm(&mut self) -> Result<()> {
-        let Pending { path, intent, post_spec, post_choice, mut remove_opts, .. } =
+        let Pending { path, intent, post_spec, post_choice, storage: choice, mut remove_opts, .. } =
             self.pending.take().context(language::msg(language::Msg::PlacementSelectAgain))?;
         let base = self.base.clone();
         let paths = self.os.paths.clone();
         match intent {
             Intent::New(offer) => {
+                let profile = storage::Profile::from_listing(self.shelf.entries.iter().find(|e| e.product.id == offer.product()));
                 let src = self.source.inner.clone();
                 let channel = if offer.prerelease { Channel::Preview } else { self.install_channel };
                 let name = self.shelf.title(offer.product()).to_owned();
@@ -524,6 +528,7 @@ impl App {
                         language::msg(language::Msg::PlacementDestinationChanged)
                     );
                     let id = place(&base, &src, &path, &offer, None, cancel, tell)?;
+                    profile.save(&base, id, &path)?;
                     ChannelStore::new(&paths.config_dir)
                         .save(offer.product(), &LogicalRoot(path.clone()), channel)
                         .context(language::msg(language::Msg::PlacementInstalledCouldNotSaveTheChannel))?;
@@ -560,8 +565,9 @@ impl App {
             Intent::Migrate(_) => anyhow::bail!(language::msg(language::Msg::PlacementSelectAgain)),
             Intent::Forget(entry) => {
                 remove_opts.enforce_invariants();
+                let plan = choice.plan()?;
                 ensure!(
-                    remove_opts.any_selected(),
+                    remove_opts.any_selected() || plan.is_some(),
                     language::msg(language::Msg::ViewRemoveNothingSelected)
                 );
                 let others: Vec<PathBuf> =
@@ -573,9 +579,13 @@ impl App {
                         None
                     };
                     if remove_opts.move_to_trash {
+                        storage::check_placement(&base, &entry, false)?;
+                    }
+                    if remove_opts.move_to_trash {
                         crate::uninstall::validate_target_only(&paths, &entry.path, &others)?;
                     }
                     let mut parts = vec![];
+                    if let Some(p) = &plan { p.verify(&base, &entry)?; }
                     if remove_opts.remove_side_effects {
                         parts.extend(crate::post_process::cleanup_placement(&paths, &entry.product, &entry.path, None)?);
                     }
@@ -585,6 +595,16 @@ impl App {
                     }
                     if remove_opts.unregister {
                         LibraryStore::new(&base).forget(PlacementId(entry.id))?;
+                    }
+                    if remove_opts.unregister {
+                        storage::Profile::forget(&base, entry.id)?;
+                    }
+                    if let Some(p) = plan {
+                        let result = if remove_opts.move_to_trash { p.after_uninstall(&base, &entry) } else { p.erase() };
+                        match result {
+                            Ok(()) => parts.push(crate::language::msg(crate::language::Msg::CacheDone).to_owned()),
+                            Err(err) => parts.push(format!("{} ({err:#})", crate::language::msg(crate::language::Msg::CachePartial))),
+                        }
                     }
                     let done = match (remove_opts.move_to_trash, remove_opts.unregister) {
                         (true, true) => Some(language::Msg::PlacementTrashedAndRemoved),

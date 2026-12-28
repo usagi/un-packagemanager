@@ -48,12 +48,16 @@ fn created(handle: HANDLE) -> Option<u64> {
 }
 
 /// Visits running processes until `visit` returns true.
-pub(crate) fn each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> bool) {
+pub(crate) fn each_process(visit: impl FnMut(&PROCESSENTRY32W) -> bool) {
+    let _ = try_each_process(visit);
+}
+
+pub(crate) fn try_each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> bool) -> io::Result<()> {
     // SAFETY: valid snapshot handles are owned once, entry has the required size.
     unsafe {
         let h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if h == INVALID_HANDLE_VALUE {
-            return;
+            return Err(io::Error::last_os_error());
         }
         let snapshot = OwnedHandle::from_raw_handle(h);
         let mut entry = PROCESSENTRY32W {
@@ -64,6 +68,10 @@ pub(crate) fn each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> bool) {
         while ok != 0 && !visit(&entry) {
             ok = Process32NextW(snapshot.as_raw_handle(), &mut entry);
         }
+        if ok == 0 && windows_sys::Win32::Foundation::GetLastError() != windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 

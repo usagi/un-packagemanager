@@ -19,8 +19,8 @@ fn catalog_refresh_boundary() {
 pub const FILE: &str = "unpm-catalog.toml";
 pub const MAX_DOC: u64 = 64 * 1024;
 pub const MAX_IMAGE: u64 = 8 << 20;
-/// Newest catalog schema. Schema 5 is schema 4 with folders, `+` and more than 128 files.
-pub const SCHEMA: u32 = 5;
+/// Newest catalog schema. Schema 6 adds optional storage declarations.
+pub const SCHEMA: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,6 +103,8 @@ struct ProductLegacy {
 #[derive(Clone, Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Product {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage: Vec<Storage>,
     pub schema: u32,
     pub id: String,
     pub name: String,
@@ -116,6 +118,22 @@ pub struct Product {
     pub post_process: PostProcess,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", rename = "extensions")]
     pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+}
+/// Product-wide data. A declaration is not permission to delete arbitrary paths.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Storage {
+    pub kind: StorageKind,
+    pub path: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageKind {
+    Cache,
+    Settings,
+    UserData,
+    Logs,
+    Credentials,
 }
 /// A program or library that other apps start or load by themselves.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize, Debug)]
@@ -353,6 +371,7 @@ impl Product {
             let legacy: ProductLegacy = toml::from_str(s)?;
             Product {
                 schema: legacy.schema,
+                storage: Vec::new(),
                 id: legacy.id,
                 name: legacy.name,
                 homepage: legacy.homepage,
@@ -377,6 +396,25 @@ impl Product {
             .filter(|v| v.build.is_empty())
     }
     /// The files the app says others use. Older versions of UNPM ignore this.
+    /// Older readers ignore this optional extension and still see the app.
+    pub fn storage_declarations(&self) -> Result<std::borrow::Cow<'_, [Storage]>> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Extension {
+            storage: Vec<Storage>,
+        }
+        if let Some(value) = self.extensions.get("unpm-v6") {
+            ensure!(matches!(self.schema, 1 | 2 | 4 | 5) && self.storage.is_empty(),
+                "use only one storage declaration format");
+            let ext: Extension = serde_json::from_value(value.clone())
+                .context("invalid extensions.unpm-v6")?;
+            ensure!(!ext.storage.is_empty(), "empty storage extension");
+            return Ok(std::borrow::Cow::Owned(ext.storage));
+        }
+        ensure!(self.storage.is_empty() || self.schema == 6, "storage requires schema 6");
+        Ok(std::borrow::Cow::Borrowed(&self.storage))
+    }
+
     pub fn shared(&self) -> Result<Vec<Shared>> {
         let Some(table) = self.extensions.get(SHARED) else { return Ok(vec![]) };
         let table: std::collections::BTreeMap<String, Shared> =
@@ -423,6 +461,22 @@ impl Product {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidSchemaOrId)
         );
+        let declarations = p.storage_declarations()?;
+        ensure!(declarations.len() <= 32, "at most 32 storage entries");
+        let mut paths = BTreeSet::new();
+        for item in declarations.iter() {
+            let path = &item.path;
+            ensure!(path.len() <= 160 && path.split('/').all(|s| {
+                !s.is_empty() && !s.starts_with('.') && !s.ends_with('.')
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            }), "invalid product-relative storage path");
+            let name = path.to_ascii_lowercase();
+            ensure!(paths.insert(name.clone()), "duplicate storage path");
+            for other in &paths {
+                ensure!(!name.starts_with(&format!("{other}/")) && !other.starts_with(&format!("{name}/")),
+                    "overlapping storage paths");
+            }
+        }
         ensure!(
             text(&p.name, 100) && p.summary.valid(140) && p.description.valid(2048),
             crate::language::msg(crate::language::Msg::DiagnosticInvalidProductText)
@@ -753,6 +807,39 @@ executable="demo.exe"
 files=["demo.exe","LICENSE"]
 "#;
     #[test]
+    fn storage_extension_keeps_the_original_schema() {
+        let ext = "\n[[extensions.unpm-v6.storage]]\nkind='cache'\npath='texture-cache/v1'\n";
+        let text = format!("{DOC}{ext}");
+        let product = Product::parse(text.as_bytes()).unwrap();
+        assert_eq!(product.schema, 1);
+        let roundtrip: Product = serde_json::from_slice(&serde_json::to_vec(&product).unwrap()).unwrap();
+        assert_eq!(roundtrip.storage_declarations().unwrap()[0].path, "texture-cache/v1");
+        for invalid in [
+            text.replace("schema=1", "schema=6"),
+            text.replace("texture-cache", "../cache"),
+            text.replace("cache'", "unknown'"),
+            format!("{text}{ext}"),
+            format!("{text}command='erase'"),
+        ] {
+            assert!(Product::parse(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn storage_schema() {
+        let six = DOC.replacen("schema=1", "schema=6", 1);
+        let item = "\n[[storage]]\nkind='cache'\npath='texture-cache/v1'\n";
+        assert!(Product::parse(format!("{DOC}{item}").as_bytes()).is_err());
+        let ok = format!("{six}{item}");
+        assert_eq!(Product::parse(ok.as_bytes()).unwrap().storage.len(), 1);
+        for path in ["..", "../secret", "/abs", "C:/x", "x//y", "a.", "x:y"] {
+            assert!(Product::parse(ok.replace("texture-cache/v1", path).as_bytes()).is_err());
+        }
+        for path in ["texture-cache", "texture-cache/V1", "texture-cache/v1/settings"] {
+            assert!(Product::parse(format!("{ok}{}",item.replace("texture-cache/v1",path)).as_bytes()).is_err());
+        }
+    }
+    #[test]
     fn linux_catalog() {
         let text = DOC.replace("schema=1", "schema=2");
         let (base, _) = text.split_once("[platform.").unwrap();
@@ -897,7 +984,7 @@ executables=["daemon"]
                 "wrong origin"
             );
             Ok(if url.contains("demo1/") {
-                b"schema=6\nother=10".to_vec()
+                b"schema=7\nother=10".to_vec()
             } else if url.contains("demo2/") {
                 DOC.as_bytes().to_vec()
             } else {

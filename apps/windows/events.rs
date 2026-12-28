@@ -337,6 +337,18 @@ impl ApplicationHandler<Completion> for App {
             self.guide_still = None;
         }
         let msg = match msg {
+            Completion::Storage(token, scan) => {
+                if let Some(task) = self.pending.as_mut()
+                    && std::sync::Arc::ptr_eq(&task.storage.token, &token)
+                {
+                    task.storage.scan = scan;
+                    task.storage.clear = task.remove_opts.move_to_trash && task.storage.default_clear();
+                    self.pressed = None;
+                    self.regions.clear();
+                    if let Some(w) = &self.win { w.request_redraw(); }
+                }
+                return;
+            }
             Completion::Wake => {
                 if let Some(w) = self.win.clone() {
                     w.set_minimized(false);

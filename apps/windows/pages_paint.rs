@@ -398,6 +398,9 @@ impl Sheet<'_> {
                 msg(Msg::ViewBackUpAndMigrate),
             ),
             Intent::Register(_) => (Msg::PageAdd, msg(Msg::PageAddText), msg(Msg::PageAddAction)),
+            Intent::Forget(_) if !trash && task.storage.clear => (
+                Msg::PageRemove, msg(Msg::CacheHint), msg(Msg::CacheOnly),
+            ),
             Intent::Forget(_) => (
                 Msg::PageRemove,
                 msg(if trash { Msg::PageRemoveTrashText } else { Msg::PageRemoveText }),
@@ -461,14 +464,26 @@ impl Sheet<'_> {
             }
         } else if matches!(task.intent, Intent::Forget(_)) {
             let o = &task.remove_opts;
-            rows.push((ToggleRemoveOption(0), msg(Msg::PageRemoveList).to_owned(), o.unregister, !trash));
-            let links = if task.ledger_count > 0 {
-                format(Msg::PageRemoveLinksCount, &[("count", &task.ledger_count.to_string())])
-            } else {
-                msg(Msg::PageRemoveLinks).to_owned()
-            };
-            rows.push((ToggleRemoveOption(1), links, o.remove_side_effects, true));
-            rows.push((ToggleRemoveOption(2), msg(Msg::PageRemoveFolder).to_owned(), o.move_to_trash, true));
+            let count = if task.storage.available() { 3 } else { 2 };
+            let width = (cw + 8.) / count as f32;
+            for (i, (bit, title, selected)) in [
+                (0, Msg::PageRemoveAction, !trash && o.unregister),
+                (2, Msg::Uninstall, trash),
+                (4, Msg::CacheOnly, !o.unregister),
+            ].into_iter().take(count).enumerate() {
+                self.segment(ToggleRemoveOption(bit), area(x + i as f32 * width, y, width - 8., 34.), msg(title), selected, true);
+            }
+            y += 44.;
+            if trash && task.storage.available() {
+                rows.push((ToggleRemoveOption(3), task.storage.label(), task.storage.clear, true));
+            } else if !matches!(task.storage.scan, storage::Scan::None) && (!o.unregister || !task.storage.available()) {
+                self.txt(x, y, cw, 13., 0, SOFT, &task.storage.label());
+                y += 30.;
+            }
+            if task.ledger_count > 0 && o.unregister {
+                let links = format(Msg::PageRemoveLinksCount, &[("count", &task.ledger_count.to_string())]);
+                rows.push((ToggleRemoveOption(1), links, o.remove_side_effects, true));
+            }
         }
         if let Some(t) = heading {
             self.txt(x, y, cw, 13., 1, DIM, t);
@@ -495,7 +510,9 @@ impl Sheet<'_> {
         let more = task.page + 1 < pages;
         let (act, t, gate) = if more {
             (PathPage(task.page + 1), msg(Msg::ViewMoreOfPath), GateState::Ready)
-        } else if matches!(task.intent, Intent::Forget(_)) && !task.remove_opts.any_selected() {
+        } else if matches!(task.intent, Intent::Forget(_)) && matches!(task.storage.scan, storage::Scan::Loading) {
+            (Confirm, action, GateState::Disabled(msg(Msg::CacheChecking).into()))
+        } else if matches!(task.intent, Intent::Forget(_)) && !task.remove_opts.any_selected() && !task.storage.clear {
             (Confirm, action, GateState::Disabled(msg(Msg::ViewRemoveNothingSelected).into()))
         } else {
             (Confirm, action, GateState::Ready)

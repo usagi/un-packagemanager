@@ -40,7 +40,7 @@ Supported apps tell you about a new version in a small window. **See what is new
 ## FAQ
 
 **Q1. Does removing an app delete it or its settings?**  
-No. Only **Take it off the list** is selected at first, so the app folder and its settings stay. Select **Move the app folder to the Recycle Bin** only if you want to clear the folder as well. Settings and data saved inside the folder go with it. If the Recycle Bin cannot take it, nothing is deleted.
+**Manage → Unregister** keeps your app and settings. **Uninstall** moves the entire app folder to the Recycle Bin or Trash, including anything saved inside. Settings outside the folder stay.
 
 **Q2. What if an update fails or is interrupted?**  
 An app that could not be updated still works in its previous version, and the reason is shown on the right. If your computer stopped during an update, do not open the app or extract files over it. Open UNPM again as the same user, and it completes either the previous or the new version. If Windows reports that recovery is pending, keep the app folder and `%LOCALAPPDATA%\UNPackageManager\recovery-v2`.
@@ -67,7 +67,7 @@ UNPM does not change them. An earlier version may still be unable to read settin
 
 - **Also do this**: Some apps offer shortcuts, a command on `PATH` or opening the manual. Choose them before the app is added.
 - **First-time setup**: A setup action inside a package never runs by itself. UNPM shows its target, arguments, time limit and contents, and runs it only after you tick the confirmation. An action whose earlier result is unknown is marked as such.
-- **Remove**: Choose any of **Take it off the list**, **Remove shortcuts and commands made by UNPM** and **Move the app folder to the Recycle Bin**. Only items that UNPM recorded as its own are removed.
+- **Manage** only cleans up shortcuts and commands recorded by UNPM. For eligible catalog installations, **Clear cache** permanently deletes recognized, rebuildable files. For new installations, this is checked when uninstalling the last registered copy. Once the updated catalog is available, older installations need no reinstall. For older or manually registered copies, select the checkbox to clear the cache during uninstall. Uncheck it if another unregistered copy uses the same cache. Cleanup is unavailable when multiple copies are registered, the app is running or verification fails.
 
 </details>
 

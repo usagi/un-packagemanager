@@ -291,6 +291,7 @@ impl App {
             post_choice,
             remove_opts: unpm_engine::uninstall::UninstallOptions::default(),
             ledger_count: 0,
+            storage: Default::default(),
         });
         Ok(())
     }
@@ -300,7 +301,7 @@ impl App {
             intent,
             post_spec,
             post_choice,
-            mut remove_opts,
+            storage: choice, mut remove_opts,
             ..
         } = self.pending.take().context(crate::language::msg(
             crate::language::Msg::PlacementSelectAgain,
@@ -309,8 +310,9 @@ impl App {
         match intent {
             Intent::Forget(entry) => {
                 remove_opts.enforce_invariants();
+                let plan = choice.plan()?;
                 ensure!(
-                    remove_opts.any_selected(),
+                    remove_opts.any_selected() || plan.is_some(),
                     crate::language::msg(crate::language::Msg::ViewRemoveNothingSelected)
                 );
                 let other_placements: Vec<PathBuf> = self
@@ -319,7 +321,7 @@ impl App {
                     .filter(|r| r.id != entry.id)
                     .map(|r| r.path.clone())
                     .collect();
-                if remove_opts.move_to_trash || remove_opts.remove_side_effects {
+                if remove_opts.move_to_trash || remove_opts.remove_side_effects || plan.is_some() {
                     self.spawn(ActionOrigin::Other, move || {
                         // R3-03: hold external placement lock across the entire uninstall,
                         // including Recycle Bin move after releasing in-dir `.unpm.lock`.
@@ -329,6 +331,15 @@ impl App {
                         } else {
                             None
                         };
+                        if remove_opts.move_to_trash {
+                            storage::check_placement(&base, &entry, false)?;
+                        }
+                        if !remove_opts.any_selected() {
+                            let p = plan.context("missing cache")?;
+                            p.verify(&base, &entry)?;
+                            p.erase()?;
+                            return Ok((crate::language::msg(crate::language::Msg::CacheDone).into(), Some(entry.id)));
+                        }
                         // R2-07: acquire placement lock BEFORE journal.start and only touch
                         // journal records through the lease returned by a successful start().
                         let journal = unpm_engine::journal::OperationJournal::new(&base);
@@ -357,6 +368,7 @@ impl App {
                             }
                         }
                         let mut parts = Vec::new();
+                        if let Some(p) = &plan { p.verify(&base, &entry)?; }
                         if remove_opts.remove_side_effects {
                             match un_packagemanager::post_process::cleanup_placement(
                                 &base,
@@ -450,6 +462,16 @@ impl App {
                             );
                             let _ = journal.clear_if_completed(lease);
                         }
+                        if remove_opts.unregister {
+                            storage::Profile::forget(&base, entry.id)?;
+                        }
+                        if let Some(p) = plan {
+                            let result = if remove_opts.move_to_trash { p.after_uninstall(&base, &entry) } else { p.erase() };
+                            match result {
+                                Ok(()) => parts.push(crate::language::msg(crate::language::Msg::CacheDone).to_owned()),
+                                Err(err) => parts.push(format!("{} ({err:#})", crate::language::msg(crate::language::Msg::CachePartial))),
+                            }
+                        }
                         let summary_msg = match (remove_opts.move_to_trash, remove_opts.unregister) {
                             (true, true) => crate::language::msg(
                                 crate::language::Msg::PlacementTrashedAndRemoved,
@@ -470,6 +492,7 @@ impl App {
                     self.notice = crate::language::msg(crate::language::Msg::ViewRemoveHeading).into();
                 } else {
                     Index::edit(&base, &entry, true)?;
+                    storage::Profile::forget(&base, entry.id)?;
                     self.selected = None;
                     self.reload()?;
                     self.notice = crate::language::msg(
@@ -519,6 +542,7 @@ impl App {
                         .into();
             }
             Intent::New(offer) => {
+                let profile = storage::Profile::from_listing(self.shelf.entries.iter().find(|e| e.product.id == offer.product()));
                 if let Some(entry) = self.shelf.entries.iter().find(|e| e.product.id == offer.policy.id) {
                     unpm_engine::first_run::check_min_unpm(
                         entry.product.min_unpm().as_ref(),
@@ -562,6 +586,7 @@ impl App {
                     let id = Index::register(&base, &path, &m).context(crate::language::msg(
                         crate::language::Msg::PlacementInstalledRegisterAgainInTheLibrary,
                     ))?;
+                    profile.save(&base, id, &path)?;
                     let mut summary = crate::language::format(
                         crate::language::Msg::InstallationComplete,
                         &[("name", &label(&path).to_string())],

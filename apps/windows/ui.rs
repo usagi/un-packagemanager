@@ -84,6 +84,7 @@ enum ActionOrigin {
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Completion {
+    Storage(std::sync::Arc<()>, storage::Scan),
     #[cfg(windows)]
     UpdateIssue(home::Job),
     Wake,
@@ -243,6 +244,7 @@ struct Pending {
     post_choice: PostProcessChoice,
     remove_opts: unpm_engine::uninstall::UninstallOptions,
     ledger_count: usize,
+    storage: storage::Choice,
 }
 fn default_product() -> String {
     portable::PRODUCT.into()
@@ -1116,7 +1118,9 @@ impl App {
                             .count()
                     })
                     .unwrap_or(0);
+                let storage = storage::Choice::start(self, r)?;
                 self.pending = Some(Pending {
+                    storage,
                     path: r.path.clone(),
                     page: 0,
                     intent: Intent::Forget(r.entry.clone()),
@@ -1157,9 +1161,14 @@ impl App {
             ToggleRemoveOption(bit) => {
                 if let Some(task) = &mut self.pending {
                     match bit {
-                        0 => task.remove_opts.unregister = !task.remove_opts.unregister,
-                        1 => task.remove_opts.remove_side_effects = !task.remove_opts.remove_side_effects,
-                        2 => task.remove_opts.move_to_trash = !task.remove_opts.move_to_trash,
+                        0 | 2 | 4 if bit != 4 || task.storage.available() => {
+                            task.remove_opts.unregister = bit != 4;
+                            task.remove_opts.move_to_trash = bit == 2;
+                            task.remove_opts.remove_side_effects = bit == 2 && task.ledger_count > 0;
+                            task.storage.clear = bit == 4 || (bit == 2 && task.storage.default_clear());
+                        }
+                        1 if task.remove_opts.unregister => task.remove_opts.remove_side_effects = !task.remove_opts.remove_side_effects,
+                        3 if task.remove_opts.move_to_trash && task.storage.available() => task.storage.clear = !task.storage.clear,
                         _ => {}
                     }
                     task.remove_opts.enforce_invariants();
