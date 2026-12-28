@@ -236,6 +236,10 @@ impl Running {
         });
         found
     }
+    /// A process at the exact executable path, even before its window is ready.
+    pub fn confirmed_running(&self) -> bool {
+        self.apps.iter().any(Origin::running)
+    }
     pub fn none(&self) -> bool {
         self.apps.is_empty() && !self.hidden
     }

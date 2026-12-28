@@ -256,7 +256,11 @@ impl Sheet<'_> {
     }
 
     pub(super) fn title(&mut self, t: &str, small: bool, w: f32) {
-        self.txt(MARGIN, if small { 62. } else { 70. }, w, if small { 26. } else { 33. }, SERIF, TEXT, t);
+        let mut size = if small { 26. } else { 33. };
+        while size > 20. && self.width(t, size, SERIF) > w {
+            size -= 1.;
+        }
+        self.txt(MARGIN, if small { 62. } else { 70. }, w, size, SERIF, TEXT, t);
     }
 
     pub(super) fn home(&mut self, a: &mut App) {
@@ -433,7 +437,7 @@ impl Sheet<'_> {
             Step::Still(false) => (None, String::new()),
             _ => (Some(Act::CloseApp(j.row)), msg(Msg::CloseAgain).to_owned()),
         };
-        let stop = msg(Msg::HomeStopWaiting);
+        let stop = msg(if j.step == Step::Waiting && a.bundled.is_some() { Msg::CloseLaterButton } else { Msg::HomeStopWaiting });
         let sw = self.chip_width(stop);
         let gold = act.is_some() && matches!(j.step, Step::Waiting | Step::Parts(_));
         let gh = if plan.small { 44. } else { 50. };
@@ -652,10 +656,10 @@ impl Sheet<'_> {
                 acts.push((Act::OpenFolder(id), msg(Msg::HomeFolder), a.gate_state(Act::OpenFolder(id))));
                 acts.push((Act::Forget(id), msg(Msg::HomeRemove), a.gate_state(Act::Forget(id))));
                 let failed = match job.map(|j| &j.step) {
-                    Some(Step::Failed(e)) => Some(e.as_str()),
+                    Some(Step::Failed(e)) => Some(e),
                     _ => None,
                 };
-                let trouble = r.problem.as_deref().or(failed);
+                let trouble = failed.map(|f| f.detail.as_str()).or(r.problem.as_deref());
                 let end = self.side_chips(x, bottom, w, &acts);
                 let mut rows = vec![];
                 if let (Some(o), None) = (offer, trouble) {
@@ -682,8 +686,8 @@ impl Sheet<'_> {
                 let lines = |from: f32| ((end - from) / 21.).floor().max(0.) as usize;
                 if let Some(t) = trouble {
                     let mut ty = y0;
-                    if failed.is_some() {
-                        ty += self.para(x, ty, w, 14., 21., SOFT, msg(Msg::HomeFailedText), 3) + 8.;
+                    if let Some(f) = failed {
+                        ty += self.para(x, ty, w, 14., 21., SOFT, f.kind.note(), 3) + 8.;
                     }
                     self.para(x, ty, w, 13.5, 21., PEACH, t, lines(ty));
                 } else if waiting {
@@ -1112,7 +1116,7 @@ pub(super) fn step_text(step: &Step, to: &str) -> (String, u32) {
         Step::Applying => (msg(Msg::HomeStepApplying).into(), LILAC),
         Step::Done(_) => (format(Msg::HomeStepDone, &[("version", to)]), MINT),
         Step::Left => (msg(Msg::HomeStepLeft).into(), DIM),
-        Step::Failed(_) => (msg(Msg::HomeStepFailed).into(), ROSE),
+        Step::Failed(f) => (f.kind.title().into(), ROSE),
     }
 }
 pub(super) fn summary<'a>(a: &'a App, id: &str) -> &'a str {

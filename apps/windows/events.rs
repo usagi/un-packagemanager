@@ -565,6 +565,22 @@ impl ApplicationHandler<Completion> for App {
                 }
                 return;
             }
+            #[cfg(windows)]
+            Completion::UpdateIssue(job) => {
+                self.busy = false;
+                self.progress = None;
+                self.cancel_flag = None;
+                self.manual = None;
+                self.ack = false;
+                self.notice.clear();
+                self.batch = Some(home::Batch::finished(job));
+                self.end_batch();
+                self.pressed = None;
+                self.focus = None;
+                self.regions.clear();
+                if let Some(w) = &self.win { w.request_redraw(); }
+                return;
+            }
             Completion::Action(origin, msg) => (origin, msg),
         };
         let (origin, msg) = msg;
@@ -574,6 +590,7 @@ impl ApplicationHandler<Completion> for App {
         self.progress = None;
         self.cancel_flag = None;
         self.done = msg.is_ok() && origin == ActionOrigin::Update;
+        if !self.done { self.transition = None; }
         let next_notice = match &msg {
             Ok((text, id)) => {
                 if let Some(id) = id {
@@ -599,6 +616,7 @@ impl ApplicationHandler<Completion> for App {
             self.rows.clear();
             self.selected = None;
         }
+        self.confirm_reopen();
         // A placement that has just been added has not been checked yet.
         if self.bundled.is_none()
             && let Err(e) = self.refresh_all_library_feeds(false)

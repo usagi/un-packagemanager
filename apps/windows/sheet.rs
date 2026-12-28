@@ -1,10 +1,12 @@
 pub const W: f32 = 1000.;
 pub const H: f32 = 640.;
 pub const BG: u32 = 0x100f20;
+// Keep the gift's warm gold and the app's status colors on the shared night palette.
+const NIGHT: un_artdesign_theme::Surface = un_artdesign_theme::Theme::AnnularEclipse.base();
 pub const GOLD: u32 = 0xffd277;
-pub const LILAC: u32 = 0xcbb7ff;
-const TEXT: u32 = 0xfff6e7;
-const SOFT: u32 = 0xd4cfe7;
+pub const LILAC: u32 = NIGHT.focus;
+const TEXT: u32 = NIGHT.text;
+const SOFT: u32 = NIGHT.secondary;
 const DIM: u32 = 0xaca6c8;
 const LINE: u32 = 0x38334f;
 const CARD: u32 = 0x19172e;

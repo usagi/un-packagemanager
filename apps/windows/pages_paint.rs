@@ -25,10 +25,14 @@ impl Sheet<'_> {
         let state = a.feed_state_for(&r.product);
         let (title, sub) = if a.busy {
             (Msg::HomeUpdating, msg(Msg::HomeUpdatingSub).to_owned())
+        } else if a.done && r.problem.is_none()
+            && let Some(home::Transition { row, from, to, reopened }) = &a.transition
+            && *row == r.id && *to == r.version
+        {
+            let status = if *reopened { msg(Msg::UpdateReopened) } else { msg(Msg::HomeUpdatedSub) };
+            (if from > to { Msg::PageReturned } else { Msg::PageUpdated }, format!("{from} → {to}  ·  {status}"))
         } else if offer.is_some() {
             (Msg::PageArrived, msg(Msg::HomeArrivedSub).to_owned())
-        } else if a.done {
-            (Msg::PageUpdated, msg(Msg::HomeUpdatedSub).to_owned())
         } else if r.problem.is_some() {
             (Msg::PageProblem, msg(Msg::HomeProblemSub).to_owned())
         } else {
@@ -95,8 +99,7 @@ impl Sheet<'_> {
             if j.step.waits() || j.step == home::Step::Closing {
                 self.waiting_side(a, j, x, y, w, end);
             } else if let home::Step::Failed(e) = &j.step {
-                let y = y + self.para(x, y, w, 14., 21., SOFT, msg(Msg::HomeFailedText), 3) + 8.;
-                self.para(x, y, w, 13.5, 21., PEACH, e, ((end - y) / 21.).max(0.) as usize);
+                self.para(x, y, w, 13.5, 21., PEACH, &e.detail, ((end - y) / 21.).max(0.) as usize);
             } else if let Some(o) = &offer {
                 self.changes(o, o.version > r.version, x, y, w, end);
             }

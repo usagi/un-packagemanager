@@ -79,6 +79,8 @@ UNPM does not change them. An earlier version may still be unable to read settin
   - To close it yourself, use the × of its window. If UNPM says that it is still running, it stays in the corner of the taskbar: click the “∧” there, right-click the icon of the app and choose “Quit”. UNPM shows the same steps as a moving picture.
   - If only part of the app is running, select **Open**, then quit the app.
   - If another app, such as an AI app, uses a part of the app, UNPM shows its name. Quit that app and the update continues. Some parts can be updated without waiting. In that case, open the other app again later to use the new version.
+  - If you opened the update from the app, save your work first. Choose **Later** to keep working.
+  - **Updated but could not start** means the new version is installed. Check the error before reopening the app. If you see **Recovery required**, leave the app closed and reopen UNPM.
   - Select **Stop waiting** to leave the app on its current version.
 - **GNU/Linux**: The new version is placed beside the current one, so the app can stay open. The new version is used after you open the app again.
 

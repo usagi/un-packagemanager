@@ -84,6 +84,8 @@ enum ActionOrigin {
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Completion {
+    #[cfg(windows)]
+    UpdateIssue(home::Job),
     Wake,
     OpenUri(unpm_engine::ipc::UnpmUri),
     SelfUpdated(semver::Version),
@@ -131,6 +133,7 @@ struct App {
     ack: bool,
     busy: bool,
     done: bool,
+    transition: Option<home::Transition>,
     notice: String,
     history: std::collections::VecDeque<String>,
     bundled: Option<PathBuf>,
@@ -289,6 +292,7 @@ impl App {
             ack: false,
             busy: false,
             done: false,
+            transition: None,
             notice: notes.join(" / "),
             history: notes.into_iter().filter(|s| !s.is_empty()).collect(),
             bundled,
@@ -1394,17 +1398,32 @@ impl App {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_worker = cancel.clone();
         let progress_proxy = proxy.clone();
+        let target = if origin == ActionOrigin::Update {
+            self.row().zip(self.candidate()).map(|(r, o)| home::Transition {
+                row: r.id, from: r.version.clone(), to: o.version.clone(), reopened: false,
+            })
+        } else { None };
+        #[cfg(windows)]
+        let job = target.as_ref().zip(self.row()).map(|(t, r)| home::Job {
+            row: t.row, name: self.app_name(r), product: r.product.clone(),
+            from: t.from.clone(), to: t.to.clone(), step: home::Step::Queued,
+        });
         std::thread::Builder::new().spawn(move || {
             let mut emit = |p: portable::TransferProgress| {
                 let _ = progress_proxy.send_event(Completion::Progress(p));
             };
-            let _ = proxy.send_event(Completion::Action(
-                origin,
-                op(&cancel_worker, &mut emit).map_err(|e| format!("{e:#}")),
-            ));
+            let result = op(&cancel_worker, &mut emit);
+            #[cfg(windows)]
+            if let (Some(mut job), Err(e)) = (job, &result) && e.is::<home::Issue>() {
+                job.step = home::Step::Failed(home::Failure::from_error(e));
+                let _ = proxy.send_event(Completion::UpdateIssue(job));
+                return;
+            }
+            let _ = proxy.send_event(Completion::Action(origin, result.map_err(|e| format!("{e:#}"))));
         })?;
         self.busy = true;
         self.progress = Some(portable::TransferProgress::Downloading { done: 0, total: 0 });
+        self.transition = target;
         self.cancel_flag = Some(cancel);
         self.record_notice(crate::language::msg(
             crate::language::Msg::ManagerVerifyingAndApplyingThePackageKeep,

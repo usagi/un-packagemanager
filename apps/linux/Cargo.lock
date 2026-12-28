@@ -1695,6 +1695,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "un-artdesign-theme"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b95ce7828b3009ff3e94e60010fbf1ef621d5ff36235f2eb46669368b2500a01"
+dependencies = [
+ "unuit",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1741,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "unpm-linux"
-version = "2.10.0"
+version = "2.11.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1756,6 +1765,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "un-artdesign-theme",
  "unpm-build",
  "unpm-engine",
  "unuit",
@@ -1811,9 +1821,9 @@ dependencies = [
 
 [[package]]
 name = "unuit-ui"
-version = "4.2.0"
+version = "4.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31d5b63d61054baf78187d84be41abd31c655fe6bc4c6683860a4befff34097"
+checksum = "77b138de148925a6c28e1e367d98c7830f572b08f919a33f915d179e077c0c10"
 dependencies = [
  "toml",
  "unuit",

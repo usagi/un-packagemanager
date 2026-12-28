@@ -97,7 +97,76 @@ pub enum Step {
     Done(Vec<String>),
     /// Stopped by the user before anything changed.
     Left,
-    Failed(String),
+    Failed(Failure),
+}
+
+/// A verified installation and a successful process launch are separate outcomes.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Issue {
+    Unchanged, Restored, Recovery, Start, Registration, Unknown,
+}
+
+impl Issue {
+    pub fn installed(self) -> bool {
+        matches!(self, Self::Start | Self::Registration)
+    }
+    pub fn title(self) -> &'static str {
+        use crate::language::{Msg, msg};
+        msg(match self {
+            Self::Unchanged => Msg::HomeStepFailed,
+            Self::Restored => Msg::UpdateRestored,
+            Self::Recovery => Msg::UpdateRecovery,
+            Self::Start => Msg::UpdateLaunchError,
+            Self::Registration => Msg::UpdateSyncError,
+            Self::Unknown => Msg::UpdateCheck,
+        })
+    }
+    pub fn note(self) -> &'static str {
+        use crate::language::{Msg, msg};
+        msg(match self {
+            Self::Unchanged | Self::Restored => Msg::UpdateKept,
+            Self::Recovery => Msg::UpdateRecoveryNote,
+            Self::Start => Msg::UpdateLaunchNote,
+            Self::Registration => Msg::UpdateSyncNote,
+            Self::Unknown => Msg::UpdateCheckNote,
+        })
+    }
+}
+impl std::fmt::Display for Issue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    pub kind: Issue,
+    pub detail: String,
+}
+impl Failure {
+    pub fn from_error(e: &anyhow::Error) -> Self {
+        let kind = e.downcast_ref::<Issue>().copied().unwrap_or(Issue::Unknown);
+        let detail = if e.is::<Issue>() {
+            e.chain().skip(1).map(ToString::to_string).collect::<Vec<_>>().join(": ")
+        } else {
+            format!("{e:#}")
+        };
+        Self { kind, detail }
+    }
+}
+
+#[test]
+fn launch_failure_keeps_the_install_outcome() {
+    let e = anyhow::anyhow!("launch denied").context(Issue::Start);
+    let failure = Failure::from_error(&e);
+    assert_eq!(failure.kind, Issue::Start);
+    assert_eq!(failure.detail, "launch denied");
+    assert!(failure.kind.installed());
+    assert!(!Step::Failed(failure).done());
+    for kind in [Issue::Recovery, Issue::Unchanged, Issue::Restored, Issue::Unknown] {
+        assert!(!kind.installed());
+    }
 }
 
 impl Step {
@@ -108,6 +177,14 @@ impl Step {
     pub fn waits(&self) -> bool {
         matches!(self, Self::Waiting | Self::Asking | Self::Still(_) | Self::Parts(_))
     }
+}
+
+/// Bound to the placement and the exact version that was requested.
+pub struct Transition {
+    pub row: u32,
+    pub from: semver::Version,
+    pub to: semver::Version,
+    pub reopened: bool,
 }
 
 pub struct Job {
@@ -133,6 +210,10 @@ pub struct Batch {
     pub running: bool,
 }
 impl Batch {
+    #[cfg(windows)]
+    pub fn finished(job: Job) -> Self {
+        Self { jobs: vec![job], cancel: Default::default(), asks: Default::default(), running: false }
+    }
     pub fn count(&self, f: impl Fn(&Step) -> bool) -> usize {
         self.jobs.iter().filter(|j| f(&j.step)).count()
     }
@@ -227,7 +308,7 @@ fn work(update: Updater, mut left: Vec<Task>, asks: &Asks, cancel: &AtomicBool, 
                     left.push(t);
                     continue;
                 }
-                None => Step::Failed(format!("{e:#}")),
+                None => Step::Failed(Failure::from_error(&e)),
             },
         };
         tell(t.at, step);
@@ -354,7 +435,7 @@ impl App {
                     tasks.push(Task { at: jobs.len(), row: r.clone(), offer: offer.clone(), asked: false, step: Step::Waiting });
                     Step::Queued
                 }
-                Err(e) => Step::Failed(e.to_string()),
+                Err(e) => Step::Failed(Failure { kind: Issue::Unknown, detail: e.to_string() }),
             };
             jobs.push(Job {
                 row: r.id,
@@ -416,7 +497,7 @@ impl App {
                 use crate::language::{Msg, format};
                 match &j.step {
                     Step::Done(_) => Some(format(if j.to < j.from { Msg::PageLogReturned } else { Msg::HomeLogDone }, &[("name", &j.name), ("version", &j.to.to_string())])),
-                    Step::Failed(e) => Some(format(Msg::HomeLogFailed, &[("name", &j.name), ("error", e)])),
+                    Step::Failed(e) => Some(format(Msg::UpdateLogIssue, &[("name", &j.name), ("result", &e.kind.title()), ("error", &e.detail)])),
                     _ => None,
                 }
             })
@@ -424,6 +505,10 @@ impl App {
         let done: Vec<u32> = b.jobs.iter().filter(|j| j.step.done()).map(|j| j.row).collect();
         // The window of one app has its own page for this.
         self.done = self.bundled.is_some() && done.len() == b.jobs.len();
+        self.transition = self.done.then(|| {
+            let j = &b.jobs[0];
+            Transition { row: j.row, from: j.from.clone(), to: j.to.clone(), reopened: false }
+        });
         let told = self.done && b.jobs.iter().all(|j| j.step == Step::Done(vec![]));
         if told || b.jobs.iter().all(|j| j.step == Step::Left) {
             self.batch = None;
@@ -432,7 +517,17 @@ impl App {
         if let Err(e) = self.reload() {
             self.record_notice(format!("{e:#}"));
         }
+        self.confirm_reopen();
         done.into_iter().for_each(|id| self.offer_first_run(id, true));
+    }
+    pub fn confirm_reopen(&mut self) {
+        #[cfg(windows)]
+        if self.done && let Some(t) = self.transition.as_mut()
+            && let Some(r) = self.rows.iter().find(|r| r.id == t.row && r.version == t.to && r.problem.is_none())
+            && let Some(exe) = r.manifest.as_ref().and_then(|m| m.executable().ok())
+        {
+            t.reopened = origin::Running::find(&r.path, &exe).confirmed_running();
+        }
     }
     pub fn heading(&self) -> Heading {
         use crate::language::{Msg, format, msg};
@@ -478,6 +573,16 @@ impl App {
             }
             if b.running {
                 return say(msg(Msg::HomeUpdating).into(), msg(Msg::HomeUpdatingSub).into());
+            }
+            let issues = b.count(|s| matches!(s, Step::Failed(_)));
+            if issues > 0 {
+                if let [Job { step: Step::Failed(f), .. }] = b.jobs.as_slice() {
+                    return say(f.kind.title().into(), f.kind.note().into());
+                }
+                let installed = done + b.count(|s| matches!(s, Step::Failed(f) if f.kind.installed()));
+                return say(msg(Msg::UpdateAttention).into(), format(Msg::UpdateSummary, &[
+                    ("installed", &installed.to_string()), ("check", &issues.to_string()),
+                ]));
             }
             let rest = b.jobs.len() - done;
             return match (done, rest) {

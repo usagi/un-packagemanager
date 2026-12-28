@@ -40,6 +40,12 @@ impl Sheet<'_> {
         self.hit(Search, b);
         let t = q.display().text.into_owned();
         if t.is_empty() && self.focus != Some(Search) {
+            let hint = crate::language::msg(crate::language::Msg::ViewSearchNameOrVersionCtrlF);
+            let hint = if self.width(hint, 14., 0) <= w - 50. {
+                hint
+            } else {
+                crate::language::msg(crate::language::Msg::SearchCompact)
+            };
             self.txt(
                 x + 40.,
                 y + 9.,
@@ -47,7 +53,7 @@ impl Sheet<'_> {
                 14.,
                 0,
                 DIM,
-                crate::language::msg(crate::language::Msg::ViewSearchNameOrVersionCtrlF),
+                hint,
             );
             return None;
         }

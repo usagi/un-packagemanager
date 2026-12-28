@@ -82,8 +82,25 @@ pub fn stays(r: &Install, offer: &Offer, e: &anyhow::Error) -> Option<Step> {
     if let Some(Stays(step)) = e.downcast_ref() {
         return Some(step.clone());
     }
-    // Opened again while the package was being fetched.
-    (!e.is::<Restarted>() && blocks_update(r, offer) && validate(r).is_ok()).then_some(Step::Waiting)
+    // Only a new file lock can mean the app reopened during transfer.
+    // A running app must not hide a download or package verification error.
+    (could_be_reopened(e) && blocks_update(r, offer) && validate(r).is_ok()).then_some(Step::Waiting)
+}
+
+fn could_be_reopened(e: &anyhow::Error) -> bool {
+    !e.is::<Restarted>() && !e.is::<home::Issue>()
+        && matches!(e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error), Some(32 | 1224))
+}
+
+#[test]
+fn waiting_requires_a_file_lock_error() {
+    assert!(!could_be_reopened(&anyhow::anyhow!("package mismatch")));
+    let failure = |code| anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("opening file");
+    assert!(!could_be_reopened(&failure(5)));
+    for code in [32, 1224] {
+        assert!(could_be_reopened(&failure(code)));
+        assert!(!could_be_reopened(&failure(code).context(Restarted)));
+    }
 }
 
 /// Close the app at the user's word. The package is ready, so it stays here until the app ends.
@@ -209,11 +226,19 @@ pub fn update_one(
     if let Err(e) = result {
         if closed || reopen && !in_use(&r.path, &expected, Some(offer)) {
             return match portable::resume_previous(&r.path, &expected, || launch(&r.path)) {
-                Ok(()) => Err(e.context(Restarted)),
-                Err(f) => Err(e.context(format(Msg::AutoRecoveryFailed, &[("error", &format!("{f:#}"))]))),
+                Ok(()) => Err(e.context(Restarted).context(home::Issue::Restored)),
+                Err(f) => Err(e.context(format(Msg::AutoRecoveryFailed, &[("error", &format!("{f:#}"))])).context(home::Issue::Recovery)),
             };
         }
-        return Err(e);
+        if e.is::<Stays>() || was_cancelled(&e) || could_be_reopened(&e) {
+            return Err(e);
+        }
+        let kind = if validate(r).and_then(|m| m.verify(&r.path)).is_ok() {
+            home::Issue::Unchanged
+        } else {
+            home::Issue::Recovery
+        };
+        return Err(e.context(kind));
     }
     let new = Manifest::load(&r.path)?;
     ensure!(new.version == offer.version, msg(Msg::ManagerInstalledVersionMismatch));
@@ -229,9 +254,15 @@ pub fn update_one(
         Ok(())
     });
     if closed || reopen {
-        launch(&r.path).context(msg(Msg::ManagerUpdatedButStartupFailed))?;
+        launch(&r.path).map_err(|e| {
+            if let Some(code @ (193 | 216)) = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) {
+                anyhow::anyhow!("{} (Windows {code})", msg(Msg::InvalidAppImage))
+            } else {
+                e
+            }
+        }).context(home::Issue::Start)?;
     }
-    registered.context(msg(Msg::ManagerUpdatedButLibrarySyncFailed))?;
+    registered.context(msg(Msg::ManagerUpdatedButLibrarySyncFailed)).context(home::Issue::Registration)?;
     Ok(Updated { closed, later })
 }
 
