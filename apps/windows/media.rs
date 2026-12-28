@@ -248,6 +248,9 @@ impl App {
         if self.shelf.entries.is_empty() {
             return Ok(());
         }
+        if self.product != i % self.shelf.entries.len() {
+            self.install_channel = Channel::Stable;
+        }
         self.product = i % self.shelf.entries.len();
         self.close_photo();
         // Typing in the search moves the choice too, and must go on.

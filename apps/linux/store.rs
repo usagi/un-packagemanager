@@ -410,7 +410,7 @@ impl LinuxCatalogStore {
             .join("index.json")
             .metadata()
             .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(86_400)))
+            .is_ok_and(|t| t.elapsed().is_ok_and(data::recent_catalog))
     }
 
     /// A listed picture, checked against its digest and kept for the next start.

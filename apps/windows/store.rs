@@ -223,7 +223,7 @@ impl Store {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d < Duration::from_secs(86400))
+            .is_some_and(catalog::recent_catalog)
     }
     pub fn refresh(&self) -> Result<Vec<Entry>> {
         let lock = fs::File::options()

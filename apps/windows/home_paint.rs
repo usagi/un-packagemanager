@@ -500,8 +500,8 @@ impl Sheet<'_> {
         }
         let arrived = a.arrived();
         if arrived.is_empty() {
-            if !a.rows.is_empty() || a.shelf.entries.is_empty() {
-                plain(self, Act::Reload, msg(Msg::HomeCheckAgain));
+            if a.bundled.is_none() || !a.rows.is_empty() || a.shelf.entries.is_empty() {
+                plain(self, Act::Reload, msg(if a.bundled.is_none() { Msg::CheckCatalog } else { Msg::HomeCheckAgain }));
                 self.mid(plan.cx, note_y - 6., plan.width, 13., 0, DIM, msg(Msg::HomeBoxNote));
             }
             return;
@@ -574,7 +574,8 @@ impl Sheet<'_> {
                 }
                 Pick::New(i) => {
                     let p = &a.shelf.entries[i].product;
-                    (p.id.clone(), p.name.clone(), msg(Msg::HomeTileAdd).to_owned(), 0x9d96ba)
+                    let (label, color) = if a.preview_only(&p.id) { (Msg::PreviewOnly, LILAC) } else { (Msg::HomeTileAdd, 0x9d96ba) };
+                    (p.id.clone(), p.name.clone(), msg(label).to_owned(), color)
                 }
                 Pick::Found(i) => {
                     let f = &a.found[i];
@@ -711,8 +712,11 @@ impl Sheet<'_> {
             Pick::New(i) => {
                 let Some(e) = a.shelf.entries.get(i) else { return };
                 let p = &e.product;
+                let only = a.preview_only(&p.id);
+                let get = msg(if only { Msg::GetPreview } else { Msg::HomeGet });
                 let offer = a.install_offer();
                 let line = match offer {
+                    Some(o) if only => format!("{} · {}", msg(Msg::PreviewOnly), o.version),
                     Some(o) => o.version.to_string(),
                     None if a.feed_state_for(&p.id) == FeedState::Ready => msg(Msg::HomeNoOffer).to_owned(),
                     None => a.status_for(&p.id).to_owned(),
@@ -721,7 +725,7 @@ impl Sheet<'_> {
                 let main = a.arrived().is_empty() && a.batch.is_none();
                 let mut acts = vec![];
                 if !main {
-                    acts.push((Act::Install, msg(Msg::HomeGet), a.gate_state(Act::Install)));
+                    acts.push((Act::Install, get, a.gate_state(Act::Install)));
                 }
                 let mut end = bottom;
                 if !acts.is_empty() {
@@ -729,18 +733,23 @@ impl Sheet<'_> {
                 }
                 if main {
                     end -= 54.;
-                    self.gold(Act::Install, area(x, end, w, 46.), msg(Msg::HomeGet), &a.gate_state(Act::Install));
+                    self.gold(Act::Install, area(x, end, w, 46.), get, &a.gate_state(Act::Install));
                     end -= 14.;
                 }
-                // Which versions to receive is chosen before installing.
-                let half = (w - 8.) * 0.5;
-                end -= 42.;
-                for (k, (c, t)) in [(Channel::Stable, Msg::HomeStable), (Channel::Preview, Msg::HomePreview)].into_iter().enumerate() {
-                    let b = area(x + k as f32 * (half + 8.), end, half, 34.);
-                    self.segment(Act::SetChannel(c), b, msg(t), a.install_channel == c, a.gate_state(Act::SetChannel(c)) == GateState::Ready);
+                if only {
+                    end -= 50.;
+                    self.para(x, end, w, 13., 19., SOFT, msg(Msg::PreviewSubscription), 2);
+                } else {
+                    // Which versions to receive is chosen before installing.
+                    let half = (w - 8.) * 0.5;
+                    end -= 42.;
+                    for (k, (c, t)) in [(Channel::Stable, Msg::HomeStable), (Channel::Preview, Msg::HomePreview)].into_iter().enumerate() {
+                        let b = area(x + k as f32 * (half + 8.), end, half, 34.);
+                        self.segment(Act::SetChannel(c), b, msg(t), a.install_channel == c, a.gate_state(Act::SetChannel(c)) == GateState::Ready);
+                    }
+                    end -= 28.;
+                    self.txt(x, end, w, 13., 1, DIM, msg(Msg::HomeReceive));
                 }
-                end -= 28.;
-                self.txt(x, end, w, 13., 1, DIM, msg(Msg::HomeReceive));
                 end -= 8.;
                 let used = self.para(x, y0, w, 14., 21., SOFT, summary(a, &p.id), 4);
                 // In a low window the pictures take the place of the size, which the next page shows.

@@ -390,7 +390,7 @@ impl Sheet<'_> {
                 } else {
                     Msg::PageInstallText
                 };
-                (Msg::PageInstall, msg(text), msg(Msg::HomeGet))
+                (Msg::PageInstall, msg(text), msg(if o.prerelease { Msg::GetPreview } else { Msg::HomeGet }))
             }
             Intent::Migrate(o) => (
                 Msg::PageMigrate,

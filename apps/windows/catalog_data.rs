@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// Bound repeat searches on quick restarts. Explicit refresh bypasses this.
+pub fn recent_catalog(age: std::time::Duration) -> bool {
+    age < std::time::Duration::from_secs(10 * 60)
+}
+
+#[test]
+fn catalog_refresh_boundary() {
+    assert!(recent_catalog(std::time::Duration::from_secs(599)));
+    assert!(!recent_catalog(std::time::Duration::from_secs(600)));
+}
+
 pub const FILE: &str = "unpm-catalog.toml";
 pub const MAX_DOC: u64 = 64 * 1024;
 pub const MAX_IMAGE: u64 = 8 << 20;

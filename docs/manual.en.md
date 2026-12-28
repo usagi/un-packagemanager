@@ -11,7 +11,7 @@ UNPackageManager (UNPM) adds the apps of the U.N. series and updates them togeth
    - Windows x64: extract `un-packagemanager-VERSION-windows-x86_64.zip` and open `un-packagemanager.exe`
    - GNU/Linux x86_64: extract `un-packagemanager-VERSION-linux-x86_64.tar.gz` and run `./un-packagemanager`
 2. **Get an app**  
-   Choose an app under **More apps** at the bottom and select **Get** or **Get this app** on the right. Check the folder and confirm.
+   Choose an app under **More apps** at the bottom and select **Get** or **Get this app** on the right. Check the folder and confirm. For an app marked **Preview only**, select **Get preview** and check the version and folder. Only this copy will receive future preview offers. If a new app is missing, select **Check apps and catalog**.
 3. **Update when something arrives**  
    The box opens when new versions arrive. Select the golden **Update all** button to update them one after another. You can keep using the current versions until then.
 

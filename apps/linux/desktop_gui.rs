@@ -516,7 +516,7 @@ impl App {
         match intent {
             Intent::New(offer) => {
                 let src = self.source.inner.clone();
-                let channel = self.install_channel;
+                let channel = if offer.prerelease { Channel::Preview } else { self.install_channel };
                 let name = self.shelf.title(offer.product()).to_owned();
                 self.spawn_with_progress(ActionOrigin::Install, move |cancel, tell| {
                     ensure!(

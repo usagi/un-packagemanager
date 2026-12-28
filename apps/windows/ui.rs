@@ -485,10 +485,26 @@ impl App {
         })?;
         Ok(())
     }
+    fn preview_only(&self, id: &str) -> bool {
+        let offers = self.offers_for_product(id);
+        self.feed_state_for(id) == FeedState::Ready
+            && !offers.is_empty()
+            && offers.iter().all(|o| o.prerelease)
+    }
     fn install_offer(&self) -> Option<&Offer> {
         let id = self.catalog_id();
         let offers = self.offers_for_product(id);
-        offers.get(channels::candidate(offers, None, self.install_channel)?)
+        if self.feed_state_for(id) != FeedState::Ready {
+            return None;
+        }
+        // Only new installs have a dedicated preview-only action. Never change
+        // the default for other products or the channel of an existing copy.
+        let channel = if self.on_new() && self.preview_only(id) {
+            Channel::Preview
+        } else {
+            self.install_channel
+        };
+        offers.get(channels::candidate(offers, None, channel)?)
     }
     fn push_history(&mut self, msg: &str) {
         let trimmed = msg.trim();

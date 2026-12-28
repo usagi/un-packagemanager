@@ -527,7 +527,7 @@ impl App {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 let src = self.source.clone();
-                let channel = self.install_channel;
+                let channel = if offer.prerelease { Channel::Preview } else { self.install_channel };
                 let prod_name = self.shelf.title(&offer.policy.id).to_owned();
                 self.spawn_with_progress(ActionOrigin::Install, move |cancel, on_progress| {
                     for dir in path
