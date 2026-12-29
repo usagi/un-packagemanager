@@ -170,7 +170,8 @@ fn blocked_by(root: &Path, name: &str, old: &BTreeMap<String, String>) -> Result
 
 fn validate_manifest_fields(m: &Manifest, policy: &Policy) -> Result<()> {
     ensure!(
-        matches!(m.schema, 2 | 3) && m.repository == policy.repo && m.target == TARGET,
+        matches!(m.schema, 2 | 3) && m.id == policy.id
+            && unpm_engine::binding::same_origin(&m.id, policy.repository_id, &m.repository, &policy.repo) && m.target == TARGET,
         crate::language::msg(crate::language::Msg::PackageIoProductOrPlatformMismatch)
     );
     if m.schema == 2 {
@@ -454,10 +455,15 @@ impl Source {
                 out.extend(entries.into_iter().filter_map(|r| r.offer(&policy)));
             }
             Self::Github => {
+                let endpoint = if policy.repository_id == unpm_engine::binding::CONNECT_REPOSITORY {
+                    format!("repositories/{}", policy.repository_id)
+                } else {
+                    format!("repos/{repo}")
+                };
                 for page in 1..=20 {
                     let data = fetch(
                         &format!(
-                            "https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
+                            "https://api.github.com/{endpoint}/releases?per_page=100&page={page}"
                         ),
                         8 << 20,
                     )?;
@@ -510,6 +516,23 @@ impl Source {
                         || offer.tag == format!("v{}", offer.version),
                     crate::language::msg(crate::language::Msg::PackageIoTagMismatch)
                 );
+                // Never download from a recycled old name, even with a stale index.
+                let repo = if offer.policy.repository_id == unpm_engine::binding::CONNECT_REPOSITORY {
+                    let info: serde_json::Value = serde_json::from_slice(&fetch(
+                        &format!("https://api.github.com/repositories/{}", offer.policy.repository_id),
+                        1 << 20,
+                    )?)?;
+                    let current = info["full_name"].as_str().unwrap_or_default();
+                    ensure!(
+                        info["id"] == offer.policy.repository_id && info["owner"]["id"] == 115972
+                            && info["owner"]["login"] == "usagi"
+                            && unpm_engine::binding::same_origin(&offer.policy.id, offer.policy.repository_id, repo, current),
+                        crate::language::msg(crate::language::Msg::StoreProductRegistrationChanged)
+                    );
+                    current.to_owned()
+                } else {
+                    repo.clone()
+                };
                 fetch_with_progress(
                     &format!(
                         "https://github.com/{repo}/releases/download/{}/{name}",
@@ -879,7 +902,9 @@ pub fn apply_with_shutdown_progress(
     let fresh = staging.path().join("new");
     fs::create_dir(&fresh)?;
     ensure!(
-        expected.id == offer.policy.id && expected.repository == offer.policy.repo,
+        expected.id == offer.policy.id && unpm_engine::binding::same_origin(
+            &expected.id, offer.policy.repository_id, &expected.repository, &offer.policy.repo,
+        ),
         crate::language::msg(crate::language::Msg::PackageIoCannotSwitchProductsDuringAnUpdate)
     );
     let next = source.unpack_with_progress(offer, expected, &fresh, cancel, on_progress)?;
@@ -1032,6 +1057,7 @@ fn schema3_manifest_supports_min_unpm_executable_and_first_run() {
     let policy = Policy {
         id: "demo".into(),
         repo: "usagi/demo".into(),
+        repository_id: 42,
         executable: "old-demo.exe".into(),
         files: vec!["old-demo.exe".into()],
         shared: vec![],

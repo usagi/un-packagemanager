@@ -323,12 +323,15 @@ impl LinuxCatalogStore {
         let mut valid = Vec::with_capacity(entries.len());
         for e in entries {
             // R2-10: re-validate every cached product so corrupt/invalid min-unpm cannot bypass checks.
+            if !unpm_engine::binding::allowed_origin(&e.product.id, e.repository_id, &e.repo) {
+                continue;
+            }
             if let Err(err) = e.product.validate() {
                 eprintln!("cached catalog entry rejected for {}: {err:#}", e.product.id);
                 continue;
             }
             if let Ok(Some(pinned)) = self.bindings.load(&e.product.id)
-                && (pinned.repository_id != e.repository_id || pinned.repo != e.repo)
+                && !pinned.matches_origin(e.repository_id, &e.repo)
             {
                 eprintln!(
                     "catalog binding conflict isolated for {}: {} ({}) vs {} ({})",
@@ -388,8 +391,7 @@ impl LinuxCatalogStore {
                 continue;
             }
             if let Ok(Some(binding)) = self.bindings.load(&old.product.id)
-                && binding.repository_id == old.repository_id
-                && binding.repo == old.repo
+                && binding.matches_origin(old.repository_id, &old.repo)
             {
                 seen_ids.insert(old.product.id.clone());
                 accepted.push(old);
@@ -439,7 +441,7 @@ impl LinuxCatalogStore {
         if let Some(e) = entries.into_iter().find(|e| e.product.id == id) {
             if let Ok(Some(pinned)) = self.bindings.load(id) {
                 ensure!(
-                    pinned.repository_id == e.repository_id && pinned.repo == e.repo,
+                    pinned.matches_origin(e.repository_id, &e.repo),
                     "catalog binding conflict for {id}"
                 );
             }

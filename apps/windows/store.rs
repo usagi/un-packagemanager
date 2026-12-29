@@ -16,6 +16,7 @@ use std::{
 pub struct Policy {
     pub id: String,
     pub repo: String,
+    pub repository_id: u64,
     pub executable: String,
     pub files: Vec<String>,
     /// Files that other apps use by themselves.
@@ -71,7 +72,7 @@ impl Policy {
             .map_err(|err| anyhow::anyhow!("{err}"))?
         {
             ensure!(
-                pinned.repository_id == e.repository_id && pinned.repo == e.repo,
+                pinned.matches_origin(e.repository_id, &e.repo),
                 crate::language::msg(crate::language::Msg::StoreProductRegistrationChanged)
             );
         }
@@ -83,7 +84,7 @@ fn policy(e: &Entry) -> Result<Policy> {
     p.validate()?;
     p.check_origin(&e.repo)?;
     ensure!(
-        e.repository_id != 0 && catalog::repo_ok(&e.repo),
+        unpm_engine::binding::allowed_origin(&p.id, e.repository_id, &e.repo) && catalog::repo_ok(&e.repo),
         crate::language::msg(crate::language::Msg::DiagnosticInvalidRepository)
     );
     let spec = p.platform.windows.as_ref().context(crate::language::msg(
@@ -94,6 +95,7 @@ fn policy(e: &Entry) -> Result<Policy> {
     let result = Policy {
         id: p.id.clone(),
         repo: e.repo.clone(),
+        repository_id: e.repository_id,
         executable: spec.executable.clone(),
         files,
         shared: p.shared()?,
@@ -201,7 +203,7 @@ impl Store {
                 continue;
             }
             if let Ok(Some(binding)) = self.bindings.load(&p.id)
-                && (e.repository_id != binding.repository_id || e.repo != binding.repo)
+                && !binding.matches_origin(e.repository_id, &e.repo)
             {
                 eprintln!(
                     "catalog binding conflict isolated for {}: {} ({}) vs {} ({})",
@@ -268,8 +270,7 @@ impl Store {
                 continue;
             }
             if let Ok(Some(binding)) = self.bindings.load(&old.product.id)
-                && binding.repository_id == old.repository_id
-                && binding.repo == old.repo
+                && binding.matches_origin(old.repository_id, &old.repo)
             {
                 seen_ids.insert(old.product.id.clone());
                 accepted.push(old);

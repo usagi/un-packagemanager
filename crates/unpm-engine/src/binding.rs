@@ -23,7 +23,29 @@ pub struct CatalogBinding {
     pub executable: Option<String>,
 }
 
+pub const CONNECT_REPOSITORY: u64 = 698916230;
+const OLD: &str = "usagi/un-virtual-avatar-connect";
+const NEW: &str = "usagi/un-connect";
+
+pub fn allowed_repository(number: u64, repo: &str) -> bool {
+    number != 0 && (number == CONNECT_REPOSITORY) == matches!(repo, OLD | NEW)
+}
+
+/// Reserve both names and both identifiers, including on first discovery.
+pub fn allowed_origin(id: &str, number: u64, repo: &str) -> bool {
+    allowed_repository(number, repo) && (id == "un-connect") == (number == CONNECT_REPOSITORY)
+}
+
+pub fn same_origin(id: &str, number: u64, a: &str, b: &str) -> bool {
+    allowed_origin(id, number, a) && allowed_origin(id, number, b)
+        && (a == b || number == CONNECT_REPOSITORY)
+}
+
 impl CatalogBinding {
+    pub fn matches_origin(&self, number: u64, repo: &str) -> bool {
+        self.repository_id == number && same_origin(&self.id, number, &self.repo, repo)
+    }
+
     pub fn new(
         id: impl Into<String>,
         repository_id: u64,
@@ -172,7 +194,7 @@ impl BindingStore {
             id: candidate.id.clone(),
             reason,
         };
-        if candidate.id.is_empty() || candidate.repository_id == 0 || candidate.repo.is_empty() {
+        if candidate.id.is_empty() || !allowed_origin(&candidate.id, candidate.repository_id, &candidate.repo) || candidate.repo.is_empty() {
             return Err(conflict("invalid candidate binding".into()));
         }
         let existing = self
@@ -190,7 +212,7 @@ impl BindingStore {
                 prev.repository_id, candidate.repository_id
             )));
         }
-        if prev.repo != candidate.repo {
+        if !prev.matches_origin(candidate.repository_id, &candidate.repo) {
             return Err(conflict(format!(
                 "repository changed ({} != {})",
                 prev.repo, candidate.repo
@@ -198,6 +220,10 @@ impl BindingStore {
         }
         let mut updated = prev.clone();
         let mut need_write = !self.v2_path(&candidate.id).exists();
+        if prev.repo == OLD && candidate.repo == NEW {
+            updated.repo = candidate.repo.clone();
+            need_write = true;
+        }
         if updated.executable.is_none() && candidate.executable.is_some() {
             updated.executable = candidate.executable.clone();
             need_write = true;
@@ -215,6 +241,31 @@ impl BindingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_rename_keeps_the_numeric_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pins = BindingStore::new(tmp.path());
+        let pin = |id: &str, n, repo: &str| {
+            pins.verify_or_pin(&CatalogBinding::new(id, n, repo, None))
+        };
+        for (id, n, repo) in [
+            ("un-connect", 1, OLD),
+            ("un-connect", 1, NEW),
+            ("un-connect", CONNECT_REPOSITORY, "other/un-connect"),
+            ("un-connect", CONNECT_REPOSITORY, "usagi/un-other"),
+            ("other", CONNECT_REPOSITORY, NEW),
+            ("other", 1, OLD),
+        ] {
+            assert!(pin(id, n, repo).is_err());
+        }
+        assert!(pin("un-connect", CONNECT_REPOSITORY, OLD).unwrap());
+        assert!(pin("un-connect", CONNECT_REPOSITORY, NEW).unwrap());
+        assert!(!pin("un-connect", CONNECT_REPOSITORY, OLD).unwrap());
+        assert_eq!(pins.load("un-connect").unwrap().unwrap().repo, NEW);
+        assert!(pin("un-connect", 1, OLD).is_err());
+        assert!(!same_origin("demo", 1, "usagi/a", "usagi/b"));
+    }
 
     #[test]
     fn legacy_v1_binding_migrates_without_deleting_v1_and_ignores_files() {

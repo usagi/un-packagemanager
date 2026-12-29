@@ -188,6 +188,8 @@ commands = ["sample"]
 
 `catalog-v2/binding-<id>.json` は `(id, repository_id, repo)`（および任意の `executable`）のみを固定し、ファイル集合や `schema` 番号を固定しない。これにより `schema = 1/2` から `schema = 4` への更新や管理対象ファイル数の増減で全製品のカタログ更新が止まらない。1 製品の `repository_id` / `repo` 不一致が発生した場合も、当該製品だけを隔離して他の製品更新は継続する。既存の `catalog-v1` は読み取り専用フォールバックとして保全し削除しない。
 
+UNPM 2.12.1 では、製品 ID `un-connect`、所有者 `usagi`（115972）、リポジトリ ID `698916230` に限り、`usagi/un-virtual-avatar-connect` と `usagi/un-connect` を同じ配布元として扱う。旧版 ZIP のマニフェストは変更しない。旧名が別 ID に再割当てされた場合は対象外。別製品の改名は自動承認されない。
+
 ## v5　フォルダー・大きな配布物
 
 UNPM 2.7.0 以降で使える。`schema = 5` は v4 の内容に次を加える。

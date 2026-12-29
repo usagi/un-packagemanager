@@ -767,6 +767,11 @@ pub fn discover(mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<Vec
     let mut entries = Vec::new();
     for r in repos {
         let repo = r.full_name;
+        // A recycled name may no longer even contain a catalog.
+        if !unpm_engine::binding::allowed_repository(r.id, &repo) {
+            eprintln!("catalog repository mismatch: {repo}");
+            continue;
+        }
         let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{FILE}");
         let bytes = get(&url, MAX_DOC).with_context(|| repo.clone())?;
         let schema = version(&bytes).with_context(|| repo.clone())?;
@@ -775,6 +780,10 @@ pub fn discover(mut get: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<Vec
             continue;
         }
         let product = Product::decode(&bytes).with_context(|| repo.clone())?;
+        if !unpm_engine::binding::allowed_origin(&product.id, r.id, &repo) {
+            eprintln!("catalog identity mismatch: {repo}");
+            continue;
+        }
         product.check_origin(&repo)?;
         ensure!(
             products.insert(product.id.clone()),
@@ -970,6 +979,23 @@ executables=["daemon"]
                 .is_err()
         );
     }
+    #[test]
+    fn recycled_connect_name_is_not_fetched() {
+        let mut search = page(2);
+        search["items"][0]["full_name"] = json!("usagi/un-virtual-avatar-connect");
+        search["items"][1]["full_name"] = json!("usagi/un-connect");
+        search["items"][1]["id"] = json!(698916230);
+        let found = discover(|url, _| {
+            if url.contains("/search/") {
+                return Ok(serde_json::to_vec(&search)?);
+            }
+            assert!(url.contains("/usagi/un-connect/"));
+            Ok(DOC.replace("id=\"demo\"", "id=\"un-connect\"").into_bytes())
+        }).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].repo, "usagi/un-connect");
+    }
+
     #[test]
     fn discovery() {
         let mut requests = 0;
