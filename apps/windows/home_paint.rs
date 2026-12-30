@@ -122,9 +122,6 @@ impl Sheet<'_> {
         }
     }
     pub(super) fn chips(&mut self, x: f32, y: f32, w: f32, list: &[(Act, &str, GateState)]) {
-        self.draw_chips(x, y, w, list, false);
-    }
-    fn draw_chips(&mut self, x: f32, y: f32, w: f32, list: &[(Act, &str, GateState)], promote_launch: bool) {
         let (mut cx, mut cy) = (x, y);
         for (act, t, state) in list {
             let cw = self.chip_width(t).min(w);
@@ -132,7 +129,7 @@ impl Sheet<'_> {
                 cx = x;
                 cy += 46.;
             }
-            if promote_launch && matches!(act, Act::Launch(_)) && *state == GateState::Ready {
+            if matches!(act, Act::Launch(_)) && *state == GateState::Ready {
                 self.gold(*act, area(cx, cy, cw, 38.), t, state);
             } else {
                 self.chip(*act, cx, cy, cw, t, state);
@@ -681,12 +678,7 @@ impl Sheet<'_> {
                     _ => None,
                 };
                 let trouble = failed.map(|f| f.detail.as_str()).or(r.problem.as_deref());
-                // Leave the central update action primary while any update is offered.
-                let promote = !a.busy && trouble.is_none() && match &a.batch {
-                    Some(batch) => settled && !batch.running && !batch.only_waiting(),
-                    None => !a.rows.iter().any(|row| row.update),
-                };
-                let end = self.action_rows(x, bottom, w, &acts, promote);
+                let end = self.side_chips(x, bottom, w, &acts);
                 let mut rows = vec![];
                 if let (Some(o), None) = (offer, trouble) {
                     rows.push((msg(Msg::HomeSize), format!("{} MB", megabytes(o.megabytes()))));
@@ -985,11 +977,8 @@ impl Sheet<'_> {
         }
     }
     pub(super) fn side_chips(&mut self, x: f32, bottom: f32, w: f32, acts: &[(Act, &str, GateState)]) -> f32 {
-        self.action_rows(x, bottom, w, acts, false)
-    }
-    fn action_rows(&mut self, x: f32, bottom: f32, w: f32, acts: &[(Act, &str, GateState)], promote_launch: bool) -> f32 {
         let y = bottom - self.chip_rows(w, acts) as f32 * 46. + 8.;
-        self.draw_chips(x, y, w, acts, promote_launch);
+        self.chips(x, y, w, acts);
         y - 12.
     }
     /// Rows of name and value, ending at `bottom`. Returns where they start.
