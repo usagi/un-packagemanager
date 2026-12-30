@@ -122,6 +122,9 @@ impl Sheet<'_> {
         }
     }
     pub(super) fn chips(&mut self, x: f32, y: f32, w: f32, list: &[(Act, &str, GateState)]) {
+        self.draw_chips(x, y, w, list, false);
+    }
+    fn draw_chips(&mut self, x: f32, y: f32, w: f32, list: &[(Act, &str, GateState)], promote_launch: bool) {
         let (mut cx, mut cy) = (x, y);
         for (act, t, state) in list {
             let cw = self.chip_width(t).min(w);
@@ -129,7 +132,11 @@ impl Sheet<'_> {
                 cx = x;
                 cy += 46.;
             }
-            self.chip(*act, cx, cy, cw, t, state);
+            if promote_launch && matches!(act, Act::Launch(_)) && *state == GateState::Ready {
+                self.gold(*act, area(cx, cy, cw, 38.), t, state);
+            } else {
+                self.chip(*act, cx, cy, cw, t, state);
+            }
             cx += cw + 8.;
         }
     }
@@ -158,7 +165,20 @@ impl Sheet<'_> {
         } else {
             c.rect(a, 14., 0x2b2640, 0.);
         }
-        self.center(b, 16., if ready { 0x2a1a08 } else { DIM }, t);
+        let ink = if ready { 0x2a1a08 } else { DIM };
+        let size = if b.h < 44. { 14. } else { 16. };
+        // Keep the original hit box and wrapping. The symbol needs no font fallback.
+        let launch = ready && matches!(act, Act::Launch(_));
+        let width = if launch { self.width(t, size, 1) } else { 0. };
+        if launch && width + 30. <= b.w
+        {
+            let x = a.x + (a.w - width - 14.) * 0.5;
+            let y = a.y + a.h * 0.5;
+            self.canvas(0).polygon_alpha(&[[x, y - 5.], [x + 8., y], [x, y + 5.]], ink, 1.);
+            self.center(area(b.x + 14., b.y, b.w - 14., b.h), size, ink, t);
+        } else {
+            self.center(b, size, ink, t);
+        }
         if ready {
             self.hit(act, b);
         }
@@ -661,7 +681,12 @@ impl Sheet<'_> {
                     _ => None,
                 };
                 let trouble = failed.map(|f| f.detail.as_str()).or(r.problem.as_deref());
-                let end = self.side_chips(x, bottom, w, &acts);
+                // Leave the central update action primary while any update is offered.
+                let promote = !a.busy && trouble.is_none() && match &a.batch {
+                    Some(batch) => settled && !batch.running && !batch.only_waiting(),
+                    None => !a.rows.iter().any(|row| row.update),
+                };
+                let end = self.action_rows(x, bottom, w, &acts, promote);
                 let mut rows = vec![];
                 if let (Some(o), None) = (offer, trouble) {
                     rows.push((msg(Msg::HomeSize), format!("{} MB", megabytes(o.megabytes()))));
@@ -960,8 +985,11 @@ impl Sheet<'_> {
         }
     }
     pub(super) fn side_chips(&mut self, x: f32, bottom: f32, w: f32, acts: &[(Act, &str, GateState)]) -> f32 {
+        self.action_rows(x, bottom, w, acts, false)
+    }
+    fn action_rows(&mut self, x: f32, bottom: f32, w: f32, acts: &[(Act, &str, GateState)], promote_launch: bool) -> f32 {
         let y = bottom - self.chip_rows(w, acts) as f32 * 46. + 8.;
-        self.chips(x, y, w, acts);
+        self.draw_chips(x, y, w, acts, promote_launch);
         y - 12.
     }
     /// Rows of name and value, ending at `bottom`. Returns where they start.

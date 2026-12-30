@@ -89,7 +89,7 @@ impl Sheet<'_> {
             if a.done {
                 self.gold(Launch(r.id), area(plan.cx - 80., y, 160., 46.), t, &gate);
             } else {
-                self.chip(Launch(r.id), plan.cx - 60., y + 8., 120., t, &gate);
+                self.gold(Launch(r.id), area(plan.cx - 60., y + 8., 120., 38.), t, &gate);
             }
         }
         let (x, w) = (plan.side_x, plan.side_w);
