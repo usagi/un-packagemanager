@@ -86,7 +86,14 @@ fn observe(s: &Agent<'_>) -> Result<Snapshot> {
     s.same(&id)?;
     view.pid = id.pid;
     view.invocation = Some(id.invocation);
-    view.clear = Agent::clear(&info);
+    let mut eligible = info.clone();
+    if info["protocol"] == 2
+        && info["update_checkpoint"] == 1
+        && info["drain"]["unanswered"].is_u64()
+    {
+        eligible["drain"]["unanswered"] = json!(0);
+    }
+    view.clear = Agent::clear(&eligible);
     view.mode = match info["mode"].as_str() {
         Some("open") => Mode::Open,
         Some("draining") => Mode::Draining,

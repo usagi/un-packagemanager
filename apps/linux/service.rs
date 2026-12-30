@@ -108,6 +108,53 @@ impl Agent<'_> {
             && d.as_object().is_some_and(|v| v.values().all(|n| *n == 0))
             && s["pending_notices"] == 0
     }
+
+    // Keep the pre-stop value outside either replaceable installation. A
+    // crash or mismatch must not let a subsequent stop overwrite it.
+    fn carry(&self, prepare: bool, resume: bool) -> Result<bool> {
+        let path = self.state.join(".unpm-ual-checkpoint");
+        let exists = exists(&path)?;
+        let status = self.op("status")?;
+        if status["protocol"] != 2 || status["update_checkpoint"] != 1 {
+            ensure!(!exists, "AgentLink update verification required");
+            return Ok(false);
+        }
+        if !prepare && !exists {
+            return Ok(false);
+        }
+        let report = self.op("update-check")?;
+        let key = report["checkpoint"]
+            .as_str()
+            .context("missing AgentLink checkpoint")?;
+        ensure!(
+            report["protocol"] == 2
+                && report["mode"] == "draining"
+                && key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid AgentLink checkpoint"
+        );
+        if exists {
+            let saved = bounded(&path, 64)?;
+            ensure!(
+                saved == key.as_bytes(),
+                "AgentLink work changed; reconcile before resuming"
+            );
+        } else {
+            publish(self.state, ".unpm-ual-checkpoint", key.as_bytes())?;
+        }
+        if resume {
+            let opened = self.cli(self.operator, &["operator", "resume-update", key])?;
+            ensure!(
+                opened["mode"] == "open" && opened["checkpoint"] == key,
+                "AgentLink resume not confirmed"
+            );
+
+            std::fs::remove_file(path)?;
+        }
+        Ok(true)
+    }
     fn drained(&self, mode: &str) -> Result<()> {
         let s = self.op("status")?;
         ensure!(
@@ -342,7 +389,7 @@ WantedBy=default.target
             crate::language::msg(crate::language::Msg::DiagnosticSocketExistsInspectRunningOwner)
         );
         let id = self.launch()?;
-        if after_update || self.op("status")?["mode"] == "frozen" {
+        if !self.carry(false, false)? && (after_update || self.op("status")?["mode"] == "frozen") {
             self.drained("frozen")?;
             self.same(&id)?;
             self.op("thaw")?;
@@ -390,12 +437,14 @@ WantedBy=default.target
                 crate::language::Msg::DiagnosticUnknownAdmissionState
             )),
         }
-        if self.op("status")?["mode"] != "frozen" {
-            self.drained("draining")?;
-            self.same(&id)?;
-            self.op("freeze")?;
+        if !self.carry(true, false)? {
+            if self.op("status")?["mode"] != "frozen" {
+                self.drained("draining")?;
+                self.same(&id)?;
+                self.op("freeze")?;
+            }
+            self.drained("frozen")?;
         }
-        self.drained("frozen")?;
         self.same(&id)?;
         let intent = Intent {
             unit: self.unit.clone(),
@@ -435,7 +484,9 @@ WantedBy=default.target
                 id.invocation == request.invocation,
                 crate::language::msg(crate::language::Msg::DiagnosticDifferentServiceGeneration)
             );
-            self.drained("frozen")?;
+            if !self.carry(false, false)? {
+                self.drained("frozen")?;
+            }
             self.same(&id)?;
             output(&mut self.ctl("stop"))?;
         }
@@ -619,6 +670,10 @@ fn execute(svc: &Agent<'_>, a: &[String], expected: Option<&str>) -> Result<()> 
                 crate::language::msg(crate::language::Msg::DiagnosticServiceGenerationChanged)
             );
             svc.db()?;
+            svc.same(&id)?;
+            if svc.carry(false, true)? {
+                return svc.same(&id);
+            }
             svc.drained("draining")?;
             svc.same(&id)?;
             ensure!(

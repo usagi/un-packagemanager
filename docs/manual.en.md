@@ -150,6 +150,7 @@ Keep keys and placeholders (such as `%{n}`) identical to the [built-in dictionar
 <summary>UN-AgentLink supervision, UNVET 2.1.0 migration, and references</summary>
 
 - **UN-AgentLink supervision (Windows)**: Run standalone UNPM with `--agent-gui ROOT STATE ACTOR OPERATOR` (GUI) or `--supervise ROOT STATE ACTOR OPERATOR` (control pipe). See [README.en.md](../README.en.md) for details.
+- **Questions awaiting a reply** (Windows and GNU/Linux). With checkpoint support on both versions, UNPM can carry delivered questions across a supervised update. After an interruption, keep the installation and state folders intact. Once the supervised process has stopped, use `recover` then `start` on Windows or `agent-recover` on Linux. Check the inbox before explicitly resuming intake with `resume` or `agent-resume`. If verification fails, keep intake paused and investigate. Do not resend the questions.
 - **Migrate from UNVET 2.1.0**: Close UNVET and any connected game, then open a UNPM kept outside the UNVET folder → **Settings** → **Add from a folder**, select the folder containing `unvet-desktop.exe`, and choose **Back up and migrate** (requires a compatible release in the catalog; verifies all 10 files and backs up 2.1.0 to `.unpm-backup-2.1.0`).
 - **Related documentation**: [README](../README.en.md) · [GNU/Linux guide](../apps/linux/README.md) · [Release and verification guide](../RELEASE.md) · [Distributed catalog](../CATALOG.md) · [Versioning policy](../VERSIONING.md)
 

@@ -285,7 +285,8 @@ impl Owner {
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(out.try_clone()?)
             .spawn()?;
-        wait(&mut child).with_context(|| format!("AgentLink {}", args.join(" ")))?;
+        wait(&mut child)
+            .with_context(|| format!("AgentLink {}", args.first().copied().unwrap_or("command")))?;
         out.rewind()?;
         ensure!(
             out.metadata()?.len() <= 1 << 20,
@@ -375,6 +376,58 @@ impl Owner {
         self.same()?;
         Ok(v)
     }
+
+    // Keep the pre-stop value outside either replaceable installation. A
+    // crash or mismatch must not let a subsequent stop overwrite it.
+    fn carry(&mut self, prepare: bool, resume: bool) -> Result<bool> {
+        let path = self.state.join(".unpm-ual-checkpoint");
+        let exists = portable::regular(&path)?;
+        let status = self.op("status")?;
+        if status["protocol"] != 2 || status["update_checkpoint"] != 1 {
+            ensure!(!exists, "AgentLink update verification required");
+            return Ok(false);
+        }
+        if !prepare && !exists {
+            return Ok(false);
+        }
+        let report = self.op("update-check")?;
+        let key = report["checkpoint"]
+            .as_str()
+            .context("missing AgentLink checkpoint")?;
+        ensure!(
+            report["protocol"] == 2
+                && report["mode"] == "draining"
+                && key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid AgentLink checkpoint"
+        );
+        if exists {
+            let mut saved = Vec::new();
+            File::open(&path)?.take(65).read_to_end(&mut saved)?;
+            ensure!(
+                saved == key.as_bytes(),
+                "AgentLink work changed; reconcile before resuming"
+            );
+        } else {
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.state)?;
+            tmp.write_all(key.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&path)?;
+        }
+        if resume {
+            self.same()?;
+            let opened = self.cli(&self.ops, &["operator", "resume-update", key])?;
+            ensure!(
+                opened["mode"] == "open" && opened["checkpoint"] == key,
+                "AgentLink resume not confirmed"
+            );
+            self.same()?;
+            std::fs::remove_file(path)?;
+        }
+        Ok(true)
+    }
     fn drained(&mut self, mode: &str) -> Result<()> {
         let s = self.op("status")?;
         let d = &s["drain"];
@@ -408,7 +461,7 @@ impl Owner {
         let pid = self.same()?;
         let s = self.op("status")?;
         Ok(
-            json!({"pid":pid,"version":self.active.as_ref().context(crate::language::msg(crate::language::Msg::DiagnosticMissingIdentity))?.version,"mode":s["mode"],"drain":s["drain"],"pending_notices":s["pending_notices"]}),
+            json!({"pid":pid,"version":self.active.as_ref().context(crate::language::msg(crate::language::Msg::DiagnosticMissingIdentity))?.version,"mode":s["mode"],"update_checkpoint":s["update_checkpoint"],"protocol":s["protocol"],"drain":s["drain"],"pending_notices":s["pending_notices"]}),
         )
     }
 
@@ -443,6 +496,8 @@ impl Owner {
         let (reader, writer) = std::io::pipe()?;
         let diagnostic = diagnostics(reader)?;
         cmd.arg("daemon")
+            .env("UAL_SUPERVISED_STOP", "stdin-v1")
+            .stdin(Stdio::piped())
             .stderr(writer)
             .stdout(Stdio::null())
             .creation_flags(CREATE_NEW_CONSOLE)
@@ -454,7 +509,7 @@ impl Owner {
         self.active = Some(trusted);
         self.same()?;
         let status = self.op("status")?;
-        if after_change || status["mode"] == "frozen" {
+        if !self.carry(false, false)? && (after_change || status["mode"] == "frozen") {
             self.drained("frozen")?;
             self.op("thaw")?;
             self.drained("draining")?;
@@ -473,15 +528,28 @@ impl Owner {
                 crate::language::Msg::DiagnosticUnexpectedMode
             )),
         }
-        if self.op("status")?["mode"] != "frozen" {
-            self.drained("draining")?;
-            self.op("freeze")?;
+        let checkpoint = self.carry(true, false)?;
+        if !checkpoint {
+            if self.op("status")?["mode"] != "frozen" {
+                self.drained("draining")?;
+                self.op("freeze")?;
+            }
+            self.drained("frozen")?;
         }
-        self.drained("frozen")?;
         self.same()?;
-        interrupt(self.child.as_mut().context(crate::language::msg(
+        let child = self.child.as_mut().context(crate::language::msg(
             crate::language::Msg::DiagnosticNoChild,
-        ))?)?;
+        ))?;
+        if checkpoint {
+            child
+                .stdin
+                .as_mut()
+                .context("missing private pipe")?
+                .write_all(b"stop\n")?;
+            wait(child)?;
+        } else {
+            interrupt(child)?;
+        }
         self.clear_child();
         let guard = self.db_lock()?;
         self.db()?;
@@ -528,6 +596,9 @@ impl Owner {
                 let _guard = portable::lock(&self.root)?;
                 self.active()?;
                 self.db()?;
+                if self.carry(false, true)? {
+                    return self.status();
+                }
                 self.drained("draining")?;
                 ensure!(
                     self.op("resume")?["mode"] == "open",
@@ -810,9 +881,16 @@ pub mod status {
                 )),
             };
             v.clear = r["pending_notices"] == 0
-                && r["drain"]
-                    .as_object()
-                    .is_some_and(|d| !d.is_empty() && d.values().all(|x| *x == 0));
+                && r["drain"].as_object().is_some_and(|d| {
+                    !d.is_empty()
+                        && d.iter().all(|(k, x)| {
+                            *x == 0
+                                || (k == "unanswered"
+                                    && x.is_u64()
+                                    && r["protocol"] == 2
+                                    && r["update_checkpoint"] == 1)
+                        })
+                });
             if self.feed.is_none() {
                 match o.source.offers_for(PRODUCT) {
                     Ok(list) => {
