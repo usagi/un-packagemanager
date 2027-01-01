@@ -23,7 +23,7 @@ enum Act {
     Log,
     Settings,
     Shelf(home::Pick),
-    Gift(u32),
+    Gift(home::Pick),
     MoreShelf,
     UpdateAll,
     UpdateOne(u32),
@@ -863,13 +863,9 @@ impl App {
                     self.feed_for(manager::ID.to_owned())?;
                 }
             }
-            Shelf(pick) => {
+            Shelf(pick) | Gift(pick) => {
                 self.picked = true;
                 self.choose_pick(pick)?;
-            }
-            Gift(id) => {
-                self.picked = true;
-                self.choose_pick(home::Pick::App(id))?;
             }
             MoreShelf => self.shelf_first += 3,
             UpdateAll => {

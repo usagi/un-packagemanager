@@ -66,7 +66,7 @@ impl Plan {
     }
     fn box_size(&self, open: bool) -> f32 {
         if open {
-            (self.hero_h() * 0.48).min(self.width * 0.23).min(210.)
+            (self.hero_h() * 0.48).min((self.hero_h() - 98.) / 1.15).max(48.).min(self.width * 0.23).min(210.)
         } else {
             (self.hero_h() * 0.72).min(self.width * 0.4).min(280.)
         }
@@ -284,19 +284,127 @@ impl Sheet<'_> {
         let plan = Plan::new(self.w, self.h);
         let gifts = gifts(a);
         let guided = guided(a);
-        self.backdrop(a, guided.is_none().then_some(!gifts.is_empty()), false);
+        let items = a.shelf_items();
+        let first = !items.is_empty() && a.rows.is_empty() && a.found.is_empty() && a.batch.is_none() && a.bundled.is_none();
+        self.backdrop(a, guided.is_none().then_some(!gifts.is_empty() || first), false);
         self.nav(a);
-        let head = a.heading();
+        let mut head = a.heading();
+        if first {
+            head.title = msg(Msg::HomeChooseFirst).into();
+            head.sub = msg(Msg::HomeChooseFirstSub).into();
+        }
         self.title(&head.title, plan.small, plan.width);
         let (sub, ink) = if a.notice.is_empty() { (head.sub, 0xc9c2de) } else { (a.notice.clone(), LILAC) };
         self.txt(MARGIN + 1., if plan.small { 100. } else { 120. }, plan.width, 14.5, 0, ink, &sub);
         match &guided {
             Some(product) => self.way_out(a, &plan, product),
+            None if first => self.showcase(a, &plan, &items),
             None => self.gifts(a, &plan, &gifts),
         }
         self.next_step(a, &plan);
-        self.shelf_row(a, &plan);
+        self.shelf_row(a, &plan, &items);
         self.side(a, &plan);
+    }
+
+    fn showcase(&mut self, a: &App, plan: &Plan, items: &[Pick]) {
+        const PAGE: usize = 3;
+        let at = items.iter().position(|p| *p == a.pick).unwrap_or(0);
+        let start = at / PAGE * PAGE;
+        let count = (items.len() - start).min(PAGE);
+        let gap = ((plan.width - 44.) / count as f32).min(220.);
+        let above_ears = plan.hero_h() - plan.box_size(true) * 1.15 - 46.;
+        let size = above_ears.clamp(36., 122.).min(gap * 0.68);
+        self.orbit(plan, gap * (count - 1) as f32 * 0.5 + size, size);
+        for (i, &pick) in items[start..start + count].iter().enumerate() {
+            let Pick::New(index) = pick else { continue };
+            let product = &a.shelf.entries[index].product;
+            let t = i as f32 - (count - 1) as f32 * 0.5;
+            let x = plan.cx + t * gap;
+            let y = plan.top + 8. + t.abs() * size * 0.25;
+            let b = area(x - gap * 0.5 + 3., y - 5., gap - 6., size + 40.);
+            let icon = area(x - size * 0.5, y, size, size);
+            let selected = a.pick == pick;
+            let color = if selected { GOLD } else { LILAC };
+            let bounds = self.area(icon.x, icon.y, size, size);
+            self.canvas(0).glow(bounds, size * ROUND, size * 0.26, color, if selected { 0.42 } else { 0.16 });
+            self.tile_icon(a, &product.id, icon.x, y, size, 255);
+            if selected || self.hot(b) {
+                self.shape(area(icon.x - 5., y - 5., size + 10., size + 10.), size * ROUND + 5., color, 2.);
+            }
+            self.mid(x, y + size + 11., gap - 10., 15., 1, if selected { GOLD } else { TEXT }, &product.name);
+            self.hit(Act::Gift(pick), b);
+        }
+    }
+
+    fn orbit(&mut self, plan: &Plan, span: f32, size: f32) {
+        let radius = span.max(plan.width * 0.32).min(plan.width * 0.5 - 12.);
+        let top = plan.top + size * 0.42;
+        let box_size = plan.box_size(true);
+        let bottom = plan.act_y - 8. - box_size * 0.43;
+        let (cx, cy) = (plan.cx + self.off.0, (top + bottom) * 0.5 + self.off.1);
+        let mut c = self.canvas(0);
+        for tilt in [-1., 1.] {
+            let point = |i: usize| {
+                let (sin, cos) = (i as f32 * std::f32::consts::TAU / 128.).sin_cos();
+                (cx + radius * cos, cy + (bottom - top) * (sin * 0.5 + tilt * cos * 0.14))
+            };
+            let mut last = point(0);
+            for i in 1..=128 {
+                let (x, y) = point(i);
+                if (x - cx).abs() > box_size * 0.48 || y < cy {
+                    if tilt < 0. {
+                        c.line(last.0, last.1, x, y, 1., GOLD, 0.32);
+                    } else {
+                        c.line(last.0, last.1, (x + last.0) * 0.5, (y + last.1) * 0.5, 1., LILAC, 0.40);
+                    }
+                }
+                last = (x, y);
+            }
+        }
+    }
+
+    fn update_badge(&mut self, x: f32, y: f32, step: &Step) {
+        let ink = match step {
+            Step::Done(_) => MINT,
+            Step::Failed(_) => ROSE,
+            Step::Downloading(..) | Step::Applying | Step::Closing => GOLD,
+            Step::Queued | Step::Left => return,
+            _ => PEACH,
+        };
+        self.dot(x, y, 14., BG);
+        self.dot(x, y, 11.5, ink);
+        match step {
+            Step::Done(_) => {
+                let (x, y) = (x + self.off.0, y + self.off.1);
+                let mut c = self.canvas(0);
+                c.line(x - 6., y, x - 2., y + 4., 2.6, BG, 1.);
+                c.line(x - 2., y + 4., x + 6., y - 5., 2.6, BG, 1.);
+            }
+            Step::Failed(_) => {
+                self.block(x - 1.5, y - 7., 3., 9., 1.5, BG);
+                self.dot(x, y + 5.5, 1.7, BG);
+            }
+            Step::Downloading(done, total) if *total > 0 => {
+                self.dot(x, y, 12., EDGE);
+                self.dot(x, y, 8., BG);
+                let fraction = (*done as f32 / *total as f32).min(1.);
+                let (x, y) = (x + self.off.0, y + self.off.1);
+                let mut c = self.canvas(0);
+                let mut last = (x, y - 10.);
+                for i in 1..=32 {
+                    let (sin, cos) = (fraction * std::f32::consts::TAU * i as f32 / 32.).sin_cos();
+                    let end = (x + 10. * sin, y - 10. * cos);
+                    c.line(last.0, last.1, end.0, end.1, 3.5, GOLD, 1.);
+                    last = end;
+                }
+            }
+            Step::Applying | Step::Closing | Step::Downloading(..) => self.star(x, y, 8., BG),
+            _ => {
+                for dx in [-5., 2.] {
+                    self.block(x + dx, y - 5., 3., 10., 1., BG);
+                }
+            }
+        }
     }
 
     pub(super) fn gifts(&mut self, a: &App, plan: &Plan, gifts: &[Gift]) {
@@ -308,7 +416,11 @@ impl Sheet<'_> {
         // The ears reach a little above the box.
         let size = (hero - plan.box_size(true) * 1.1 - 58.).clamp(40., 116.);
         let gap = if shown > 1 { ((plan.width - 120.) / (shown - 1) as f32).min((size * 2.1).max(150.)) } else { 0. };
-        let tw = if shown > 1 { (gap - 10.).max(96.) } else { 300. };
+        let size = if shown > 1 { size.min(gap - 24.) } else { size };
+        let tw = if shown > 1 { gap - 6. } else { 300. };
+        if a.batch.is_some() {
+            self.orbit(plan, gap * (shown - 1) as f32 * 0.5 + size, size);
+        }
         let selected = matches!(a.pick, Pick::App(_)).then_some(a.pick);
         for (i, g) in gifts.iter().take(shown).enumerate() {
             let t = i as f32 - (shown - 1) as f32 * 0.5;
@@ -339,21 +451,11 @@ impl Sheet<'_> {
                 Some(step) => {
                     let (text, ink) = step_text(step, &g.to);
                     self.mid(x, ly, tw, 13.5, 0, ink, &text);
-                    if let Step::Downloading(done, total) = step {
-                        let share = if *total == 0 { 0. } else { (*done as f32 / *total as f32).clamp(0., 1.) };
-                        self.block(x - s * 0.5, ly + 24., s, 4., 2., LINE);
-                        self.block(x - s * 0.5, ly + 24., (s * share).max(4.), 4., 2., LILAC);
-                    }
-                    if step.done() {
-                        let (mx, my) = (x + s * 0.5 - 4., y + 4.);
-                        self.dot(mx, my, 12., BG);
-                        self.dot(mx, my, 10., MINT);
-                        self.center(area(mx - 10., my - 10., 20., 20.), 12., BG, "✓");
-                    }
+                    self.update_badge(x + s * 0.5 - 4., y + 5., step);
                 }
             }
             if a.page == Page::Home {
-                self.hit(Act::Gift(g.row), area(x - tw.max(s) * 0.5, y, tw.max(s), s + 50.));
+                self.hit(Act::Gift(Pick::App(g.row)), area(x - tw.max(s) * 0.5, y, tw.max(s), s + 50.));
             }
         }
         if gifts.len() > shown {
@@ -519,7 +621,9 @@ impl Sheet<'_> {
         if arrived.is_empty() {
             if a.bundled.is_none() || !a.rows.is_empty() || a.shelf.entries.is_empty() {
                 plain(self, Act::Reload, msg(if a.bundled.is_none() { Msg::CheckCatalog } else { Msg::HomeCheckAgain }));
-                self.mid(plan.cx, note_y - 6., plan.width, 13., 0, DIM, msg(Msg::HomeBoxNote));
+                if !a.rows.is_empty() {
+                    self.mid(plan.cx, note_y - 6., plan.width, 13., 0, DIM, msg(Msg::HomeBoxNote));
+                }
             }
             return;
         }
@@ -548,10 +652,9 @@ impl Sheet<'_> {
         self.mid(plan.cx, note_y, plan.width, 13., 0, DIM, &note);
     }
 
-    fn shelf_row(&mut self, a: &mut App, plan: &Plan) {
+    fn shelf_row(&mut self, a: &mut App, plan: &Plan, items: &[Pick]) {
         let y = plan.shelf_y;
         self.line(MARGIN, y, self.w - MARGIN * 2., LINE);
-        let items = a.shelf_items();
         let (tw, icon, th) = if plan.small { (96., 34., 80.) } else { (108., 50., 102.) };
         let room = ((self.w - MARGIN * 2. - 24.) / tw).floor().max(1.) as usize;
         let max_first = items.len().saturating_sub(room);

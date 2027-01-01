@@ -736,6 +736,8 @@ messages! {
     HomeOfflineSub => ("home.offline_sub", "Your apps still work. Try again when you are connected.", "アプリはそのまま使えます。つながる時に、もう一度確かめてください。"),
     HomeProblem => ("home.problem", "%{name} needs attention", "%{name} を確かめてください"),
     HomeProblemSub => ("home.problem_sub", "The reason is on the right.", "理由を右に出しています。"),
+    HomeChooseFirst => ("home.choose_first", "Choose your first app", "最初の一本を、選んでみよう。"),
+    HomeChooseFirstSub => ("home.choose_first_sub", "Select an icon to see what the app does before you install it.", "アイコンを選ぶと、右側でアプリの紹介を読めます。"),
     HomeEmpty => ("home.empty", "What would you like to add?", "何を入れますか"),
     HomeEmptySub => ("home.empty_sub", "Choose an app below.", "下からアプリを選んでください。"),
     HomeUpdating => ("home.updating", "Updating", "更新しています"),
