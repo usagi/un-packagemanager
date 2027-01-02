@@ -1440,7 +1440,11 @@ fn main() -> Result<()> {
                 !exists(&root.join(service::INTENT))?,
                 crate::language::msg(crate::language::Msg::ManagerAgentRecoverRequired)
             );
-            recover(root)?;
+            if a[0] == "recover" {
+                backend::recover_any(root)?;
+            } else {
+                recover(root)?;
+            }
             guard
         }
         _ => bail!(crate::language::msg(

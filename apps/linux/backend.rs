@@ -601,6 +601,46 @@ pub fn ensure_ready_spec(spec: &LinuxSpec, root: &Path, v: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the interrupted placement without a catalog or a library registration.
+/// The caller holds the placement lock and has excluded service transactions.
+pub fn recover_any(root: &Path) -> Result<()> {
+    let journal = root.join(MARK);
+    if !exists(&journal)? {
+        return Ok(());
+    }
+    let spec = if exists(&root.join("current"))? {
+        inspect_any(root, false)?.0
+    } else {
+        // First activation may stop before even the staging link exists. The
+        // journal identifies the prepared manifest by digest, not by directory.
+        let (old, new, old_hash, digest): (String, String, String, String) =
+            serde_json::from_slice(&bounded(&journal, 4096)?)?;
+        let invalid = crate::language::msg(crate::language::Msg::ManagerInvalidRecord);
+        ensure!(old.is_empty() && old_hash.is_empty() && !new.is_empty(), invalid);
+        let suffix = format!("-{new}");
+        let mut found = None;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| n.ends_with(&suffix)) else { continue };
+            if !entry.file_type()?.is_dir() || !exists(&entry.path().join(META))? {
+                continue;
+            }
+            real_dir(&entry.path())?;
+            let raw = bounded(&entry.path().join(META), MAX_RECORD)?;
+            if hash(&raw) != digest {
+                continue;
+            }
+            let spec = spec_from_manifest(&serde_json::from_slice(&raw)?, "")?;
+            ensure!(spec.folder(&new)? == name && found.is_none(), invalid);
+            found = Some(spec);
+        }
+        found.context(invalid)?
+    };
+    ensure!(spec.id != crate::self_update::ID, crate::language::msg(crate::language::Msg::DiagnosticUseSelfUpdateForUnpm));
+    recover_spec(&spec, root)
+}
+
 pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
     if spec.is_legacy_agent_link() {
         return recover(root);
@@ -614,7 +654,7 @@ pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
         serde_json::from_slice(&bytes)?;
     let active = current_for(spec, root)?;
     ensure!(
-        old != new && (active == old || active == new),
+        !new.is_empty() && old != new && (active == old || active == new),
         crate::language::msg(crate::language::Msg::ManagerForeignCurrentLink)
     );
     let token = hash(&bytes);
@@ -652,6 +692,7 @@ pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
     for p in remove {
         fs::remove_file(&p)?;
         root_sync(p.parent().unwrap())?;
+        stop_at("recovering");
     }
     fs::remove_file(journal)?;
     root_sync(root)
@@ -661,6 +702,7 @@ pub fn recover_spec(spec: &LinuxSpec, root: &Path) -> Result<()> {
 /// adding or removing files (like `unpm-first-run.json`) never breaks upgrading old versions.
 fn spec_for_version(fallback: &LinuxSpec, root: &Path, v: &str) -> Result<LinuxSpec> {
     let dir = root.join(fallback.folder(v)?);
+    real_dir(&dir)?;
     let meta_path = dir.join(META);
     if !exists(&meta_path)? {
         return Ok(fallback.clone());
@@ -668,7 +710,9 @@ fn spec_for_version(fallback: &LinuxSpec, root: &Path, v: &str) -> Result<LinuxS
     let raw = bounded(&meta_path, MAX_RECORD)?;
     let m: Value = serde_json::from_slice(&raw)?;
     let dir_name = root.file_name().and_then(|n| n.to_str()).unwrap_or(&fallback.directory);
-    spec_from_manifest(&m, dir_name)
+    let saved = spec_from_manifest(&m, dir_name)?;
+    ensure!(saved.id == fallback.id, crate::language::msg(crate::language::Msg::ManagerInvalidRecord));
+    Ok(saved)
 }
 
 pub fn activate_spec(spec: &LinuxSpec, root: &Path, new: &str) -> Result<()> {
@@ -694,17 +738,20 @@ pub fn activate_spec(spec: &LinuxSpec, root: &Path, new: &str) -> Result<()> {
         crate::language::msg(crate::language::Msg::ManagerForeignStagingLink)
     );
     publish(root, MARK, &bytes)?;
+    stop_at("prepared");
     for v in [old.as_str(), new].into_iter().filter(|v| !v.is_empty()) {
         publish(&root.join(spec.folder(v)?), MARK, hash(&bytes).as_bytes())?;
     }
     symlink(spec.folder(new)?, &next)?;
     root_sync(root)?;
+    stop_at("before");
     ensure!(
         current_for(spec, root)? == old,
         crate::language::msg(crate::language::Msg::ManagerChangedCurrent)
     );
     fs::rename(next, root.join("current"))?;
     root_sync(root)?;
+    stop_at("committed");
     recover_spec(spec, root)
 }
 
@@ -903,6 +950,10 @@ fn generic_linux_app_stage_activate_update_and_recover() -> Result<()> {
     let a1 = tmp.path().join(spec.archive_filename("1.0.0")?);
     create(&a1, &gz1, 0o600)?;
     backend.stage_archive(&logical, &semver::Version::new(1, 0, 0), &a1, &sha1)?;
+    let digest = inspect_spec(&spec, &root, "1.0.0", true)?;
+    publish(&root, MARK, &serde_json::to_vec(&("", "1.0.0", "", digest))?)?;
+    recover_any(&root)?;
+    assert!(!exists(&root.join("current"))? && !exists(&root.join(MARK))?);
     backend.activate(&logical, &semver::Version::new(1, 0, 0))?;
     let st1 = backend.inspect(&logical)?;
     assert_eq!(st1.product, "demo-app");
@@ -926,6 +977,13 @@ fn generic_linux_app_stage_activate_update_and_recover() -> Result<()> {
     let journal = serde_json::to_vec(&("1.1.0", "1.0.0", old_h, new_h))?;
     publish(&root, MARK, &journal)?;
     symlink(spec.folder("1.0.0")?, root.join(NEXT))?;
+    let marker = root.join(spec.folder("1.0.0")?).join(MARK);
+    publish(marker.parent().unwrap(), MARK, b"foreign")?;
+    assert!(recover_any(&root).is_err());
+    assert!(exists(&root.join(MARK))? && exists(&root.join(NEXT))?);
+    assert_eq!(fs::read(&marker)?, b"foreign");
+    fs::remove_file(marker)?;
+    recover_any(&root)?;
     backend.recover(&logical)?;
     assert!(!exists(&root.join(MARK))?);
     assert!(!exists(&root.join(NEXT))?);

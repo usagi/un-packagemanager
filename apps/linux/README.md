@@ -90,6 +90,7 @@ systemctl --user enable "$name"
 catalog-fetch は [配布規約](../../RELEASE.md) に基づき Immutable Releases の資産名、サイズと SHA-256 を確認する。catalog-check はローカルの梱包内容を検査する。stage と catalog-stage は信頼する SHA-256 を指定して使う。
 
 - stage ROOT VERSION ARCHIVE SHA256 は信頼した別経路のダイジェストと照合し、本体・README.md・LICENSE・THIRD_PARTY_NOTICES.md の4件（旧版は ual-ops を加えた5件）、権限、サイズを検査して版別ディレクトリを作る。ROOT は所有者本人の絶対パスで 0700。版別ディレクトリを再利用するときは verify ROOT VERSION を使う。
+- 一般のカタログ製品でも、切替の中断時は単独版の `un-packagemanager recover ROOT` を使う。ROOT は `current` の親の絶対パス。登録や通信は不要。初回の切替前は有効版がない状態に戻る。検証に失敗したらマーカーを手で消さない。
 - activate ROOT VERSION は同一ファイルシステムで current を原子的に切り替える。前後の版に起動阻止マーカーを置き、ルートに復旧情報を記録する。recover ROOT は current が示す確定状態と両版を照合する。矛盾があれば保留。旧版や未知データを自動削除しない。verify ROOT は有効版を検査する。
 
 管理対象のプロセスを別のユニットや直接起動と併用しない。DB の互換性は製品側の案内で確認する。電源断による記録の消失や、同一ユーザーによる管理情報を含む全体の書き換えには対応しない。

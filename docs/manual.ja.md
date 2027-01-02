@@ -152,6 +152,7 @@ GNU/Linux 版（glibc 2.39 以上 / `libgcc_s.so.1`）は X11・Wayland の管�
 - **UN-AgentLink 監督モード（Windows）**: 単独版で `un-packagemanager.exe --agent-gui ROOT STATE ACTOR OPERATOR`（GUI）または `--supervise ROOT STATE ACTOR OPERATOR`（制御パイプ）を使います。詳細は [README.md](../README.md) を参照してください。
 - **回答待ちの質問があるとき（Windows・GNU/Linux）**　更新前後ともチェックポイントに対応していれば、監督下の更新で配達済みの質問を引き継げます。中断時は配置と状態フォルダーを残し、監督対象の停止を確認してから Windows では `recover` → `start`、Linux では `agent-recover` で復旧します。受信箱を確認し、`resume` または `agent-resume` で受付を再開してください。照合に失敗したら受付を止めたまま原因を確認し、質問の再送は避けてください。
 - **UNVET 2.1.0 からの移行**: UNVET と連携中のゲームを終了し、UNVET とは別の場所に置いた UNPM の「設定」→「フォルダーから加える」で `unvet-desktop.exe` のあるフォルダーを選び、「退避して移行」を押します（カタログに対応版がある場合。10 ファイル一致時のみ移行し、旧版は `.unpm-backup-2.1.0` に退避）。
+- **GNU/Linux の一般アプリで更新が中断したら**、アプリを閉じて単独版の `un-packagemanager recover ROOT` を実行します。ROOT は `current` を含む配置フォルダーの絶対パスです。切替前なら旧版、切替後なら新版が残ります。失敗したらマーカーや版フォルダーを消さず、エラーを添えてお問い合わせください。監督下の UN-AgentLink には `agent-recover` を使います。
 - **関連ドキュメント**: [README](../README.md) · [GNU/Linux 版の使い方](../apps/linux/README.md) · [配布形式と検証手順](../RELEASE.md) · [分散カタログ](../CATALOG.md) · [バージョニング規約](../VERSIONING.md)
 
 </details>

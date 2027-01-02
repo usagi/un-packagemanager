@@ -2,7 +2,7 @@
 [package]
 license = "MIT"
 name = "unpm-atelier"
-version = "2.14.0"
+version = "2.14.1"
 edition = "2024"
 publish = false
 
